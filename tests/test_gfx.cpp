@@ -1,8 +1,10 @@
 #include "gfx/astc_decoder.hpp"
 #include "gfx/maxwell_shader.hpp"
 #include "gfx/nvn_types.hpp"
+#include "gfx/nvn_vulkan.hpp"
 #include "gfx/tegra_swizzle.hpp"
 #include "gfx/vk_context.hpp"
+#include "runtime/memory.hpp"
 
 #include <array>
 #include <cstdio>
@@ -327,14 +329,14 @@ bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::Comp
 }
 
 // Draw one full-screen triangle with the given fragment shader and return the RGBA8 value of a pixel.
-b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>& fs_code) {
+b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>& fs_code, b2::u32 num_unsupported = 0) {
     using b2::gfx::vk_init;
     VkDevice dev = vk.device();
     b2::gfx::CompiledShader cs[2];
     // ALD.128 R0, a[0x80]; AST.128 a[0x70], R0; EXIT
     CHECK(compile_sass(1u, {0xEFD980000807FF00ULL, 0xEFF180000707FF00ULL, kExit}, cs[0]));
     CHECK(compile_sass(5u, fs_code, cs[1]));
-    CHECK(cs[1].num_unsupported == 0);
+    CHECK(cs[1].num_unsupported == num_unsupported);
 
     VkPipelineShaderStageCreateInfo stages[2]{};
     for (int i = 0; i < 2; ++i) {
@@ -553,6 +555,36 @@ void test_maxwell_sync_control_flow(b2::gfx::VkContext& vk) {
     CHECK(cs.num_unsupported == 1);
 }
 
+// A shader that nests more SSY than the translator follows must be reported, not translated with the SYNC missing.
+void test_maxwell_sync_limit(b2::gfx::VkContext& vk) {
+    constexpr b2::u32 kNested = 20;
+    std::vector<b2::u64> code;
+    for (b2::u32 i = 0; i < kNested; ++i) code.push_back(sass_ssy(i, kNested + 1));
+    code.push_back(sass_sync());
+    code.push_back(kExit);
+    b2::gfx::CompiledShader out;
+    CHECK(compile_sass(5u, code, out));
+    CHECK(out.num_unsupported == 1);
+
+    // One path to the SYNC fits and the other is cut short. The known jump must keep working, but it may not be the only one.
+    constexpr b2::u32 kSync = 8 + kNested, kEnd = kSync + 2;
+    code = {
+        sass_mov32i(0, kFloatOne),
+        sass_mov32i(1, 0),
+        sass_mov32i(2, 0),
+        sass_mov32i(3, 0),
+        sass_mov32i(20, 1),
+        sass_isetp_ne_zero(20),
+        sass_ssy(6, kEnd),
+        sass_bra(7, kSync, 0),
+    };
+    for (b2::u32 i = 8; i < kSync; ++i) code.push_back(sass_ssy(i, kSync + 1));
+    code.push_back(sass_sync());
+    code.push_back(sass_mov32i(0, 0));  // skipped by the jump
+    code.push_back(kExit);
+    CHECK(render_fragment_sass(vk, code, 1) == 0xFFu);
+}
+
 // FMUL can scale its result. Ignoring that made the radial blur, which averages four samples, four times too bright.
 void test_maxwell_fmul_scale(b2::gfx::VkContext& vk) {
     constexpr b2::u32 kHalf = 0x3F000000u, k32Of255 = 0x3E008081u;
@@ -619,6 +651,32 @@ void test_host_memory_import(b2::gfx::VkContext& vk) {
     ::operator delete(host, kAlign);
 }
 
+// A game may read a counter right after nvnSyncWait, without invalidating the memory range first.
+void test_sync_wait_delivers_counters() {
+    constexpr b2::u64 kSync = 0x100, kCmdBuf = 0x200, kQueue = 0x300, kHandles = 0x400, kReport = 0x11000;
+    constexpr b2::u64 kSamplesPassed = 1, kStale = 0xDEADBEEFDEADBEEFull;
+    std::vector<b2::u8> mem(0x20000);
+    b2::rt::mem_attach_external(mem.data(), mem.size(), 0);
+    b2::gfx::nvn_config().headless = true;
+    const auto call = [](const char* name, std::initializer_list<b2::u64> args) {
+        b2::rt::CpuContext ctx{};
+        std::size_t i = 0;
+        for (b2::u64 a : args) ctx.x[i++] = a;
+        b2::gfx::nvn_resolve_proc(name)(ctx);
+        return ctx.x[0];
+    };
+    b2::rt::mem_write<b2::u64>(kReport, kStale);
+    call("nvnCommandBufferBeginRecording", {kCmdBuf});
+    call("nvnCommandBufferResetCounter", {kCmdBuf, kSamplesPassed});
+    call("nvnCommandBufferReportCounter", {kCmdBuf, kSamplesPassed, kReport});
+    b2::rt::mem_write<b2::u64>(kHandles, call("nvnCommandBufferEndRecording", {kCmdBuf}));
+    call("nvnQueueSubmitCommands", {kQueue, 1, kHandles});
+    call("nvnQueueFenceSync", {kQueue, kSync, 0, 0});
+    CHECK(call("nvnSyncWait", {kSync, ~0ull}) <= 1);
+    CHECK(b2::rt::mem_read<b2::u64>(kReport) == 0);  // nothing was drawn
+    b2::gfx::nvn_shutdown();
+}
+
 void test_vk_headless_context() {
     b2::gfx::VkContext vk;
     b2::gfx::VkContextConfig cfg{};
@@ -635,6 +693,7 @@ void test_vk_headless_context() {
     if (ok) {
         test_maxwell_shader_compiler(vk);
         test_maxwell_sync_control_flow(vk);
+        test_maxwell_sync_limit(vk);
         test_maxwell_fmul_scale(vk);
         test_host_memory_import(vk);
     }
@@ -711,6 +770,7 @@ int main(int argc, char** argv) {
     } else {
         test_tegra_swizzle_roundtrip();
         test_astc_decoder();
+        test_sync_wait_delivers_counters();
         test_vk_headless_context();
     }
     if (g_fails == 0) {

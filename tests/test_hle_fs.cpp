@@ -25,7 +25,7 @@ void expect(bool ok, const char* what) {
     ++g_failures;
 }
 
-constexpr u32 kPathNotFound = 0x202, kPathExists = 0x402;
+constexpr u32 kPathNotFound = 0x202, kPathExists = 0x402, kTargetLocked = 0xE02;
 constexpr u64 kName = 0x1000, kName2 = 0x1400, kOut = 0x1800, kBuf = 0x2000;
 
 std::vector<b2::rt::u8> g_mem(0x10000);
@@ -47,6 +47,10 @@ void mount() { call("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", {guest_str
 u32 commit() { return call("_ZN2nn2fs14CommitSaveDataEPKc", {guest_str(kName, "SAVE")}); }
 u32 create(const std::string& path, u64 size) { return call("_ZN2nn2fs10CreateFileEPKcl", {guest_str(kName, path), size}); }
 void close(u64 h) { call("_ZN2nn2fs9CloseFileENS0_10FileHandleE", {h}); }
+
+u32 rename(const std::string& from, const std::string& to) {
+    return call("_ZN2nn2fs10RenameFileEPKcS2_", {guest_str(kName, from), guest_str(kName2, to)});
+}
 
 u32 open(const std::string& path, u64 mode, u64& h) {
     const u32 r = call("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", {kOut, guest_str(kName, path), mode});
@@ -87,6 +91,7 @@ void test_save_journal(const fs::path& dir) {
     close(h);
     expect(disk_read(save) == "old-save", "Uncommitted write leaves the real save intact");
     expect(guest_read("SAVE:/save.sav") == "NEW-save", "The game reads its uncommitted write");
+    expect(guest_read("SAVE:/./save.sav") == "NEW-save" && guest_read("SAVE:/sub/..//save.sav") == "NEW-save", "Any spelling of the path finds it");
     expect(commit() == 0 && disk_read(save) == "NEW-save", "Commit replaces the save");
     expect(files_in(dir) == 1, "Commit leaves no staged file");
 
@@ -116,8 +121,8 @@ void test_new_and_resized_files(const fs::path& dir) {
 
     expect(open("SAVE:/slot.sav", 1, h) == 0 && write(h, 0, "x") != 0, "Read-only handles reject writes");
     close(h);
-    expect(call("_ZN2nn2fs10RenameFileEPKcS2_", {guest_str(kName, "SAVE:/slot.sav"), guest_str(kName2, "SAVE:/two.sav")}) == 0 &&
-           guest_read("SAVE:/two.sav") == "12345", "Rename");
+    expect(rename("SAVE:/slot.sav", "SAVE:/two.sav") == 0 && guest_read("SAVE:/two.sav") == "12345", "Rename");
+    expect(commit() == 0 && disk_read(dir / "two.sav") == "12345" && !fs::exists(dir / "slot.sav"), "Commit applies the rename");
     expect(call("_ZN2nn2fs10DeleteFileEPKc", {guest_str(kName, "SAVE:/two.sav")}) == 0 && !fs::exists(dir / "two.sav"), "Delete");
 }
 
@@ -144,6 +149,80 @@ void test_commit_while_save_is_open_elsewhere(const fs::path& dir) {
     expect(commit() == 0 && disk_read(save) == "HELDsave", "Commit still saves when the file cannot be replaced");
 }
 
+// A rename is part of the journal too: losing power before the commit must not lose the save
+void test_rename_is_journaled(const fs::path& dir) {
+    const std::string saved = disk_read(dir / "save.sav");
+    u64 h = 0;
+    mount();
+    open("SAVE:/save.sav", 2, h);
+    expect(rename("SAVE:/save.sav", "SAVE:/moved.sav") == kTargetLocked, "An open file cannot be renamed");
+    write(h, 0, "NEXT");
+    close(h);
+    expect(rename("SAVE:/save.sav", "SAVE:/moved.sav") == 0, "Rename a save with uncommitted writes");
+    expect(guest_read("SAVE:/save.sav") == "<missing>" && guest_read("SAVE:/moved.sav") == "NEXT" + saved.substr(4), "The game sees the rename at once");
+    expect(rename("SAVE:/save.sav", "SAVE:/other.sav") == kPathNotFound &&
+           call("_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", {kOut, guest_str(kName, "SAVE:/save.sav")}) == kPathNotFound, "The old name is gone");
+    mount();
+    expect(guest_read("SAVE:/save.sav") == saved && files_in(dir) == 1, "An uncommitted rename is undone");
+
+    expect(create("SAVE:/busy.sav", 4) == 0 && rename("SAVE:/save.sav", "SAVE:/busy.sav") == kPathExists, "Rename does not overwrite another file");
+    expect(rename("SAVE:/save.sav", "SAVE:/moved.sav") == 0 && create("SAVE:/save.sav", 2) == 0, "The old name can be used again");
+    expect(commit() == 0 && disk_read(dir / "moved.sav") == saved && fs::file_size(dir / "save.sav") == 2, "Commit keeps both files");
+    for (const char* name : {"busy.sav", "moved.sav", "save.sav"}) fs::remove(dir / name);
+}
+
+// Another program keeps the old name open: the commit cannot finish, and the game must not see that file come back
+void test_renamed_file_is_open_elsewhere(const fs::path& dir) {
+    std::ofstream(dir / "old.sav", std::ios::binary) << "data";
+    mount();
+    expect(rename("SAVE:/old.sav", "SAVE:/new.sav") == 0, "Rename a committed save");
+    {
+        std::ifstream held(dir / "old.sav", std::ios::binary);
+        expect(commit() != 0, "Commit reports that the old name is still there");
+        expect(disk_read(dir / "new.sav") == "data", "The new name is saved all the same");
+        expect(guest_read("SAVE:/old.sav") == "<missing>", "The old name stays hidden from the game");
+    }
+    expect(commit() == 0 && !fs::exists(dir / "old.sav") && guest_read("SAVE:/new.sav") == "data", "The next commit removes the old name");
+    fs::remove(dir / "old.sav");
+    fs::remove(dir / "new.sav");
+}
+
+void test_subfolders_and_listing(const fs::path& dir) {
+    mount();
+    expect(create("SAVE:/sub/slot.sav", 4) == 0, "Create in a subfolder");
+    mount();
+    expect(fs::is_empty(dir / "sub"), "An interrupted save in a subfolder is discarded");
+    fs::remove_all(dir / "sub");
+
+    std::ofstream(dir / "list.sav", std::ios::binary) << "small";
+    u64 h = 0;
+    open("SAVE:/list.sav", 6, h);
+    write(h, 0, "much larger");
+    constexpr u64 kEntries = 0x4000;
+    expect(call("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", {kOut, guest_str(kName, "SAVE:/"), 3}) == 0, "Open the save folder");
+    const u64 d = b2::rt::mem_read<u64>(kOut);
+    call("_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl", {kOut, kEntries, d, 4});
+    expect(b2::rt::mem_read<u64>(kOut) == 1 && b2::hle::read_guest_cstr(kEntries) == "list.sav", "A file being written is listed once");
+    expect(b2::rt::mem_read<u64>(kEntries + 0x308) == 11, "The listing shows the size the game wrote");
+    close(h);
+    mount();
+    fs::remove(dir / "list.sav");
+}
+
+// "saves" in Japanese: not representable in the usual Windows code pages
+void test_folder_outside_the_code_page(const fs::path& dir) {
+    const fs::path japanese = dir / L"\u30bb\u30fc\u30d6";
+    fs::create_directories(japanese);
+    b2::hle::fs_set_savedata_root(japanese);
+    try {
+        mount();
+        expect(create("SAVE:/save.sav", 4) == 0 && commit() == 0 && fs::file_size(japanese / "save.sav") == 4, "Save inside a folder with a Japanese name");
+    } catch (const std::exception& e) {
+        expect(false, e.what());
+    }
+    b2::hle::fs_set_savedata_root(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -159,6 +238,10 @@ int main() {
     test_new_and_resized_files(dir);
     test_commit_before_close(dir);
     test_commit_while_save_is_open_elsewhere(dir);
+    test_rename_is_journaled(dir);
+    test_renamed_file_is_open_elsewhere(dir);
+    test_subfolders_and_listing(dir);
+    test_folder_outside_the_code_page(dir);
 
     fs::remove_all(dir);
     if (g_failures == 0) {

@@ -548,7 +548,7 @@ struct NvnCommandBuffer {
     bool recording = false;
 };
 
-// Graphics pipeline cache key (pure Vulkan 1.3 core!)
+// Graphics pipeline cache key (pure Vulkan 1.3 core!). Compared and hashed as raw bytes, so it must not have padding.
 struct PipelineKey {
     VkShaderModule vs = VK_NULL_HANDLE;
     VkShaderModule fs = VK_NULL_HANDLE;
@@ -559,8 +559,8 @@ struct PipelineKey {
     u32 samples = 1;
     u32 prim_class = 2;  // 0=point, 1=line, 2=triangle
     u32 poly_mode = 2;   // FILL
-    u8 blend_enables = 0;
-    u8 depth_clamp = 0;
+    u32 blend_enables = 0;
+    u32 depth_clamp = 0;
     u32 color_masks = 0xFFFFFFFFu;
     std::array<PackedBlendState, 8> blends{};
     u32 num_attribs = 0;
@@ -573,6 +573,7 @@ struct PipelineKey {
         return std::memcmp(this, &o, sizeof(PipelineKey)) == 0;
     }
 };
+static_assert(std::has_unique_object_representations_v<PipelineKey>);
 
 struct PipelineKeyHash {
     std::size_t operator()(const PipelineKey& k) const {
@@ -1270,6 +1271,27 @@ struct NvnVulkanEngine {
         }
         slot.pending_readbacks.clear();
         slot.readback_cursor = 0;
+    }
+
+    // A fence does not make GPU writes visible to the CPU by itself: call this after copying to a buffer that the CPU reads.
+    static void make_copies_host_visible(VkCommandBuffer cmd) {
+        auto mb = vk_init<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        auto dep = vk_init<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cmd, &dep);
+    }
+
+    // Two frames may write the same address: deliver their results oldest first, so that the newest one stays.
+    std::array<FrameSlot*, kFramesInFlight> slots_oldest_first() {
+        std::array<FrameSlot*, kFramesInFlight> slots{};
+        for (u32 i = 0; i < kFramesInFlight; ++i) slots[i] = &frame_slots[i];
+        std::sort(slots.begin(), slots.end(), [](const FrameSlot* a, const FrameSlot* b) { return a->submit_serial < b->submit_serial; });
+        return slots;
     }
 
     VkImageView dummy_view_for_binding(u32 binding) const {
@@ -3061,6 +3083,7 @@ struct NvnVulkanEngine {
                                     bic.imageExtent = {dst.width, dst.height, 1};
                                     vkCmdCopyImageToBuffer(frame_cmd, dst.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                                            slot.readback_buf, 1, &bic);
+                                    make_copies_host_visible(frame_cmd);
                                     slot.pending_readbacks.push_back(
                                         {aligned_off, dst.cpu_va, dst.width, dst.height, bpp, dst.stride});
                                     slot.readback_cursor = aligned_off + copy_bytes;
@@ -3223,7 +3246,7 @@ struct NvnVulkanEngine {
 
         transition_tex(slot.present_cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkImageLayout sw_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (out_x > 0 || out_y > 0) {  // Black bars
+        if (out_w < static_cast<i32>(ext.width) || out_h < static_cast<i32>(ext.height)) {  // Black bars, even if only 1 pixel wide
             transition_raw(slot.present_cmd, sw_img, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, sw_layout, VK_IMAGE_LAYOUT_GENERAL);
             sw_layout = VK_IMAGE_LAYOUT_GENERAL;
             const VkClearColorValue black{};
@@ -3446,6 +3469,7 @@ struct NvnVulkanEngine {
         bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         bic.imageExtent = {t.width, t.height, 1};
         vkCmdCopyImageToBuffer(cmd, t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ring_buf, 1, &bic);
+        make_copies_host_visible(cmd);
         vk.end_immediate(cmd);
 
         std::error_code ec;
@@ -3610,21 +3634,21 @@ void nvn_mp_invalidate_range(CpuContext& ctx) {
     if (pit == g_eng.pools.end() || pit->second.cpu_va == 0 || sz == 0) return;
     const u64 req_start = pit->second.cpu_va + off;
     const u64 req_end = req_start + sz;
-    for (auto& fs : g_eng.frame_slots) {
+    for (auto* fs : g_eng.slots_oldest_first()) {
         bool overlap = false;
-        for (const auto& rb : fs.pending_readbacks) {
+        for (const auto& rb : fs->pending_readbacks) {
             const u64 r_end = rb.dst_cpu_va + static_cast<u64>(std::max(rb.dst_stride, rb.width * rb.bpp)) * rb.height;
             if (rb.dst_cpu_va < req_end && r_end > req_start) {
                 overlap = true;
                 break;
             }
         }
-        for (const auto& pc : fs.pending_counters) {
+        for (const auto& pc : fs->pending_counters) {
             if (pc.dst_cpu_va < req_end && pc.dst_cpu_va + NvnVulkanEngine::kNvnCounterReportSize > req_start) overlap = true;
         }
         if (overlap) {
-            vkWaitForFences(g_eng.vk.device(), 1, &fs.cmd_fence, VK_TRUE, UINT64_MAX);
-            g_eng.drain_slot_readbacks(fs);
+            vkWaitForFences(g_eng.vk.device(), 1, &fs->cmd_fence, VK_TRUE, UINT64_MAX);
+            g_eng.drain_slot_readbacks(*fs);
         }
     }
 }
@@ -4054,7 +4078,7 @@ void nvn_queue_finish(CpuContext&) {
     std::lock_guard<std::mutex> lk(g_eng.mtx);
     if (!g_eng.initialized) return;
     vkDeviceWaitIdle(g_eng.vk.device());
-    for (auto& fs : g_eng.frame_slots) g_eng.drain_slot_readbacks(fs);
+    for (auto* fs : g_eng.slots_oldest_first()) g_eng.drain_slot_readbacks(*fs);
 }
 void nvn_queue_fence_sync(CpuContext& ctx) {
     std::lock_guard<std::mutex> lk(g_eng.mtx);
@@ -4067,11 +4091,17 @@ void nvn_sync_wait(CpuContext& ctx) {
     ctx.x[0] = 0;  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     if (!g_eng.initialized || it == g_eng.syncs.end()) return;
     const auto& slot = g_eng.frame_slots[it->second.slot];
-    if (slot.submit_serial != it->second.serial) return;  // Slot reused since: submit_commands already waited for it
     VkDevice dev = g_eng.vk.device();
-    if (vkGetFenceStatus(dev, slot.cmd_fence) == VK_SUCCESS) return;
-    const VkResult r = vkWaitForFences(dev, 1, &slot.cmd_fence, VK_TRUE, timeout_ns);
-    ctx.x[0] = (r == VK_SUCCESS) ? 1 : (r == VK_TIMEOUT) ? 2 : 3;  // CONDITION_SATISFIED : TIMEOUT_EXPIRED : FAILED
+    // A different serial means that the slot was reused since: submit_commands already waited for this submission
+    if (slot.submit_serial == it->second.serial && vkGetFenceStatus(dev, slot.cmd_fence) != VK_SUCCESS) {
+        const VkResult r = vkWaitForFences(dev, 1, &slot.cmd_fence, VK_TRUE, timeout_ns);
+        ctx.x[0] = (r == VK_SUCCESS) ? 1 : (r == VK_TIMEOUT) ? 2 : 3;  // CONDITION_SATISFIED : TIMEOUT_EXPIRED : FAILED
+        if (r != VK_SUCCESS) return;
+    }
+    // The GPU has finished everything up to the sync, so the game may now read the results from memory
+    for (auto* fs : g_eng.slots_oldest_first()) {
+        if (fs->submit_serial <= it->second.serial) g_eng.drain_slot_readbacks(*fs);
+    }
 }
 
 // ---- Inline POD State Object Builders ----

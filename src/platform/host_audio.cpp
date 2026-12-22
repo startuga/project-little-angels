@@ -27,16 +27,15 @@ bool HostAudioOut::open(u32 sample_rate, u32 channels) {
         return true;
     }
 
-    if (!SDL_WasInit(SDL_INIT_AUDIO)) {
-        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-            std::fprintf(stderr, "[b2_audio] WARNING: SDL_InitSubSystem(AUDIO) failed: %s (running muted)\n",
-                         SDL_GetError());
-            std::fflush(stderr);
-            open_ = true;
-            return true;
-        }
-        sdl_audio_inited_ = true;
+    // SDL counts these calls, so each output takes its own and close() gives it back
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        std::fprintf(stderr, "[b2_audio] WARNING: SDL_InitSubSystem(AUDIO) failed: %s (running muted)\n",
+                     SDL_GetError());
+        std::fflush(stderr);
+        open_ = true;
+        return true;
     }
+    sdl_audio_inited_ = true;
 
     SDL_AudioSpec spec{};
     spec.format = SDL_AUDIO_S16;

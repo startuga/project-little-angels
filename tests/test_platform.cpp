@@ -2,6 +2,7 @@
 #include "platform/host_input.hpp"
 
 #include <SDL3/SDL.h>
+#include <windows.h>
 
 #include <cmath>
 #include <cstdio>
@@ -158,13 +159,29 @@ void test_host_audio_muted() {
     CHECK(!ao.is_open());
 }
 
+// SDL counts who uses the audio system: closing one output must not shut it down for the other
+void test_two_audio_outputs() {
+    SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+    b2::platform::audio_config().muted = false;
+    b2::platform::HostAudioOut first, second;
+    CHECK(first.open(48000, 2));
+    CHECK(second.open(48000, 2));
+    first.close();
+    CHECK(SDL_WasInit(SDL_INIT_AUDIO) != 0);
+    second.close();
+    CHECK(SDL_WasInit(SDL_INIT_AUDIO) == 0);
+    b2::platform::audio_config().muted = true;
+}
+
 }  // namespace
 
 int main() {
+    CHECK(GetACP() == CP_UTF8);  // utf8.manifest reaches every program, so paths and arguments may use any language
     test_bayonetta_pc_keyboard_mouse_bindings();
     test_auto_input_script();
     test_click_locks_mouse();
     test_host_audio_muted();
+    test_two_audio_outputs();
     if (g_fails == 0) {
         std::printf("[b2_platform_tests] ALL PASSED!\n");
         return 0;

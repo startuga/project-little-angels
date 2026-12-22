@@ -10,6 +10,7 @@
 
 #include <io.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -32,6 +33,7 @@ constexpr u32 kResultSuccess       = 0x00000000u;
 constexpr u32 kResultPathNotFound  = 0x00000202u;  // Module 2 (FS), Desc 1
 constexpr u32 kResultPathExists    = 0x00000402u;
 constexpr u32 kResultIoError       = 0x00000602u;
+constexpr u32 kResultTargetLocked  = 0x00000E02u;  // The file is open
 
 std::mutex g_fs_mtx;
 fs::path g_romfs_root;
@@ -46,8 +48,14 @@ struct OpenFileEntry {
     bool on_staged = false;  // fp already points at the staged copy, open for writing
 };
 
+struct DirEntry {
+    std::string name;
+    bool is_dir = false;
+    i64 size = 0;
+};
+
 struct OpenDirEntry {
-    std::vector<fs::directory_entry> entries;
+    std::vector<DirEntry> entries;
     std::size_t cursor = 0;
 };
 
@@ -57,9 +65,11 @@ std::unordered_map<u64, OpenDirEntry> g_open_dirs;
 
 // Save data is journaled like on the console: writes go to "<file>.b2new", which replaces the real file only at
 // CommitSaveData. A crash or a closed window mid-save leaves the previous save intact.
+// A rename stages the file under its new name and keeps the real one, hidden from the game, until the commit.
 // The helpers below need g_fs_mtx held.
 constexpr const char* kStagedSuffix = ".b2new";
-std::set<fs::path> g_staged;  // Files with a staged copy, by their real path
+std::set<fs::path> g_staged;        // Files with a staged copy, by their real path
+std::set<fs::path> g_renamed_away;  // Real files that the commit removes, or replaces if the name is in use again
 
 fs::path staged_path(const fs::path& host) {
     fs::path p = host;
@@ -67,15 +77,20 @@ fs::path staged_path(const fs::path& host) {
     return p;
 }
 
-fs::path newest_path(const fs::path& host) { return g_staged.count(host) ? staged_path(host) : host; }
+// Where the game's current version of a file is; empty if it was renamed away.
+fs::path newest_path(const fs::path& host) {
+    if (g_staged.count(host)) return staged_path(host);
+    return g_renamed_away.count(host) ? fs::path() : host;
+}
 
 void discard_staged() {
     std::error_code ec;
-    for (const auto& e : fs::directory_iterator(g_savedata_root, ec)) {
+    for (fs::recursive_directory_iterator it(g_savedata_root, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code rm_ec;
-        if (e.path().extension() == kStagedSuffix) fs::remove(e.path(), rm_ec);
+        if (it->path().extension() == kStagedSuffix) fs::remove(it->path(), rm_ec);
     }
     g_staged.clear();
+    g_renamed_away.clear();
 }
 
 // Point a writable handle at the staged copy, creating it on the first write.
@@ -125,7 +140,8 @@ bool resolve_guest_path(const std::string& guest_path, fs::path& out_host) {
     std::lock_guard<std::mutex> lk(g_fs_mtx);
     auto it = g_mounts.find(mount);
     if (it == g_mounts.end() || it->second.empty()) return false;
-    out_host = rel.empty() ? it->second : (it->second / fs::path(rel));
+    // Normalized, because g_staged and g_renamed_away look files up by path
+    out_host = (rel.empty() ? it->second : it->second / fs::path(rel)).lexically_normal();
     return true;
 }
 
@@ -169,17 +185,29 @@ void hle_fs_commit_save(CpuContext& ctx) {
     hle_log("nn::fs", "CommitSaveData(\"%s\")", read_guest_cstr(ctx.x[0]).c_str());
     std::lock_guard<std::mutex> lk(g_fs_mtx);
     ctx.x[0] = kResultSuccess;
-    for (auto it = g_staged.begin(); it != g_staged.end();) {
-        if (commit_staged(*it)) {
-            // The staged copy survives if the game still has it open; keep it for the writes that may follow
-            std::error_code ec;
-            it = fs::exists(staged_path(*it), ec) ? std::next(it) : g_staged.erase(it);
-        } else {
-            hle_error("nn::fs", "Could not save \"%s\" (Windows error %lu)", it->string().c_str(), GetLastError());
+    // Renamed files stay under their old name until every other file is in place, so none is lost if this stops halfway
+    std::vector<fs::path> order(g_staged.begin(), g_staged.end());
+    std::stable_partition(order.begin(), order.end(), [](const fs::path& p) { return !g_renamed_away.count(p); });
+    std::error_code ec;
+    for (const fs::path& host : order) {
+        if (ctx.x[0] != kResultSuccess && g_renamed_away.count(host)) return;
+        if (!commit_staged(host)) {
+            hle_error("nn::fs", "Could not save \"%s\" (Windows error %lu)", host.string().c_str(), GetLastError());
             ctx.x[0] = kResultIoError;
-            ++it;
+            continue;
         }
+        g_renamed_away.erase(host);
+        // The staged copy survives if the game still has it open; keep it for the writes that may follow
+        if (!fs::exists(staged_path(host), ec)) g_staged.erase(host);
     }
+    if (ctx.x[0] != kResultSuccess) return;
+    std::erase_if(g_renamed_away, [&](const fs::path& host) {
+        fs::remove(host, ec);
+        if (!ec) return true;
+        hle_error("nn::fs", "Could not remove \"%s\" after its rename (Windows error %d)", host.string().c_str(), ec.value());
+        ctx.x[0] = kResultIoError;
+        return false;  // Still hidden from the game; the next commit tries again
+    });
 }
 
 void hle_fs_unmount(CpuContext& ctx) {
@@ -353,7 +381,9 @@ void hle_fs_delete_file(CpuContext& ctx) {
     std::lock_guard<std::mutex> lk(g_fs_mtx);
     std::error_code ec;
     const bool staged_removed = g_staged.erase(host) != 0 && fs::remove(staged_path(host), ec);
-    ctx.x[0] = (fs::remove(host, ec) || staged_removed) ? kResultSuccess : kResultPathNotFound;
+    // The game deletes saves without a commit, so this is immediate. A renamed file is still needed under its old name.
+    const bool removed = !g_renamed_away.count(host) && fs::remove(host, ec);
+    ctx.x[0] = (removed || staged_removed) ? kResultSuccess : kResultPathNotFound;
 }
 
 void hle_fs_rename_file(CpuContext& ctx) {
@@ -365,18 +395,21 @@ void hle_fs_rename_file(CpuContext& ctx) {
     }
     std::lock_guard<std::mutex> lk(g_fs_mtx);
     std::error_code ec;
+    if (!fs::is_regular_file(newest_path(src), ec)) { ctx.x[0] = kResultPathNotFound; return; }
+    if (fs::exists(newest_path(dst), ec)) { ctx.x[0] = kResultPathExists; return; }
+    for (const auto& [h, f] : g_open_files) {
+        if (f.host_path == src) { ctx.x[0] = kResultTargetLocked; return; }
+    }
     if (g_staged.count(src)) {
         fs::rename(staged_path(src), staged_path(dst), ec);
-        if (!ec) {
-            g_staged.erase(src);
-            g_staged.insert(dst);
-            std::error_code rm_ec;
-            fs::remove(src, rm_ec);
-        }
     } else {
-        fs::rename(src, dst, ec);
+        fs::copy_file(src, staged_path(dst), fs::copy_options::overwrite_existing, ec);
     }
-    ctx.x[0] = ec ? kResultIoError : kResultSuccess;
+    if (ec) { ctx.x[0] = kResultIoError; return; }
+    g_staged.erase(src);
+    g_staged.insert(dst);
+    if (fs::exists(src, ec)) g_renamed_away.insert(src);
+    ctx.x[0] = kResultSuccess;
 }
 
 void hle_fs_set_file_size(CpuContext& ctx) {
@@ -411,26 +444,28 @@ void hle_fs_open_dir(CpuContext& ctx) {
     const u64 out_h = ctx.x[0];
     const std::string path = read_guest_cstr(ctx.x[1]);
     fs::path host;
-    if (!resolve_guest_path(path, host) || !fs::is_directory(host)) {
+    std::error_code ec;
+    if (!resolve_guest_path(path, host) || !fs::is_directory(host, ec)) {
         hle_log("nn::fs", "OpenDirectory(\"%s\") -> NOT FOUND (host=\"%s\")", path.c_str(), host.string().c_str());
         ctx.x[0] = kResultPathNotFound;
         return;
     }
     OpenDirEntry d{};
-    for (const auto& e : fs::directory_iterator(host)) {
-        // A staged copy only counts as an entry of its own while the real file does not exist yet
-        fs::path real = e.path();
-        if (real.extension() == kStagedSuffix && fs::exists(real.replace_extension())) continue;
-        d.entries.push_back(e);
+    std::lock_guard<std::mutex> lk(g_fs_mtx);
+    for (fs::directory_iterator it(host, ec), end; !ec && it != end; it.increment(ec)) {
+        fs::path real = it->path();
+        if (real.extension() == kStagedSuffix) real.replace_extension();
+        if (it->path() != newest_path(real)) continue;  // List each file once, as the game last left it
+        std::error_code entry_ec;
+        const bool is_dir = it->is_directory(entry_ec);
+        const auto size = is_dir ? 0 : fs::file_size(it->path(), entry_ec);
+        d.entries.push_back({real.filename().string(), is_dir, entry_ec ? 0 : static_cast<i64>(size)});
     }
     const u64 h = g_next_handle.fetch_add(1);
-    {
-        std::lock_guard<std::mutex> lk(g_fs_mtx);
-        g_open_dirs[h] = std::move(d);
-    }
     mem_write<u64>(out_h, h);
     hle_log("nn::fs", "OpenDirectory(\"%s\") -> handle=%llu (%zu entries)",
-            path.c_str(), static_cast<unsigned long long>(h), g_open_dirs[h].entries.size());
+            path.c_str(), static_cast<unsigned long long>(h), d.entries.size());
+    g_open_dirs[h] = std::move(d);
     ctx.x[0] = kResultSuccess;
 }
 
@@ -461,11 +496,9 @@ void hle_fs_read_dir(CpuContext& ctx) {
         const auto& e = it->second.entries[it->second.cursor++];
         const u64 dst = buf_va + static_cast<u64>(written) * 0x310ULL;
         std::memset(g_mem_base + dst, 0, 0x310);
-        const fs::path file = e.path().extension() == kStagedSuffix ? e.path().stem() : e.path().filename();
-        const std::string name = file.string();
-        std::memcpy(g_mem_base + dst, name.c_str(), std::min<std::size_t>(name.size(), 0x300));
-        mem_write<u8>(dst + 0x304, e.is_directory() ? 0u : 1u);
-        mem_write<i64>(dst + 0x308, e.is_regular_file() ? static_cast<i64>(e.file_size()) : 0);
+        std::memcpy(g_mem_base + dst, e.name.c_str(), std::min<std::size_t>(e.name.size(), 0x300));
+        mem_write<u8>(dst + 0x304, e.is_dir ? 0u : 1u);
+        mem_write<i64>(dst + 0x308, e.size);
         ++written;
     }
     mem_write<i64>(out_cnt_va, written);

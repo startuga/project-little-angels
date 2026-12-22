@@ -616,7 +616,8 @@ constexpr u32 kUnresolvedSync = 0xFFFFFFFFu;
 // SSY pushes a reconvergence address and SYNC pops it and jumps there. Walk the control flow from the entry
 // point carrying that stack, and return the jump target of every reachable SYNC (byte_off -> target).
 // A SYNC with no target, or with different targets on different paths, maps to kUnresolvedSync.
-std::map<u32, u32> resolve_sync_targets(const std::vector<DecodedInsn>& insns) {
+// Clears `complete` if the shader is over a limit: then some path was not followed, and any target may be only one of several.
+std::map<u32, u32> resolve_sync_targets(const std::vector<DecodedInsn>& insns, bool& complete) {
     constexpr std::size_t kMaxDepth = 16;
     constexpr std::size_t kMaxStates = 8192;
     std::map<u32, std::size_t> index_of;
@@ -630,7 +631,12 @@ std::map<u32, u32> resolve_sync_targets(const std::vector<DecodedInsn>& insns) {
         const auto it = index_of.find(target);
         if (it != index_of.end()) work.emplace_back(it->second, stack);
     };
-    while (!work.empty() && seen.size() < kMaxStates) {
+    complete = true;
+    while (!work.empty()) {
+        if (seen.size() >= kMaxStates) {
+            complete = false;
+            break;
+        }
         auto [i, stack] = std::move(work.back());
         work.pop_back();
         if (!seen.insert({i, stack}).second) continue;
@@ -639,7 +645,10 @@ std::map<u32, u32> resolve_sync_targets(const std::vector<DecodedInsn>& insns) {
             const u32 top12 = bits(d.raw, 63, 52);
             const bool always = bits(d.raw, 19, 16) == 7u;  // predicate PT
             if (top12 == 0xE29u) {  // SSY
-                if (stack.size() >= kMaxDepth) break;
+                if (stack.size() >= kMaxDepth) {
+                    complete = false;
+                    break;
+                }
                 stack.push_back(branch_target(d));
             } else if (bits(d.raw, 63, 48) == 0xF0F8u) {  // SYNC
                 const bool cc_always = bits(d.raw, 4, 0) == 0xFu;
@@ -659,6 +668,11 @@ std::map<u32, u32> resolve_sync_targets(const std::vector<DecodedInsn>& insns) {
             }
         }
     }
+    if (!complete) {  // A SYNC that was not reached may still run, so do not take it for dead code
+        for (const DecodedInsn& d : insns) {
+            if (bits(d.raw, 63, 48) == 0xF0F8u) targets.emplace(d.byte_off, kUnresolvedSync);
+        }
+    }
     return targets;
 }
 
@@ -675,6 +689,7 @@ struct ShaderState {
     u32 run_var = 0;           // Function-scope bool running (only if multi-block loop)
     bool use_loop = false;
     std::map<u32, u32> sync_targets;  // SYNC byte_off -> jump target (see resolve_sync_targets)
+    bool sync_complete = true;
 
     std::vector<u32> iface_vars;
     u32 pos_var = 0;           // VS Output BuiltIn Position (vec4)
@@ -1076,11 +1091,12 @@ struct ShaderState {
         if (top16 == 0xF0F8u) {
             const auto it = sync_targets.find(d.byte_off);
             if (it == sync_targets.end()) return true;  // unreachable code
-            if (it->second == kUnresolvedSync) {
+            const bool unresolved = it->second == kUnresolvedSync;
+            if (unresolved || !sync_complete) {  // Over a limit, still take the known jump, but report it
                 ++num_unsupported;
                 unsupported_insns.push_back(insn);
-                return true;
             }
+            if (unresolved) return true;
             if (it->second == next_pc) return true;  // already at the reconvergence point
             emit_jump(pred_idx, pred_neg, it->second, next_pc);
             terminated_block = true;
@@ -2179,7 +2195,7 @@ bool compile_maxwell_to_spirv(
     }
 
     // Split into basic blocks if any BRA or SYNC really jumps (self-branch padding after EXIT does not count)
-    st.sync_targets = resolve_sync_targets(insns);
+    st.sync_targets = resolve_sync_targets(insns, st.sync_complete);
     std::set<u32> block_starts;
     block_starts.insert(insns[0].byte_off);
     for (std::size_t i = 0; i < insns.size(); ++i) {

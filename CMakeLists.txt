@@ -60,6 +60,10 @@ add_library(b2_common STATIC
 )
 target_include_directories(b2_common PUBLIC src)
 target_link_libraries(b2_common PUBLIC b2_warnings)
+if(WIN32)
+    # Every program takes and passes paths as UTF-8, so that any folder name works
+    target_sources(b2_common INTERFACE "${CMAKE_SOURCE_DIR}/src/platform/utf8.manifest")
+endif()
 
 add_library(b2_loader STATIC
     src/loader/nso.cpp
