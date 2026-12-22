@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 
 namespace b2::gfx {
 
@@ -58,6 +59,8 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
 
     std::vector<const char*> inst_exts;
     if (!headless_) {
+        // Closing the window asks for confirmation (see poll_events), so it must not post SDL_EVENT_QUIT by itself.
+        SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
             err = std::string("SDL_Init failed: ") + SDL_GetError();
             return false;
@@ -421,19 +424,60 @@ void VkContext::destroy_swapchain() {
     }
 }
 
-bool VkContext::recreate_swapchain(u32 w, u32 h) {
-    if (headless_ || device_ == VK_NULL_HANDLE || w == 0 || h == 0) return false;
+bool VkContext::ensure_swapchain() {
+    if (headless_ || device_ == VK_NULL_HANDLE) return false;
+    if (swapchain_ != VK_NULL_HANDLE && !swapchain_stale_) return true;
+
+    VkSurfaceCapabilitiesKHR caps{};
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys_dev_, surface_, &caps) != VK_SUCCESS) return false;
+    if (caps.currentExtent.width == 0 || caps.currentExtent.height == 0) return false;  // Minimized
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window_, &w, &h);
+
     vkDeviceWaitIdle(device_);
     destroy_swapchain();
     std::string err;
-    return create_swapchain(w, h, err);
+    if (!create_swapchain(static_cast<u32>(std::max(w, 1)), static_cast<u32>(std::max(h, 1)), err)) {
+        std::fprintf(stderr, "[b2_gfx] ERROR: could not resize the window output: %s\n", err.c_str());
+        destroy_swapchain();
+        return false;
+    }
+    swapchain_stale_ = false;
+    return true;
+}
+
+// Lock-On is Alt and items are on 1-4, so Alt+F4 is easy to hit in a fight: never lose progress without asking.
+bool VkContext::confirm_close() {
+    std::fprintf(stderr, "[b2_gfx] Window close requested, asking for confirmation.\n");
+    std::fflush(stderr);
+    constexpr int kQuit = 1;
+    const SDL_MessageBoxButtonData buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Keep playing"},
+        {0, kQuit, "Quit"},
+    };
+    SDL_MessageBoxData box{};
+    box.flags = SDL_MESSAGEBOX_WARNING;
+    box.window = window_;
+    box.title = "Quit Bayonetta 2?";
+    box.message = "Progress since the last save will be lost.";
+    box.numbuttons = static_cast<int>(std::size(buttons));
+    box.buttons = buttons;
+    int choice = 0;
+    if (!SDL_ShowMessageBox(&box, &choice)) return true;  // no dialog available: honour the request
+    SDL_FlushEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED);      // repeated clicks must not reopen it
+    return choice == kQuit;
 }
 
 bool VkContext::poll_events() {
     if (headless_) return true;
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
-        if (ev.type == SDL_EVENT_QUIT) return false;
+        if (ev.type == SDL_EVENT_QUIT) {
+            std::fprintf(stderr, "[b2_gfx] Quit requested by the console or the system.\n");
+            return false;
+        }
+        if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && confirm_close()) return false;
+        if (ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) swapchain_stale_ = true;
         b2::platform::input_handle_sdl_event(ev, window_);
     }
     return true;

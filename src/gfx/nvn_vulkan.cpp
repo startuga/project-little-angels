@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1913,6 +1914,26 @@ struct NvnVulkanEngine {
         return mod;
     }
 
+    // Shader inputs the game leaves without an attribute read (0, 0, 0, 1) on the console. They get a one-component
+    // attribute over the zeroed start of ring_buf, since Vulkan fills the missing components with (0, 0, 1).
+    struct MissingInputs {
+        u32 locations = 0;
+        u32 binding = 0;  // First stream that no attribute uses
+    };
+    template <typename GetAttrib>
+    static MissingInputs find_missing_inputs(u32 vs_input_mask, u32 num_attribs, GetAttrib&& get_attrib) {
+        u32 supplied = 0, streams = 0;
+        for (u32 i = 0; i < num_attribs && i < 16; ++i) {
+            const PackedVertexAttrib a = get_attrib(i);
+            if (!a.valid()) continue;
+            streams |= 1u << a.stream();
+            if (nvn_format_info(a.format()).vk_format != VK_FORMAT_UNDEFINED) supplied |= 1u << i;
+        }
+        MissingInputs m{vs_input_mask & ~supplied & 0xFFFFu, static_cast<u32>(std::countr_one(streams))};
+        if (m.binding >= 16u) m.locations = 0;
+        return m;
+    }
+
     VkPipeline get_or_create_pipeline(const PipelineKey& key) {
         auto it = pipeline_cache.find(key);
         if (it != pipeline_cache.end()) return it->second;
@@ -1945,6 +1966,11 @@ struct NvnVulkanEngine {
             vattrs.push_back(ad);
             used_stream_mask |= (1u << a.stream());
         }
+        const MissingInputs missing = find_missing_inputs(key.vs_input_mask, key.num_attribs, [&](u32 i) { return PackedVertexAttrib{key.attrib_raw[i]}; });
+        for (u32 i = 0; i < 16; ++i) {
+            if (missing.locations & (1u << i)) vattrs.push_back({i, missing.binding, VK_FORMAT_R32_SFLOAT, 0});
+        }
+        if (missing.locations) vbinds.push_back({missing.binding, 0, VK_VERTEX_INPUT_RATE_VERTEX});
         for (u32 s = 0; s < 16; ++s) {
             if (!(used_stream_mask & (1u << s))) continue;
             PackedVertexStream st{};
@@ -2576,6 +2602,11 @@ struct NvnVulkanEngine {
                 }
                 vkCmdBindVertexBuffers(frame_cmd, s, 1, &vb, &vboff);
             }
+            const MissingInputs missing = find_missing_inputs(vs_state.prog_stage->compiled.input_attr_mask, cur_num_attribs, [&](u32 i) { return cur_attribs[i]; });
+            if (missing.locations) {
+                const VkDeviceSize zero = 0;
+                vkCmdBindVertexBuffers(frame_cmd, missing.binding, 1, &ring_buf, &zero);
+            }
             return true;
         };
 
@@ -3149,6 +3180,94 @@ struct NvnVulkanEngine {
         prof_submit_ms += std::chrono::duration<double, std::milli>(SteadyClock::now() - t_sub_start).count();
     }
 
+    // Blits the finished frame to the window, keeping its aspect ratio. Skips the frame while minimized.
+    void present_to_window(NvnTexture& src) {
+        if (!vk.ensure_swapchain()) return;
+        VkDevice dev = vk.device();
+        FrameSlot& slot = frame_slots[cur_slot];
+        // Wait only for this slot's PREVIOUS present (2 frames ago -> normally already signaled!)
+        vkWaitForFences(dev, 1, &slot.present_fence, VK_TRUE, UINT64_MAX);
+
+        u32 img_idx = 0;
+        auto acquire = [&] {
+            return vkAcquireNextImageKHR(dev, vk.swapchain(), UINT64_MAX, slot.img_avail_sem, VK_NULL_HANDLE, &img_idx);
+        };
+        VkResult ar = acquire();
+        if (ar == VK_ERROR_OUT_OF_DATE_KHR) {  // Resized since the last frame; the semaphore was not signaled
+            vk.mark_swapchain_stale();
+            if (!vk.ensure_swapchain()) return;
+            ar = acquire();
+        }
+        if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) return;
+
+        while (render_done_sems.size() < vk.swapchain_images().size()) {  // A new swapchain may have more images
+            auto sci = vk_init<VkSemaphoreCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
+            VkSemaphore sem = VK_NULL_HANDLE;
+            vkCreateSemaphore(dev, &sci, nullptr, &sem);
+            render_done_sems.push_back(sem);
+        }
+        VkImage sw_img = vk.swapchain_images()[img_idx];
+        const VkExtent2D ext = vk.swapchain_extent();
+
+        vkResetFences(dev, 1, &slot.present_fence);
+        vkResetCommandBuffer(slot.present_cmd, 0);
+        auto bi = vk_init<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(slot.present_cmd, &bi);
+
+        const double scale = std::min(static_cast<double>(ext.width) / src.width, static_cast<double>(ext.height) / src.height);
+        const i32 out_w = std::clamp(static_cast<i32>(std::lround(src.width * scale)), 1, static_cast<i32>(ext.width));
+        const i32 out_h = std::clamp(static_cast<i32>(std::lround(src.height * scale)), 1, static_cast<i32>(ext.height));
+        const i32 out_x = (static_cast<i32>(ext.width) - out_w) / 2;
+        const i32 out_y = (static_cast<i32>(ext.height) - out_h) / 2;
+
+        transition_tex(slot.present_cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkImageLayout sw_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (out_x > 0 || out_y > 0) {  // Black bars
+            transition_raw(slot.present_cmd, sw_img, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, sw_layout, VK_IMAGE_LAYOUT_GENERAL);
+            sw_layout = VK_IMAGE_LAYOUT_GENERAL;
+            const VkClearColorValue black{};
+            const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(slot.present_cmd, sw_img, sw_layout, &black, 1, &whole);
+        }
+        transition_raw(slot.present_cmd, sw_img, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, sw_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+        VkImageBlit bl{};
+        bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        bl.srcOffsets[1] = {static_cast<i32>(src.width), static_cast<i32>(src.height), 1};
+        bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        bl.dstOffsets[0] = {out_x, out_y, 0};
+        bl.dstOffsets[1] = {out_x + out_w, out_y + out_h, 1};
+        vkCmdBlitImage(slot.present_cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       sw_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+
+        transition_raw(slot.present_cmd, sw_img, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        vkEndCommandBuffer(slot.present_cmd);
+
+        VkSemaphore done_sem = render_done_sems[img_idx];
+        const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &slot.img_avail_sem;
+        si.pWaitDstStageMask = &wait_stage;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &slot.present_cmd;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &done_sem;
+        vkQueueSubmit(vk.graphics_queue(), 1, &si, slot.present_fence);
+
+        VkSwapchainKHR sc = vk.swapchain();
+        auto pi = vk_init<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
+        pi.waitSemaphoreCount = 1;
+        pi.pWaitSemaphores = &done_sem;
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &sc;
+        pi.pImageIndices = &img_idx;
+        const VkResult pr = vkQueuePresentKHR(vk.graphics_queue(), &pi);
+        if (ar == VK_SUBOPTIMAL_KHR || pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_OUT_OF_DATE_KHR) vk.mark_swapchain_stale();
+    }
+
     // -------------------------------------------------------------------------
     // Present NVNwindow Texture to Real Vulkan Swapchain + Optional PNG Readback
     // -------------------------------------------------------------------------
@@ -3182,65 +3301,10 @@ struct NvnVulkanEngine {
         if (wit != windows.end() && wit->second.present_interval >= 1u) {
             present_interval = std::min(wit->second.present_interval, 2u);
         }
-        if (initialized && !vk.is_headless() && src_tex && vk.swapchain() != VK_NULL_HANDLE) {
-            VkDevice dev = vk.device();
-            FrameSlot& slot = frame_slots[cur_slot];
-            // Wait only for this slot's PREVIOUS present (2 frames ago -> normally already signaled!)
-            vkWaitForFences(dev, 1, &slot.present_fence, VK_TRUE, UINT64_MAX);
-
-            u32 img_idx = 0;
-            const VkResult ar = vkAcquireNextImageKHR(dev, vk.swapchain(), UINT64_MAX, slot.img_avail_sem, VK_NULL_HANDLE, &img_idx);
-            if (ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR) {
-                VkImage sw_img = vk.swapchain_images()[img_idx];
-                const VkExtent2D ext = vk.swapchain_extent();
-
-                vkResetFences(dev, 1, &slot.present_fence);
-                vkResetCommandBuffer(slot.present_cmd, 0);
-                auto bi = vk_init<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
-                bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                vkBeginCommandBuffer(slot.present_cmd, &bi);
-
-                transition_tex(slot.present_cmd, *src_tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-                transition_raw(slot.present_cmd, sw_img, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
-                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-
-                VkImageBlit bl{};
-                bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                bl.srcOffsets[0] = {0, 0, 0};
-                bl.srcOffsets[1] = {static_cast<i32>(src_tex->width), static_cast<i32>(src_tex->height), 1};
-                bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                bl.dstOffsets[0] = {0, 0, 0};
-                bl.dstOffsets[1] = {static_cast<i32>(ext.width), static_cast<i32>(ext.height), 1};
-                vkCmdBlitImage(slot.present_cmd, src_tex->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               sw_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
-
-                transition_raw(slot.present_cmd, sw_img, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-                vkEndCommandBuffer(slot.present_cmd);
-
-                VkSemaphore done_sem = render_done_sems[img_idx % render_done_sems.size()];
-                const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-                auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
-                si.waitSemaphoreCount = 1;
-                si.pWaitSemaphores = &slot.img_avail_sem;
-                si.pWaitDstStageMask = &wait_stage;
-                si.commandBufferCount = 1;
-                si.pCommandBuffers = &slot.present_cmd;
-                si.signalSemaphoreCount = 1;
-                si.pSignalSemaphores = &done_sem;
-                vkQueueSubmit(vk.graphics_queue(), 1, &si, slot.present_fence);
-
-                VkSwapchainKHR sc = vk.swapchain();
-                auto pi = vk_init<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
-                pi.waitSemaphoreCount = 1;
-                pi.pWaitSemaphores = &done_sem;
-                pi.swapchainCount = 1;
-                pi.pSwapchains = &sc;
-                pi.pImageIndices = &img_idx;
-                vkQueuePresentKHR(vk.graphics_queue(), &pi);
-            }
+        if (initialized && !vk.is_headless()) {
+            if (src_tex) present_to_window(*src_tex);
             if (!vk.poll_events()) {
-                std::fprintf(stderr, "[b2_gfx] Window closed by user at frame %llu.\n",
+                std::fprintf(stderr, "[b2_gfx] Exiting at frame %llu.\n",
                              static_cast<unsigned long long>(f));
                 std::fflush(stderr);
                 shutdown_unlocked();

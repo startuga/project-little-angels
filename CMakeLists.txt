@@ -177,3 +177,15 @@ add_executable(b2_platform_tests
 )
 target_link_libraries(b2_platform_tests PRIVATE b2_platform b2_common b2_warnings)
 add_test(NAME b2_platform_tests COMMAND b2_platform_tests)
+
+add_executable(b2_fs_tests
+    tests/test_hle_fs.cpp
+)
+target_link_libraries(b2_fs_tests PRIVATE b2_hle b2_runtime b2_common b2_warnings)
+add_test(NAME b2_fs_tests COMMAND b2_fs_tests)
+
+add_executable(b2_hid_tests
+    tests/test_hle_hid.cpp
+)
+target_link_libraries(b2_hid_tests PRIVATE b2_hle b2_runtime b2_common b2_warnings)
+add_test(NAME b2_hid_tests COMMAND b2_hid_tests)

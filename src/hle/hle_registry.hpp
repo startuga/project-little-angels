@@ -41,5 +41,6 @@ void init_all_hle();
 // Utility helpers for guest strings & logging
 std::string read_guest_cstr(b2::rt::u64 guest_addr, std::size_t max_len = 4096);
 void hle_log(const char* tag, const char* fmt, ...);
+void hle_error(const char* tag, const char* fmt, ...);  // Printed even with --quiet
 
 }  // namespace b2::hle

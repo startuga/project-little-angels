@@ -95,16 +95,27 @@ std::string read_guest_cstr(b2::rt::u64 guest_addr, std::size_t max_len) {
     return std::string(p, n);
 }
 
-void hle_log(const char* tag, const char* fmt, ...) {
-    if (!g_trace_hle) return;
+static void hle_vlog(const char* tag, const char* fmt, va_list ap) {
     std::lock_guard<std::mutex> lk(g_log_mtx);
     std::fprintf(stderr, "[%s] ", tag);
-    va_list ap;
-    va_start(ap, fmt);
     std::vfprintf(stderr, fmt, ap);
-    va_end(ap);
     std::fprintf(stderr, "\n");
     std::fflush(stderr);
+}
+
+void hle_log(const char* tag, const char* fmt, ...) {
+    if (!g_trace_hle) return;
+    va_list ap;
+    va_start(ap, fmt);
+    hle_vlog(tag, fmt, ap);
+    va_end(ap);
+}
+
+void hle_error(const char* tag, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    hle_vlog(tag, fmt, ap);
+    va_end(ap);
 }
 
 }  // namespace b2::hle

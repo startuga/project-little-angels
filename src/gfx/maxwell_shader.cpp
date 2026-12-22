@@ -1299,6 +1299,7 @@ struct ShaderState {
         }
 
         // ---- FMUL (reg 0x5C68, cbuf 0x4C68, imm20f 0x3868/0x3968) ----
+        // bits 43:41 = scale applied to the product: 0=none, 1=/2, 2=/4, 3=/8, 4=*8, 5=*4, 6=*2
         if ((top16 & 0xFFF8u) == 0x5C68u || (top16 & 0xFFF8u) == 0x4C68u || (top16 & 0xFEF8u) == 0x3868u) {
             u32 b_f = 0;
             if ((top16 & 0xFFF8u) == 0x5C68u) {
@@ -1311,9 +1312,16 @@ struct ShaderState {
                 std::memcpy(&imm_f, &ib, 4);
                 b_f = sb.const_f32(imm_f);
             }
+            constexpr float kScales[8] = {1.0f, 0.5f, 0.25f, 0.125f, 8.0f, 4.0f, 2.0f, 1.0f};
+            const u32 scale = bits(insn, 43, 41);
             const u32 a_f = read_rf(ra);
             u32 res = sb.alloc_id();
             SpirvBuilder::emit_op(sb.body_, spv::OpFMul, {sb.t_f32_, res, a_f, b_f});
+            if (kScales[scale] != 1.0f) {
+                const u32 scaled = sb.alloc_id();
+                SpirvBuilder::emit_op(sb.body_, spv::OpFMul, {sb.t_f32_, scaled, res, sb.const_f32(kScales[scale])});
+                res = scaled;
+            }
             if (bit(insn, 48)) {
                 const u32 n = sb.alloc_id();
                 SpirvBuilder::emit_op(sb.body_, spv::OpFNegate, {sb.t_f32_, n, res});

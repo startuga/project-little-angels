@@ -553,6 +553,24 @@ void test_maxwell_sync_control_flow(b2::gfx::VkContext& vk) {
     CHECK(cs.num_unsupported == 1);
 }
 
+// FMUL can scale its result. Ignoring that made the radial blur, which averages four samples, four times too bright.
+void test_maxwell_fmul_scale(b2::gfx::VkContext& vk) {
+    constexpr b2::u32 kHalf = 0x3F000000u, k32Of255 = 0x3E008081u;
+    constexpr b2::u32 kExpected[7] = {16, 8, 4, 2, 128, 64, 32};  // none, /2, /4, /8, *8, *4, *2
+    for (b2::u64 scale = 0; scale < 7; ++scale) {
+        const std::vector<b2::u64> code = {
+            sass_mov32i(20, k32Of255),
+            sass_mov32i(21, kHalf),
+            0x5C68000001571400ULL | (scale << 41),  // FMUL R0, R20, R21
+            sass_mov32i(1, 0),
+            sass_mov32i(2, 0),
+            sass_mov32i(3, 0),
+            kExit,
+        };
+        CHECK(render_fragment_sass(vk, code) == kExpected[scale]);
+    }
+}
+
 // The game streams models into a CPU_UNCACHED pool without flushing it, so the GPU has to see writes made
 // after the buffer was created. A stale copy of that pool made every character invisible.
 void test_host_memory_import(b2::gfx::VkContext& vk) {
@@ -617,6 +635,7 @@ void test_vk_headless_context() {
     if (ok) {
         test_maxwell_shader_compiler(vk);
         test_maxwell_sync_control_flow(vk);
+        test_maxwell_fmul_scale(vk);
         test_host_memory_import(vk);
     }
     vk.shutdown();

@@ -866,13 +866,13 @@ void hle_libcxx_string_dtor(CpuContext& ctx) {
 }
 
 void hle_abort(CpuContext& ctx) {
-    hle_log("FATAL", "Guest called abort() (lr=0x%llx)", static_cast<unsigned long long>(ctx.lr()));
+    hle_error("FATAL", "Guest called abort() (lr=0x%llx)", static_cast<unsigned long long>(ctx.lr()));
     std::exit(100);
 }
 void hle_assert_fail(CpuContext& ctx) {
     const std::string expr = read_guest_cstr(ctx.x[0]);
     const std::string file = read_guest_cstr(ctx.x[1]);
-    hle_log("FATAL", "__assert_fail(\"%s\", \"%s\", %u)", expr.c_str(), file.c_str(), static_cast<unsigned>(ctx.x[2]));
+    hle_error("FATAL", "__assert_fail(\"%s\", \"%s\", %u)", expr.c_str(), file.c_str(), static_cast<unsigned>(ctx.x[2]));
     std::exit(101);
 }
 

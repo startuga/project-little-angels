@@ -43,7 +43,8 @@ public:
 
     bool is_initialized() const { return device_ != VK_NULL_HANDLE; }
     bool is_headless() const { return headless_; }
-    bool poll_events();  // returns false if user closed window
+    // Returns false when the game must exit: the user closed the window and confirmed it, or SDL asked to quit (Ctrl+C).
+    bool poll_events();
 
     SDL_Window* window() const { return window_; }
     VkInstance instance() const { return instance_; }
@@ -70,7 +71,10 @@ public:
     // Creates a buffer whose storage is `ptr` itself, so later CPU writes reach the GPU without a copy.
     // Fails when VK_EXT_external_memory_host is missing or ptr / size are not aligned (4 KiB on most GPUs).
     bool import_host_buffer(void* ptr, VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer& buf, VkDeviceMemory& mem) const;
-    bool recreate_swapchain(u32 w, u32 h);
+
+    // Makes the swapchain match the window, recreating it if a resize made it stale. False while minimized.
+    bool ensure_swapchain();
+    void mark_swapchain_stale() { swapchain_stale_ = true; }
 
     // One-shot command buffer helper for uploads/transitions
     VkCommandBuffer begin_immediate();
@@ -99,6 +103,9 @@ private:
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat swapchain_format_ = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D swapchain_extent_{1280, 720};
+    bool confirm_close();
+
+    bool swapchain_stale_ = false;
     std::vector<VkImage> swapchain_images_;
     std::vector<VkImageView> swapchain_views_;
 

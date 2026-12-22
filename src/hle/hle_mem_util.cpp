@@ -338,7 +338,7 @@ void hle_diag_abort(CpuContext& ctx) {
     const std::string cond = read_guest_cstr(ctx.x[0]);
     const std::string func = read_guest_cstr(ctx.x[1]);
     const std::string file = read_guest_cstr(ctx.x[2]);
-    hle_log("nn::diag:ABORT", "cond=\"%s\" func=\"%s\" file=\"%s\" line=%d",
+    hle_error("nn::diag:ABORT", "cond=\"%s\" func=\"%s\" file=\"%s\" line=%d",
             cond.c_str(), func.c_str(), file.c_str(), static_cast<int>(ctx.x[3]));
     std::exit(102);
 }
@@ -346,12 +346,12 @@ void hle_diag_assert(CpuContext& ctx) {
     const std::string cond = read_guest_cstr(ctx.x[1]);
     const std::string func = read_guest_cstr(ctx.x[2]);
     const std::string file = read_guest_cstr(ctx.x[3]);
-    hle_log("nn::diag:ASSERT", "cond=\"%s\" func=\"%s\" file=\"%s\" line=%d",
+    hle_error("nn::diag:ASSERT", "cond=\"%s\" func=\"%s\" file=\"%s\" line=%d",
             cond.c_str(), func.c_str(), file.c_str(), static_cast<int>(ctx.x[4]));
     std::exit(103);
 }
 void hle_unexpected_default(CpuContext& ctx) {
-    hle_log("nn::detail", "UnexpectedDefaultImpl at %s:%d", read_guest_cstr(ctx.x[1]).c_str(), static_cast<int>(ctx.x[2]));
+    hle_error("nn::detail", "UnexpectedDefaultImpl at %s:%d", read_guest_cstr(ctx.x[1]).c_str(), static_cast<int>(ctx.x[2]));
     std::exit(104);
 }
 void hle_result_is_success(CpuContext& ctx) { ctx.x[0] = (static_cast<u32>(ctx.x[0]) == 0) ? 1 : 0; }

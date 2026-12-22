@@ -1,7 +1,7 @@
 #include "platform/host_audio.hpp"
 #include "platform/host_input.hpp"
 
-#include <SDL3/SDL_scancode.h>
+#include <SDL3/SDL.h>
 
 #include <cmath>
 #include <cstdio>
@@ -103,6 +103,45 @@ void test_auto_input_script() {
     CHECK(ly == 32767);
 }
 
+// Attacking with a free cursor could hit the window close button and end the game in the middle of a fight.
+void test_click_locks_mouse() {
+    using namespace b2::platform;
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+    CHECK(SDL_Init(SDL_INIT_VIDEO));
+    SDL_Window* window = SDL_CreateWindow("test", 64, 64, SDL_WINDOW_HIDDEN);
+    CHECK(window != nullptr);
+    input_init(window);
+
+    SDL_Event motion{};
+    motion.type = SDL_EVENT_MOUSE_MOTION;
+    motion.motion.xrel = 200.0f;
+    const auto camera_x = [&] {
+        input_handle_sdl_event(motion, window);
+        input_end_frame(1, window);
+        return input_get_npad_snapshot().stick_rx;
+    };
+    CHECK(!SDL_GetWindowRelativeMouseMode(window));
+    CHECK(camera_x() == 0);
+
+    SDL_Event click{};
+    click.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    click.button.button = SDL_BUTTON_LEFT;
+    input_handle_sdl_event(click, window);
+    CHECK(SDL_GetWindowRelativeMouseMode(window));
+    CHECK(camera_x() > 0);
+    CHECK((input_get_npad_snapshot().buttons & npad_btn::X) != 0);  // the click still punches
+
+    SDL_Event escape{};
+    escape.type = SDL_EVENT_KEY_DOWN;
+    escape.key.scancode = SDL_SCANCODE_ESCAPE;
+    input_handle_sdl_event(escape, window);
+    CHECK(!SDL_GetWindowRelativeMouseMode(window));
+
+    input_shutdown();
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+}
+
 void test_host_audio_muted() {
     b2::platform::audio_config().muted = true;
     b2::platform::HostAudioOut ao;
@@ -124,6 +163,7 @@ void test_host_audio_muted() {
 int main() {
     test_bayonetta_pc_keyboard_mouse_bindings();
     test_auto_input_script();
+    test_click_locks_mouse();
     test_host_audio_muted();
     if (g_fails == 0) {
         std::printf("[b2_platform_tests] ALL PASSED!\n");

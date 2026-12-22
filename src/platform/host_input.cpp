@@ -128,7 +128,7 @@ void set_mouse_capture_unlocked(SDL_Window* window, bool capture) {
     SDL_SetWindowRelativeMouseMode(window, capture);
     SDL_SetWindowTitle(window,
                        capture ? "Bayonetta 2 — Static Recompilation (Mouse Camera Locked — F1 to release)"
-                               : "Bayonetta 2 — Static Recompilation (Vulkan 1.3 — F1 to lock mouse camera)");
+                               : "Bayonetta 2 — Static Recompilation (Vulkan 1.3 — click or F1 to lock mouse camera)");
 }
 
 void try_open_first_gamepad_unlocked() {
@@ -280,7 +280,7 @@ void input_init(SDL_Window* window) {
     g_in.script_entries = parse_auto_script(g_in.parsed_script);
     if (window) {
         try_open_first_gamepad_unlocked();
-        SDL_SetWindowTitle(window, "Bayonetta 2 — Static Recompilation (Vulkan 1.3 — F1 to lock mouse camera)");
+        SDL_SetWindowTitle(window, "Bayonetta 2 — Static Recompilation (Vulkan 1.3 — click or F1 to lock mouse camera)");
     }
 }
 
@@ -312,6 +312,8 @@ void input_handle_sdl_event(const SDL_Event& ev, SDL_Window* window) {
             break;
         }
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            // The mouse buttons are Punch/Kick/Shoot: with a free cursor, attacking can hit the close button.
+            if (!g_in.mouse_captured) set_mouse_capture_unlocked(window, true);
             if (ev.button.button == SDL_BUTTON_LEFT)   g_in.mouse_buttons |= 1u;
             if (ev.button.button == SDL_BUTTON_MIDDLE) g_in.mouse_buttons |= 2u;
             if (ev.button.button == SDL_BUTTON_RIGHT)  g_in.mouse_buttons |= 4u;

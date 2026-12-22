@@ -192,7 +192,25 @@ void hle_hid_get_npad_state(CpuContext& ctx) {
     mem_write<u32>(st + 0x20, snap.attributes | 2u);  // IsConnected | IsWired
 }
 
-void hle_hid_get_touch(CpuContext& ctx) { ctx.x[0] = 0; }
+void hle_hid_get_touch(CpuContext& ctx) {
+    // x0 = TouchScreenState<1>* out, x1 = int count. State (0x38 bytes): +0x00 i64 samplingNumber, +0x08 i32 touch count.
+    // The game ignores the return value and reads the state from its stack, so leaving it unwritten makes stack
+    // garbage look like a finger: the touch "back" arrow shows up and cutscenes open the Pause Menu.
+    const u64 out = ctx.x[0];
+    const i32 max_states = static_cast<i32>(ctx.x[1]);
+    if (!out || max_states < 1) {
+        ctx.x[0] = 0;
+        return;
+    }
+    std::memset(g_mem_base + out, 0, 0x38);
+    mem_write<i64>(out, b2::platform::input_get_npad_snapshot().sampling_number);
+    ctx.x[0] = 1;
+}
+
+void hle_hid_get_six_axis(CpuContext& ctx) {
+    // x0 = SixAxisSensorState* out (0x60 bytes). All zero = sensor not connected (attributes at +0x58, bit 0).
+    if (ctx.x[0]) std::memset(g_mem_base + ctx.x[0], 0, 0x60);
+}
 
 void hle_hid_get_kbd(CpuContext& ctx) {
     const u64 st = ctx.x[0];
@@ -544,7 +562,7 @@ void register_all_platform() {
     register_import("_ZN2nn3hid16GetKeyboardStateEPNS0_13KeyboardStateE", &hle_hid_get_kbd);
     register_import("_ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", &hle_hid_get_handles);
     register_import("_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE", &hle_hid_noop);
-    register_import("_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE", &hle_hid_noop);
+    register_import("_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE", &hle_hid_get_six_axis);
     register_import("_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", &hle_hid_get_vib_handles);
     register_import("_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE", &hle_hid_noop);
     register_import("_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE", &hle_hid_get_vib_info);
