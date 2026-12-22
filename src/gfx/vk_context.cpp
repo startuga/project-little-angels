@@ -48,7 +48,68 @@ bool has_layer(const std::vector<VkLayerProperties>& layers, const char* name) {
 
 VkContext::~VkContext() { shutdown(); }
 
+bool VkContext::create_window(std::string& err) {
+    // Shown only once it is in place and in the right mode, so that it does not jump around the screen
+    window_ = SDL_CreateWindow(cfg_.title.c_str(), static_cast<int>(cfg_.width), static_cast<int>(cfg_.height),
+                               SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN);
+    if (!window_) {
+        err = std::string("SDL_CreateWindow failed: ") + SDL_GetError();
+        return false;
+    }
+    int num_displays = 0;
+    if (SDL_DisplayID* displays = SDL_GetDisplays(&num_displays)) {
+        const bool found = cfg_.monitor >= 1 && cfg_.monitor <= static_cast<u32>(num_displays);
+        if (!found) std::fprintf(stderr, "[b2_gfx] WARNING: there is no monitor %u, using the main one.\n", cfg_.monitor);
+        const SDL_DisplayID display = found ? displays[cfg_.monitor - 1] : SDL_GetPrimaryDisplay();
+        const int centered = static_cast<int>(SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+        SDL_SetWindowPosition(window_, centered, centered);
+        SDL_free(displays);
+    }
+    set_window_mode(cfg_.window_mode);
+    SDL_ShowWindow(window_);
+    return true;
+}
+
+void VkContext::set_window_mode(b2::platform::WindowMode mode) {
+    using b2::platform::WindowMode;
+    const WindowMode previous = window_mode_;
+    window_mode_ = mode;
+    bool ok = true;
+    if (previous == WindowMode::Window) {
+        SDL_GetWindowSize(window_, &windowed_w_, &windowed_h_);
+        SDL_GetWindowPosition(window_, &windowed_x_, &windowed_y_);
+    }
+    if (mode == WindowMode::Window) {
+        ok = SDL_SetWindowFullscreen(window_, false);
+        SDL_ShowCursor();
+        SDL_SyncWindow(window_);
+        if (previous == WindowMode::Fullscreen && !(SDL_GetWindowFlags(window_) & SDL_WINDOW_MAXIMIZED)) {
+            // The display scale can change together with the resolution, and SDL then restores the wrong size
+            SDL_SetWindowSize(window_, windowed_w_, windowed_h_);
+            SDL_SetWindowPosition(window_, windowed_x_, windowed_y_);
+        }
+    } else {
+        SDL_DisplayMode closest{};
+        const SDL_DisplayMode* wanted = nullptr;  // None: a borderless window over the whole monitor
+        const SDL_DisplayID display = SDL_GetDisplayForWindow(window_);
+        const SDL_DisplayMode* desktop = SDL_GetDesktopDisplayMode(display);
+        if (mode == WindowMode::Fullscreen && desktop) {
+            const int w = cfg_.fullscreen_width ? static_cast<int>(cfg_.fullscreen_width) : desktop->w;
+            const int h = cfg_.fullscreen_height ? static_cast<int>(cfg_.fullscreen_height) : desktop->h;
+            if (SDL_GetClosestFullscreenDisplayMode(display, w, h, 0.0f, false, &closest)) wanted = &closest;
+            if (!wanted || wanted->w != w || wanted->h != h) {
+                std::fprintf(stderr, "[b2_gfx] WARNING: the monitor has no %dx%d mode, using %dx%d.\n", w, h,
+                             wanted ? wanted->w : desktop->w, wanted ? wanted->h : desktop->h);
+            }
+        }
+        ok = SDL_SetWindowFullscreenMode(window_, wanted) && SDL_SetWindowFullscreen(window_, true);
+        SDL_HideCursor();
+    }
+    if (!ok) std::fprintf(stderr, "[b2_gfx] WARNING: could not change the window mode: %s\n", SDL_GetError());
+}
+
 bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
+    cfg_ = cfg;
     headless_ = cfg.headless;
     validation_enabled_ = cfg.enable_validation;
 
@@ -65,15 +126,7 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
             err = std::string("SDL_Init failed: ") + SDL_GetError();
             return false;
         }
-        window_ = SDL_CreateWindow(
-            cfg.title.c_str(),
-            static_cast<int>(cfg.width),
-            static_cast<int>(cfg.height),
-            SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
-        if (!window_) {
-            err = std::string("SDL_CreateWindow failed: ") + SDL_GetError();
-            return false;
-        }
+        if (!create_window(err)) return false;
         Uint32 sdl_ext_count = 0;
         const char* const* sdl_exts = SDL_Vulkan_GetInstanceExtensions(&sdl_ext_count);
         if (!sdl_exts) {
@@ -384,19 +437,17 @@ bool VkContext::create_swapchain(u32 w, u32 h, std::string& err) {
     u32 img_count = std::max(caps.minImageCount, 3u);
     if (caps.maxImageCount > 0 && img_count > caps.maxImageCount) img_count = caps.maxImageCount;
 
-    // Prefer MAILBOX_KHR (tear-free, low-latency, no 60->30Hz double-drop cliff; paired with our 60Hz pacer!)
+    // MAILBOX is tear-free with low latency and no 60->30Hz double-drop cliff, since our own pacer keeps the 60 Hz.
+    // Without vsync, IMMEDIATE shows the frame at once, even in the middle of a screen refresh.
     VkPresentModeKHR chosen_present_mode = VK_PRESENT_MODE_FIFO_KHR;
     {
         u32 pm_cnt = 0;
         vkGetPhysicalDeviceSurfacePresentModesKHR(phys_dev_, surface_, &pm_cnt, nullptr);
         std::vector<VkPresentModeKHR> pms(pm_cnt);
         if (pm_cnt > 0) vkGetPhysicalDeviceSurfacePresentModesKHR(phys_dev_, surface_, &pm_cnt, pms.data());
-        for (VkPresentModeKHR pm : pms) {
-            if (pm == VK_PRESENT_MODE_MAILBOX_KHR) {
-                chosen_present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
-                break;
-            }
-        }
+        const auto has = [&](VkPresentModeKHR pm) { return std::find(pms.begin(), pms.end(), pm) != pms.end(); };
+        if (!cfg_.vsync && has(VK_PRESENT_MODE_IMMEDIATE_KHR)) chosen_present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        else if (has(VK_PRESENT_MODE_MAILBOX_KHR)) chosen_present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
     }
 
     auto sci = vk_init<VkSwapchainCreateInfoKHR>(VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
@@ -477,6 +528,9 @@ bool VkContext::ensure_swapchain() {
 bool VkContext::confirm_close() {
     std::fprintf(stderr, "[b2_gfx] Window close requested, asking for confirmation.\n");
     std::fflush(stderr);
+    // In fullscreen mode the game minimizes when another window takes the focus, and the question would go with it
+    const b2::platform::WindowMode mode = window_mode_;
+    if (mode == b2::platform::WindowMode::Fullscreen) set_window_mode(b2::platform::WindowMode::Window);
     constexpr int kQuit = 1;
     const SDL_MessageBoxButtonData buttons[] = {
         {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Keep playing"},
@@ -492,6 +546,7 @@ bool VkContext::confirm_close() {
     int choice = 0;
     if (!SDL_ShowMessageBox(&box, &choice)) return true;  // no dialog available: honour the request
     SDL_FlushEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED);      // repeated clicks must not reopen it
+    if (choice != kQuit && window_mode_ != mode) set_window_mode(mode);
     return choice == kQuit;
 }
 
@@ -505,6 +560,15 @@ bool VkContext::poll_events() {
         }
         if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && confirm_close()) return false;
         if (ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) swapchain_stale_ = true;
+        if (ev.type == SDL_EVENT_KEY_DOWN && (ev.key.mod & SDL_KMOD_ALT) &&
+            (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER)) {
+            if (!ev.key.repeat) {
+                using b2::platform::WindowMode;
+                const WindowMode full = cfg_.window_mode == WindowMode::Window ? WindowMode::Borderless : cfg_.window_mode;
+                set_window_mode(window_mode_ == WindowMode::Window ? full : WindowMode::Window);
+            }
+            continue;  // Enter is also Kick, so the game must not see it
+        }
         b2::platform::input_handle_sdl_event(ev, window_);
     }
     return true;

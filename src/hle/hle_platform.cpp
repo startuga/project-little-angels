@@ -25,10 +25,12 @@ using namespace b2::rt;
 // =============================================================================
 
 void hle_oe_init(CpuContext&) { hle_log("nn::oe", "Initialize()"); }
+std::string g_system_language = "en-US";
+
 void hle_oe_get_desired_lang(CpuContext& ctx) {
-    // "en-US\0\0\0" packed into 64-bit nn::settings::LanguageCode
+    // Packed into 64-bit nn::settings::LanguageCode, padded with zeros
     u64 code = 0;
-    std::memcpy(&code, "en-US", 5);
+    std::memcpy(&code, g_system_language.data(), std::min<std::size_t>(g_system_language.size(), 8));
     ctx.x[0] = code;
 }
 void hle_oe_get_focus_state(CpuContext& ctx) { ctx.x[0] = 1; /* FocusState_InFocus */ }
@@ -502,6 +504,8 @@ void hle_err_is_valid(CpuContext& ctx) { ctx.x[0] = 0; }
 void hle_codec_opus_ctor(CpuContext&) { hle_log("nn::codec", "HardwareOpusDecoder::ctor()"); }
 
 }  // namespace
+
+void set_system_language(const std::string& code) { g_system_language = code; }
 
 void register_all_platform() {
     register_import("_ZN2nn2oe10InitializeEv", &hle_oe_init);

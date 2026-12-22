@@ -1,0 +1,71 @@
+#pragma once
+
+#include "common/types.hpp"
+
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace b2::platform {
+
+enum class WindowMode { Window, Borderless, Fullscreen };
+
+// What the user can change in the settings file. The defaults keep the game as it is on the console.
+struct Settings {
+    std::string main_file;  // Empty until the game files are known
+    std::string romfs_dir;
+    std::string save_dir;
+    std::string language = "en-US";
+
+    WindowMode window_mode = WindowMode::Window;
+    u32 window_width = 1280;
+    u32 window_height = 720;
+    u32 fullscreen_width = 0;  // 0 = the monitor's own resolution
+    u32 fullscreen_height = 0;
+    u32 monitor = 1;  // 1 = main monitor
+    bool vsync = true;
+
+    u32 volume = 100;  // Percent
+    bool mute = false;
+
+    float mouse_sensitivity = 1.0f;
+    bool invert_mouse_y = false;
+
+    bool operator==(const Settings&) const = default;
+};
+
+bool parse_window_mode(std::string_view text, WindowMode& mode);  // "window", "borderless" or "fullscreen"
+bool is_game_language(std::string_view code);
+
+// The file written on the first start: every setting with its default value and an explanation.
+std::string default_settings_text();
+
+// Values that make no sense keep their default and add a line to `problems`.
+Settings parse_settings(std::string_view text, std::vector<std::string>& problems);
+
+// Changes one value and leaves the rest of the text, comments included, as the user wrote it.
+std::string with_setting(std::string text, std::string_view section, std::string_view key, std::string_view value);
+
+class SettingsFile {
+public:
+    // Reads the file, or starts from the default text when there is none yet.
+    explicit SettingsFile(std::filesystem::path path);
+
+    const Settings& values() const { return values_; }
+    const std::filesystem::path& path() const { return path_; }
+    // Paths in the file may be relative to the folder it is in.
+    std::filesystem::path resolve(const std::string& written) const;
+
+    void set(std::string_view section, std::string_view key, std::string_view value);
+    void save();  // Only writes when something changed or the file is new
+
+private:
+    std::filesystem::path path_;
+    std::string text_;
+    Settings values_;
+    bool changed_ = false;
+    bool writable_ = true;  // False when the file exists but could not be read, so that it is never replaced
+};
+
+}  // namespace b2::platform

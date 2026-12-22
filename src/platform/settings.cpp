@@ -1,0 +1,254 @@
+#include "platform/settings.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <system_error>
+
+namespace b2::platform {
+
+namespace {
+
+constexpr std::array<std::string_view, 12> kLanguages = {
+    "ja", "en-US", "en-GB", "fr", "fr-CA", "de", "it", "es", "es-419", "ko", "zh-Hans", "zh-Hant"};
+
+std::string_view trim(std::string_view s) {
+    const auto is_space = [](char c) { return c == ' ' || c == '\t' || c == '\r'; };
+    while (!s.empty() && is_space(s.front())) s.remove_prefix(1);
+    while (!s.empty() && is_space(s.back())) s.remove_suffix(1);
+    return s;
+}
+
+bool same_text(std::string_view a, std::string_view b) {
+    return std::ranges::equal(a, b, [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+}
+
+// Comments take whole lines, because folder names may contain ';' and '#'.
+struct Line {
+    std::string_view section;  // Set for "[section]"
+    std::string_view key;      // Set for "key = value"
+    std::string_view value;
+};
+
+Line split_line(std::string_view raw) {
+    const std::string_view s = trim(raw);
+    if (s.empty() || s.front() == ';' || s.front() == '#') return {};
+    if (s.front() == '[' && s.back() == ']') return {.section = trim(s.substr(1, s.size() - 2)), .key = {}, .value = {}};
+    const std::size_t eq = s.find('=');
+    if (eq == std::string_view::npos) return {.section = {}, .key = s, .value = {}};
+    return {.section = {}, .key = trim(s.substr(0, eq)), .value = trim(s.substr(eq + 1))};
+}
+
+// Calls fn(line, start, end) for every line; [start, end) leaves out the line break.
+template <typename Fn>
+void for_each_line(std::string_view text, Fn fn) {
+    for (std::size_t start = 0; start < text.size();) {
+        const std::size_t end = std::min(text.find('\n', start), text.size());
+        fn(split_line(text.substr(start, end - start)), start, end);
+        start = end + 1;
+    }
+}
+
+template <typename T>
+bool parse_number(std::string_view s, T min, T max, T& out) {
+    T v{};
+    const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || end != s.data() + s.size() || !(v >= min && v <= max)) return false;
+    out = v;
+    return true;
+}
+
+bool parse_switch(std::string_view s, bool& out) {
+    const auto any_of = [&](std::initializer_list<std::string_view> words) {
+        return std::ranges::any_of(words, [&](std::string_view w) { return same_text(s, w); });
+    };
+    if (any_of({"on", "yes", "true", "1"})) out = true;
+    else if (any_of({"off", "no", "false", "0"})) out = false;
+    else return false;
+    return true;
+}
+
+// "1920x1080"
+bool parse_size(std::string_view s, u32& w, u32& h) {
+    const std::size_t x = s.find_first_of("xX");
+    u32 pw = 0, ph = 0;
+    if (x == std::string_view::npos || !parse_number<u32>(trim(s.substr(0, x)), 320, 16384, pw) ||
+        !parse_number<u32>(trim(s.substr(x + 1)), 180, 16384, ph)) {
+        return false;
+    }
+    w = pw;
+    h = ph;
+    return true;
+}
+
+// False when the value makes no sense; `known` tells whether the setting exists.
+bool apply_setting(Settings& s, std::string_view section, std::string_view key, std::string_view value, bool& known) {
+    const auto is = [&](std::string_view sec, std::string_view k) { return same_text(section, sec) && same_text(key, k); };
+    known = true;
+    if (is("game", "main")) { s.main_file = value; return true; }
+    if (is("game", "romfs")) { s.romfs_dir = value; return true; }
+    if (is("game", "save")) { s.save_dir = value; return true; }
+    if (is("game", "language")) {
+        const auto it = std::ranges::find_if(kLanguages, [&](std::string_view l) { return same_text(l, value); });
+        if (it == kLanguages.end()) return false;
+        s.language = *it;
+        return true;
+    }
+    if (is("video", "mode")) return parse_window_mode(value, s.window_mode);
+    if (is("video", "window_size")) return parse_size(value, s.window_width, s.window_height);
+    if (is("video", "fullscreen_size")) {
+        if (!same_text(value, "auto")) return parse_size(value, s.fullscreen_width, s.fullscreen_height);
+        s.fullscreen_width = s.fullscreen_height = 0;
+        return true;
+    }
+    if (is("video", "monitor")) return parse_number<u32>(value, 1, 16, s.monitor);
+    if (is("video", "vsync")) return parse_switch(value, s.vsync);
+    if (is("audio", "volume")) return parse_number<u32>(value, 0, 100, s.volume);
+    if (is("audio", "mute")) return parse_switch(value, s.mute);
+    if (is("mouse", "sensitivity")) return parse_number<float>(value, 0.1f, 20.0f, s.mouse_sensitivity);
+    if (is("mouse", "invert_y")) return parse_switch(value, s.invert_mouse_y);
+    known = false;
+    return false;
+}
+
+}  // namespace
+
+bool parse_window_mode(std::string_view text, WindowMode& mode) {
+    if (same_text(text, "window")) mode = WindowMode::Window;
+    else if (same_text(text, "borderless")) mode = WindowMode::Borderless;
+    else if (same_text(text, "fullscreen")) mode = WindowMode::Fullscreen;
+    else return false;
+    return true;
+}
+
+bool is_game_language(std::string_view code) {
+    return std::ranges::find(kLanguages, code) != kLanguages.end();
+}
+
+std::string default_settings_text() {
+    return R"(; Bayonetta 2 settings. Changes take effect the next time the game starts.
+; Delete this file to go back to the default values.
+
+[game]
+; Files of the game: "main" from the v1.2.0 update and the RomFS folder with the update applied
+main =
+romfs =
+; Folder for the saved games
+save =
+; ja, en-US, en-GB, fr, fr-CA, de, it, es, es-419, ko, zh-Hans, zh-Hant
+language = en-US
+
+[video]
+; window, borderless or fullscreen. Alt+Enter switches between the window and the full screen.
+; borderless switches at once; fullscreen can take over a second when it changes the resolution of the monitor.
+mode = window
+window_size = 1280x720
+; Resolution of the monitor in fullscreen mode: auto keeps the one it has, or for example 1920x1080
+fullscreen_size = auto
+; 1 is the main monitor
+monitor = 1
+; off lowers the delay a little, but the picture may tear
+vsync = on
+
+[audio]
+; 0 to 100
+volume = 100
+mute = off
+
+[mouse]
+; 0.1 to 20
+sensitivity = 1.0
+invert_y = off
+)";
+}
+
+Settings parse_settings(std::string_view text, std::vector<std::string>& problems) {
+    constexpr std::string_view kUtf8Bom = "\xEF\xBB\xBF";  // Some editors add it
+    if (text.starts_with(kUtf8Bom)) text.remove_prefix(kUtf8Bom.size());
+    Settings s;
+    std::string_view section;
+    for_each_line(text, [&](const Line& line, std::size_t, std::size_t) {
+        if (!line.section.empty()) section = line.section;
+        if (line.key.empty()) return;
+        bool known = false;
+        if (apply_setting(s, section, line.key, line.value, known)) return;
+        const std::string name = "[" + std::string(section) + "] " + std::string(line.key);
+        problems.push_back(known ? name + ": \"" + std::string(line.value) + "\" is not valid, using the default"
+                                 : name + ": unknown setting");
+    });
+    return s;
+}
+
+std::string with_setting(std::string text, std::string_view section, std::string_view key, std::string_view value) {
+    const std::string new_line = std::string(key) + " = " + std::string(value);
+    bool inside = false, replaced = false;
+    std::size_t section_end = std::string::npos;  // End of the last used line of the section
+    std::size_t from = 0, to = 0;
+    for_each_line(text, [&](const Line& line, std::size_t start, std::size_t end) {
+        if (!line.section.empty()) inside = same_text(line.section, section);
+        if (!inside) return;
+        if (!line.section.empty() || !line.key.empty()) section_end = end;
+        if (same_text(line.key, key)) {  // The last one counts, as in parse_settings
+            replaced = true;
+            from = start;
+            to = end;
+        }
+    });
+    if (replaced) return text.replace(from, to - from, new_line);
+    if (section_end != std::string::npos) return text.insert(section_end, "\n" + new_line);
+    if (!text.empty() && text.back() != '\n') text += '\n';
+    return text + "\n[" + std::string(section) + "]\n" + new_line + "\n";
+}
+
+SettingsFile::SettingsFile(std::filesystem::path path) : path_(std::move(path)) {
+    std::error_code ec;
+    if (std::filesystem::exists(path_, ec)) {
+        std::ifstream in(path_, std::ios::binary);
+        text_.assign(std::istreambuf_iterator<char>(in), {});
+        writable_ = in.good() || in.eof();
+        std::erase(text_, '\r');  // save() writes them again
+    } else {
+        text_ = default_settings_text();
+        changed_ = true;
+    }
+    if (!writable_) std::fprintf(stderr, "[b2_settings] WARNING: could not read %s\n", path_.string().c_str());
+    std::vector<std::string> problems;
+    values_ = parse_settings(text_, problems);
+    for (const auto& p : problems) std::fprintf(stderr, "[b2_settings] WARNING: %s\n", p.c_str());
+}
+
+std::filesystem::path SettingsFile::resolve(const std::string& written) const {
+    if (written.empty()) return {};
+    return (path_.parent_path() / written).lexically_normal();
+}
+
+void SettingsFile::set(std::string_view section, std::string_view key, std::string_view value) {
+    text_ = with_setting(std::move(text_), section, key, value);
+    std::vector<std::string> problems;
+    values_ = parse_settings(text_, problems);
+    changed_ = true;
+}
+
+void SettingsFile::save() {
+    if (!changed_ || !writable_) return;
+    // Written aside first, so that a failure cannot leave half a file
+    std::filesystem::path temp = path_;
+    temp += ".tmp";
+    std::ofstream out(temp, std::ios::trunc);  // Text mode: line breaks as Windows editors expect them
+    out << text_;
+    out.close();
+    std::error_code ec;
+    if (out) std::filesystem::rename(temp, path_, ec);
+    if (!out || ec) {
+        std::fprintf(stderr, "[b2_settings] WARNING: could not write %s\n", path_.string().c_str());
+        std::filesystem::remove(temp, ec);
+        return;
+    }
+    changed_ = false;
+}
+
+}  // namespace b2::platform

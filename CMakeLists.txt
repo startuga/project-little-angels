@@ -103,6 +103,7 @@ endif()
 add_library(b2_platform STATIC
     src/platform/host_input.cpp
     src/platform/host_audio.cpp
+    src/platform/settings.cpp
 )
 target_include_directories(b2_platform PUBLIC src)
 target_link_libraries(b2_platform PUBLIC b2_common SDL3::SDL3-static b2_warnings)

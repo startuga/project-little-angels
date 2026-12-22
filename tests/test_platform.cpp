@@ -1,12 +1,19 @@
 #include "platform/host_audio.hpp"
 #include "platform/host_input.hpp"
+#include "platform/settings.hpp"
 
 #include <SDL3/SDL.h>
+#include <process.h>
 #include <windows.h>
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -173,6 +180,79 @@ void test_two_audio_outputs() {
     b2::platform::audio_config().muted = true;
 }
 
+void test_settings_text() {
+    using namespace b2::platform;
+    std::vector<std::string> problems;
+    CHECK(parse_settings(default_settings_text(), problems) == Settings{});  // The file and the program agree on defaults
+    CHECK(parse_settings("", problems) == Settings{});
+    CHECK(problems.empty());
+
+    Settings s = parse_settings("\xEF\xBB\xBF[game]\r\nmain = C:\\Jogos\\Ação; #1 = (En,Ja)\\main\r\nlanguage=ZH-hant\r\n"
+                                "[Video]\n  Mode =  Fullscreen \nwindow_size = 1920 x 1080\nfullscreen_size=2560x1440\n"
+                                "monitor = 2\nvsync = no\n[audio]\n; volume = 5\nvolume = 35\nmute = on\n"
+                                "[mouse]\nsensitivity = 2.5\ninvert_y = TRUE", problems);
+    CHECK(problems.empty());
+    CHECK(s.main_file == "C:\\Jogos\\Ação; #1 = (En,Ja)\\main");
+    CHECK(s.language == "zh-Hant");
+    CHECK(s.window_mode == WindowMode::Fullscreen && s.monitor == 2 && !s.vsync);
+    CHECK(s.window_width == 1920 && s.window_height == 1080 && s.fullscreen_width == 2560 && s.fullscreen_height == 1440);
+    CHECK(s.volume == 35 && s.mute && s.mouse_sensitivity == 2.5f && s.invert_mouse_y);
+
+    // Nonsense keeps the default and is reported
+    s = parse_settings("[video]\nmode = big\nwindow_size = 0x0\nfullscreen_size = 1920\nmonitor = -1\nvsync =\n"
+                       "[audio]\nvolume = 101\nvolume = 5O\n[mouse]\nsensitivity = nan\n[game]\nlanguage = pt\ncheats = on\nmain",
+                       problems);
+    CHECK(s == Settings{});
+    CHECK(problems.size() == 10);
+}
+
+void test_changing_one_setting() {
+    using b2::platform::with_setting;
+    const std::string text = "; mine\n[game]\nmain =\n\n[video]\nmode = window\n";
+    CHECK(with_setting(text, "game", "main", "a b\\main") == "; mine\n[game]\nmain = a b\\main\n\n[video]\nmode = window\n");
+    CHECK(with_setting(text, "game", "save", "x") == "; mine\n[game]\nmain =\nsave = x\n\n[video]\nmode = window\n");
+    CHECK(with_setting(text, "video", "main", "x") == "; mine\n[game]\nmain =\n\n[video]\nmode = window\nmain = x\n");
+    CHECK(with_setting("[a]\nk = 1", "a", "k", "2") == "[a]\nk = 2");
+    CHECK(with_setting("[a]", "a", "k", "2") == "[a]\nk = 2");
+    CHECK(with_setting("", "audio", "mute", "on") == "\n[audio]\nmute = on\n");
+}
+
+void test_settings_file() {
+    using namespace b2::platform;
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("b2_settings_test ação " + std::to_string(_getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const fs::path file = dir / "b2recomp.ini";
+    const auto read = [&] {
+        std::ifstream in(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    {
+        SettingsFile s(file);
+        CHECK(!fs::exists(file));  // Nothing is written before save()
+        s.set("game", "main", "jogo\\main");
+        CHECK(s.resolve(s.values().main_file) == dir / "jogo" / "main");
+        CHECK(s.resolve("D:\\x\\main") == fs::path("D:\\x\\main"));
+        CHECK(s.resolve("").empty());
+        s.save();
+    }
+    const std::string written = read();
+    CHECK(written.find("main = jogo\\main\r\n") != std::string::npos);
+    CHECK(!fs::exists(dir / "b2recomp.ini.tmp"));
+    {
+        SettingsFile s(file);
+        CHECK(s.values().main_file == "jogo\\main");
+        s.save();
+        CHECK(read() == written);  // Untouched when nothing changed
+        s.set("audio", "volume", "50");
+        s.save();
+    }
+    CHECK(SettingsFile(file).values().volume == 50);
+    CHECK(read().find("\r\r") == std::string::npos);
+    fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -182,6 +262,9 @@ int main() {
     test_click_locks_mouse();
     test_host_audio_muted();
     test_two_audio_outputs();
+    test_settings_text();
+    test_changing_one_setting();
+    test_settings_file();
     if (g_fails == 0) {
         std::printf("[b2_platform_tests] ALL PASSED!\n");
         return 0;

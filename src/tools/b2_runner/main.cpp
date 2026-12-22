@@ -3,16 +3,21 @@
 #include "hle/hle_registry.hpp"
 #include "platform/host_audio.hpp"
 #include "platform/host_input.hpp"
+#include "platform/settings.hpp"
 #include "recomp_decls.hpp"
 #include "runtime/cpu_context.hpp"
 #include "runtime/dispatch.hpp"
 #include "runtime/image_loader.hpp"
 #include "runtime/memory.hpp"
 
+#include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL_messagebox.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <string>
 
 #ifdef _WIN32
@@ -88,36 +93,95 @@ extern std::uint32_t g_nvn_vsync_ms;
 extern std::string g_nvn_dump_dir;
 }
 
+// Prints the reason and also shows it in a dialog: after a double click nobody sees the console text.
+static int fail(const std::string& message) {
+    std::cerr << "[b2_runner] ERROR: " << message << "\n";
+    if (!b2::gfx::nvn_config().headless) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Bayonetta 2", message.c_str(), nullptr);
+    }
+    return 1;
+}
+
+static void apply_settings(const b2::platform::Settings& s) {
+    auto& gfx = b2::gfx::nvn_config();
+    gfx.window_mode = s.window_mode;
+    gfx.window_width = s.window_width;
+    gfx.window_height = s.window_height;
+    gfx.fullscreen_width = s.fullscreen_width;
+    gfx.fullscreen_height = s.fullscreen_height;
+    gfx.monitor = s.monitor;
+    gfx.vsync = s.vsync;
+    auto& audio = b2::platform::audio_config();
+    audio.master_volume = static_cast<float>(s.volume) / 100.0f;
+    audio.muted = s.mute;
+    auto& input = b2::platform::input_config();
+    input.mouse_sensitivity = s.mouse_sensitivity;
+    input.invert_mouse_y = s.invert_mouse_y;
+    b2::hle::set_system_language(s.language);
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     if (!cpu_has_fma3()) {
-        std::cerr << "[b2_runner] This processor does not support FMA3, which the game needs "
-                     "(Intel Core since 2013, AMD since 2012).\n";
-        return 1;
+        return fail("This processor does not support FMA3, which the game needs (Intel Core since 2013, AMD since 2012).");
     }
 #endif
-    if (argc < 2) {
-        std::cerr << "Usage: b2_runner <path_to_main_nso> [--romfs <dir>] [--save <dir>] "
-                     "[--max-frames N] [--vsync-ms N] [--headless] [--vk-validation] "
-                     "[--screenshot <dir>] [--dump-gfx <dir>] [--mute] [--volume F] "
-                     "[--mouse-sens F] [--invert-mouse-y] [--auto-input SCRIPT] [--quiet]\n";
-        return 1;
-    }
-
-    const std::filesystem::path main_nso = argv[1];
-    std::filesystem::path romfs_dir;
-    std::filesystem::path save_dir = std::filesystem::current_path() / "savedata";
     auto& gfx_cfg = b2::gfx::nvn_config();
     auto& in_cfg = b2::platform::input_config();
     auto& aud_cfg = b2::platform::audio_config();
-    bool explicit_audio_flag = false;
 
+    // The settings file comes first, so that the command line wins. Headless runs are tests: they only use a file they name.
+    std::filesystem::path settings_path;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            std::cout << "Usage: b2_runner [<path_to_main_nso>] [--config <file>] [--romfs <dir>] [--save <dir>] "
+                         "[--mode window|borderless|fullscreen] [--language CODE] [--mute] [--volume F] "
+                         "[--mouse-sens F] [--invert-mouse-y] [--quiet] "
+                         "[--max-frames N] [--vsync-ms N] [--headless] [--uncapped] [--vk-validation] "
+                         "[--screenshot <dir>] [--dump-gfx <dir>] [--auto-input SCRIPT] [--profile]\n"
+                         "What is not given here comes from b2recomp.ini, next to the program.\n";
+            return 0;
+        }
+        if (arg == "--headless") gfx_cfg.headless = true;
+        if (arg == "--config" && i + 1 < argc) settings_path = argv[++i];
+    }
+    if (settings_path.empty() && !gfx_cfg.headless) {
+        if (const char* program_dir = SDL_GetBasePath()) settings_path = std::filesystem::path(program_dir) / "b2recomp.ini";
+    }
+    std::filesystem::path main_nso, romfs_dir, save_dir;
+    std::optional<b2::platform::SettingsFile> settings;
+    if (!settings_path.empty()) {
+        settings.emplace(std::filesystem::absolute(settings_path));
+        std::printf("[b2_runner] Settings: %s\n", settings->path().string().c_str());
+        apply_settings(settings->values());
+        main_nso = settings->resolve(settings->values().main_file);
+        romfs_dir = settings->resolve(settings->values().romfs_dir);
+        save_dir = settings->resolve(settings->values().save_dir);
+    }
+
+    bool explicit_audio_flag = false;
     bool enable_profile = false;
-    for (int i = 2; i < argc; ++i) {
+    int first_option = 1;
+    if (argc > 1 && !std::string(argv[1]).starts_with("--")) {
+        main_nso = argv[1];
+        first_option = 2;
+    }
+    for (int i = first_option; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--romfs" && i + 1 < argc) romfs_dir = argv[++i];
         else if (arg == "--profile") enable_profile = true;
         else if (arg == "--save" && i + 1 < argc) save_dir = argv[++i];
+        else if (arg == "--config" && i + 1 < argc) ++i;  // Read above
+        else if (arg == "--mode" && i + 1 < argc) {
+            if (!b2::platform::parse_window_mode(argv[++i], gfx_cfg.window_mode)) {
+                return fail("--mode takes window, borderless or fullscreen.");
+            }
+        } else if (arg == "--language" && i + 1 < argc) {
+            const std::string code = argv[++i];
+            if (!b2::platform::is_game_language(code)) return fail("The game has no language \"" + code + "\".");
+            b2::hle::set_system_language(code);
+        }
         else if (arg == "--max-frames" && i + 1 < argc) {
             const auto n = std::strtoull(argv[++i], nullptr, 10);
             b2::hle::g_nvn_max_frames = n;
@@ -160,6 +224,27 @@ int main(int argc, char** argv) {
         aud_cfg.muted = true;
     }
 
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(main_nso, ec) || !std::filesystem::is_directory(romfs_dir, ec)) {
+        std::string message = "The game files were not found.\n\nmain: " + main_nso.string() + "\nromfs: " + romfs_dir.string();
+        if (settings) {
+            settings->save();  // Leaves a file to fill in on the first start
+            message += "\n\nOpen this file and fill in \"main\" and \"romfs\":\n" + settings->path().string();
+        }
+        return fail(message);
+    }
+    if (save_dir.empty()) save_dir = std::filesystem::current_path() / "savedata";
+    if (settings) {
+        // Folders given once on the command line are remembered, so that a double click is enough from then on
+        const auto remember = [&](const char* key, const std::string& known, const std::filesystem::path& used) {
+            if (known.empty()) settings->set("game", key, std::filesystem::absolute(used).lexically_normal().string());
+        };
+        remember("main", settings->values().main_file, main_nso);
+        remember("romfs", settings->values().romfs_dir, romfs_dir);
+        remember("save", settings->values().save_dir, save_dir);
+        settings->save();
+    }
+
 #ifdef _WIN32
     timeBeginPeriod(1);
     SymInitialize(GetCurrentProcess(), nullptr, TRUE);
@@ -168,15 +253,14 @@ int main(int argc, char** argv) {
 
     // 1. Initialize HLE import registry BEFORE loading relocations (so GLOB_DAT/ABS64 bind handlers)
     b2::hle::init_all_hle();
-    if (!romfs_dir.empty()) b2::hle::fs_set_romfs_root(romfs_dir);
+    b2::hle::fs_set_romfs_root(romfs_dir);
     b2::hle::fs_set_savedata_root(save_dir);
 
     // 2. Load `main` NSO into guest 6 GiB arena & apply all 99,585 .rela.dyn relocations
     b2::rt::LoadedGameImage img{};
     std::string err;
     if (!b2::rt::load_main_image_for_runtime(main_nso, img, err)) {
-        std::cerr << "[b2_runner] ERROR loading image: " << err << "\n";
-        return 1;
+        return fail("Could not load the game from " + main_nso.string() + ":\n" + err);
     }
 
     std::printf("[b2_runner] Loaded Bayonetta 2 main (Build ID %s) at guest base 0x%llx\n",

@@ -793,6 +793,11 @@ struct NvnVulkanEngine {
         VkContextConfig vcfg{};
         vcfg.width = cfg.window_width;
         vcfg.height = cfg.window_height;
+        vcfg.window_mode = cfg.window_mode;
+        vcfg.fullscreen_width = cfg.fullscreen_width;
+        vcfg.fullscreen_height = cfg.fullscreen_height;
+        vcfg.monitor = cfg.monitor;
+        vcfg.vsync = cfg.vsync;
         vcfg.headless = cfg.headless;
         vcfg.enable_validation = cfg.vk_validation;
 

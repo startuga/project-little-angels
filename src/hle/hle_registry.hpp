@@ -26,6 +26,9 @@ b2::rt::u64 alloc_synthetic_fn_va(const char* symbol_name, HleFn fn);
 extern bool g_trace_hle;
 extern bool g_trace_libc;
 
+// Language code that nn::oe reports to the game ("en-US", "ja", ...); see platform/settings.hpp for the known ones.
+void set_system_language(const std::string& code);
+
 // Called by each HLE subsystem to register its functions.
 void register_all_libc();
 void register_all_os();

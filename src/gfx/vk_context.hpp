@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/types.hpp"
+#include "platform/settings.hpp"
 
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
@@ -25,6 +26,11 @@ constexpr T vk_init(VkStructureType st) {
 struct VkContextConfig {
     u32 width = 1280;
     u32 height = 720;
+    b2::platform::WindowMode window_mode = b2::platform::WindowMode::Window;
+    u32 fullscreen_width = 0;  // 0 = the monitor's own resolution
+    u32 fullscreen_height = 0;
+    u32 monitor = 1;  // 1 = main monitor
+    bool vsync = true;
     bool headless = false;
     bool enable_validation = false;
     std::string title = "Bayonetta 2 — Static Recompilation (Vulkan 1.3)";
@@ -83,9 +89,14 @@ public:
     void end_immediate(VkCommandBuffer cmd);
 
 private:
+    bool create_window(std::string& err);
+    void set_window_mode(b2::platform::WindowMode mode);
     bool create_swapchain(u32 w, u32 h, std::string& err);
     void destroy_swapchain();
 
+    VkContextConfig cfg_;
+    b2::platform::WindowMode window_mode_ = b2::platform::WindowMode::Window;
+    int windowed_x_ = 0, windowed_y_ = 0, windowed_w_ = 0, windowed_h_ = 0;  // Kept while in a full-screen mode
     bool headless_ = false;
     bool validation_enabled_ = false;
     SDL_Window* window_ = nullptr;

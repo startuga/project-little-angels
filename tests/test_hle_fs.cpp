@@ -2,6 +2,8 @@
 #include "hle/hle_registry.hpp"
 #include "runtime/memory.hpp"
 
+#include <process.h>
+
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -226,7 +228,8 @@ void test_folder_outside_the_code_page(const fs::path& dir) {
 }  // namespace
 
 int main() {
-    const fs::path dir = fs::temp_directory_path() / "b2_fs_tests";
+    // One folder per run, since both builds may be tested at once
+    const fs::path dir = fs::temp_directory_path() / ("b2_fs_tests_" + std::to_string(_getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     b2::hle::g_trace_hle = false;
