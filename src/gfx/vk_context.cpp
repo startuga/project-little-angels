@@ -227,6 +227,25 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
         host_import_align_ = host_props.minImportedHostPointerAlignment;
     }
 
+    if (has_extension(dev_exts, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+        has_extension(dev_exts, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+        auto lib_feats = vk_init<VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT);
+        auto query_feats = vk_init<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+        query_feats.pNext = &lib_feats;
+        vkGetPhysicalDeviceFeatures2(phys_dev_, &query_feats);
+        auto lib_props = vk_init<VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT);
+        auto query_props = vk_init<VkPhysicalDeviceProperties2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
+        query_props.pNext = &lib_props;
+        vkGetPhysicalDeviceProperties2(phys_dev_, &query_props);
+        if (lib_feats.graphicsPipelineLibrary && lib_props.graphicsPipelineLibraryFastLinking) {
+            enabled_dev_exts.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+            enabled_dev_exts.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+            has_pipeline_library_ = true;
+        }
+    }
+
     auto feats2 = vk_init<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
     feats2.features.independentBlend = VK_TRUE;
     feats2.features.samplerAnisotropy = VK_TRUE;
@@ -286,6 +305,14 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
         vids.vertexInputDynamicState = VK_TRUE;
         *tail = &vids;
         tail = &vids.pNext;
+    }
+
+    auto pipeline_lib = vk_init<VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>(
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT);
+    if (has_pipeline_library_) {
+        pipeline_lib.graphicsPipelineLibrary = VK_TRUE;
+        *tail = &pipeline_lib;
+        tail = &pipeline_lib.pNext;
     }
 
     const float q_prio = 1.0f;

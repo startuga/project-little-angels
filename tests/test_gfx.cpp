@@ -1,8 +1,11 @@
 #include "gfx/astc_decoder.hpp"
+#include "gfx/image_memory.hpp"
 #include "gfx/maxwell_shader.hpp"
 #include "gfx/nvn_types.hpp"
 #include "gfx/nvn_vulkan.hpp"
+#include "gfx/shader_parts.hpp"
 #include "gfx/tegra_swizzle.hpp"
+#include "gfx/texture_convert.hpp"
 #include "gfx/vk_context.hpp"
 #include "runtime/memory.hpp"
 
@@ -13,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <new>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -190,6 +194,150 @@ void test_astc_decoder() {
         CHECK(img[(9 * 10 + 0) * 4 + 0] == 0x60u);  // block (0,1)
         CHECK(img[(9 * 10 + 9) * 4 + 0] == 0x80u);  // block (1,1)
     }
+
+    // 4. An image of many blocks, where every block has its own color
+    {
+        constexpr b2::u32 kW = 250, kH = 131, kBlocksX = 63, kBlocksY = 33;
+        std::vector<b2::u8> blocks(kBlocksX * kBlocksY * 16);
+        for (b2::u32 i = 0; i < kBlocksX * kBlocksY; ++i) {
+            b2::u8* b = blocks.data() + i * 16;
+            b[0] = 0xFC;
+            b[1] = 0xFD;
+            std::memset(b + 2, 0xFF, 6);
+            const b2::u16 c[4] = {static_cast<b2::u16>((i & 0xFFu) * 0x101u), static_cast<b2::u16>((i >> 8) * 0x101u), 0, 0xFFFFu};
+            std::memcpy(b + 8, c, 8);
+        }
+        std::vector<b2::u8> img(kW * kH * 4, 0xCC);
+        b2::gfx::decode_astc_image_2d(blocks.data(), blocks.size(), kW, kH, 4, 4, img.data());
+        b2::u32 wrong = 0;
+        for (b2::u32 y = 0; y < kH; ++y) {
+            for (b2::u32 x = 0; x < kW; ++x) {
+                const b2::u32 i = (y / 4) * kBlocksX + x / 4;
+                const b2::u8* px = &img[(y * kW + x) * 4];
+                if (px[0] != (i & 0xFFu) || px[1] != (i >> 8) || px[2] != 0 || px[3] != 0xFF) ++wrong;
+            }
+        }
+        CHECK(wrong == 0);
+    }
+}
+
+// Textures are converted in pieces on several threads. The result must be the same as converting each slice at once.
+void test_texture_convert() {
+    using b2::gfx::TexelConversion;
+    struct Case {
+        b2::gfx::BlockLinearParams params;
+        TexelConversion conversion;
+    };
+    const auto params = [](b2::u32 w, b2::u32 h, b2::u32 d, b2::u32 block_w, b2::u32 block_h, b2::u32 bytes) {
+        b2::gfx::BlockLinearParams p;
+        p.width = w;
+        p.height = h;
+        p.depth = d;
+        p.mip_levels = 5;
+        p.block_w = block_w;
+        p.block_h = block_h;
+        p.bytes_per_block = bytes;
+        p.gob_height_log2 = 3;
+        p.gob_depth_log2 = d > 1 ? 2 : 0;
+        return p;
+    };
+    const Case cases[] = {
+        {params(1021, 515, 1, 4, 4, 16), TexelConversion::None},
+        {params(130, 70, 9, 1, 1, 4), TexelConversion::None},
+        {params(603, 397, 1, 8, 8, 16), TexelConversion::AstcToRgba8},
+        {params(90, 61, 5, 5, 4, 16), TexelConversion::AstcToRgba8},
+        {params(300, 211, 1, 1, 1, 2), TexelConversion::Rgba4ToRgba8},
+    };
+    for (const Case& c : cases) {
+        const auto layout = b2::gfx::compute_block_linear_layout(c.params);
+        std::vector<b2::u8> src(layout.total_size);
+        b2::u32 seed = 1;
+        for (b2::u8& v : src) v = static_cast<b2::u8>((seed = seed * 1664525u + 1013904223u) >> 24);
+
+        std::vector<b2::gfx::TextureRows> pieces;
+        std::vector<std::vector<b2::u8>> got(layout.mips.size()), want(layout.mips.size());
+        for (std::size_t i = 0; i < layout.mips.size(); ++i) {
+            const auto& m = layout.mips[i];
+            const b2::u32 bytes = c.params.bytes_per_block;
+            got[i].assign(b2::gfx::converted_size(m, bytes, c.conversion), 0xCC);
+            b2::gfx::TextureRows whole{};
+            whole.src = src.data() + m.offset_in_layer;
+            whole.dst = got[i].data();
+            whole.mip = m;
+            whole.bytes_per_block = bytes;
+            whole.block_w = c.params.block_w;
+            whole.block_h = c.params.block_h;
+            whole.conversion = c.conversion;
+            b2::gfx::add_texture_rows(pieces, whole);
+
+            const std::size_t slice = static_cast<std::size_t>(m.blocks_x) * m.blocks_y * bytes;
+            std::vector<b2::u8> blocks(slice * m.mip_d);
+            b2::gfx::deswizzle_block_linear(whole.src, m.swizzled_size, blocks.data(), m.blocks_x, m.blocks_y, m.mip_d, bytes,
+                                            m.gob_height, m.gob_depth);
+            if (c.conversion == TexelConversion::None) {
+                want[i] = blocks;
+            } else if (c.conversion == TexelConversion::Rgba4ToRgba8) {
+                for (std::size_t p = 0; p < blocks.size(); p += 2) {
+                    for (b2::u8 nibble : {blocks[p + 1] >> 4, blocks[p + 1] & 15, blocks[p] >> 4, blocks[p] & 15}) {
+                        want[i].push_back(static_cast<b2::u8>(nibble * 17));
+                    }
+                }
+            } else {
+                const std::size_t image = static_cast<std::size_t>(m.mip_w) * m.mip_h * 4;
+                want[i].resize(image * m.mip_d);
+                for (b2::u32 z = 0; z < m.mip_d; ++z) {
+                    b2::gfx::decode_astc_image_2d(blocks.data() + z * slice, slice, m.mip_w, m.mip_h, c.params.block_w,
+                                                  c.params.block_h, want[i].data() + z * image);
+                }
+            }
+        }
+        b2::gfx::convert_texture_rows(pieces);
+        CHECK(pieces.empty());
+        CHECK(got == want);
+    }
+}
+
+// Images that share a memory block must never overlap, and freed space must be usable again.
+void test_image_memory(b2::gfx::VkContext& vk) {
+    using Allocation = b2::gfx::ImageMemory::Allocation;
+    b2::gfx::ImageMemory memory;
+    std::vector<Allocation> live;
+    b2::u32 seed = 7, overlaps = 0, misaligned = 0;
+    const auto next = [&](b2::u32 n) { return ((seed = seed * 1664525u + 1013904223u) >> 8) % n; };
+    for (int step = 0; step < 3000; ++step) {
+        if (live.size() > 300 || (!live.empty() && next(3) == 0)) {
+            const std::size_t i = next(static_cast<b2::u32>(live.size()));
+            memory.release(vk.device(), live[i]);
+            live[i] = live.back();
+            live.pop_back();
+            continue;
+        }
+        VkMemoryRequirements req{};
+        req.size = 1 + next(next(8) == 0 ? 4u << 20 : 64u << 10);
+        req.alignment = VkDeviceSize{1} << (8 + next(9));
+        req.memoryTypeBits = ~0u;
+        const Allocation a = memory.allocate(vk, req, true);
+        CHECK(a.memory != VK_NULL_HANDLE);
+        if (a.offset % req.alignment != 0) ++misaligned;
+        for (const Allocation& b : live) {
+            if (a.memory == b.memory && a.offset < b.offset + b.size && b.offset < a.offset + a.size) ++overlaps;
+        }
+        live.push_back(a);
+    }
+    CHECK(overlaps == 0);
+    CHECK(misaligned == 0);
+    for (const Allocation& a : live) memory.release(vk.device(), a);
+
+    // The freed pieces have merged: four 16 MiB images fit in one 64 MiB block again.
+    VkMemoryRequirements req{16ULL << 20, 1024, ~0u};
+    Allocation big[4];
+    for (Allocation& a : big) a = memory.allocate(vk, req, true);
+    for (const Allocation& a : big) CHECK(a.memory == big[0].memory);
+    const Allocation own = memory.allocate(vk, req, false);
+    CHECK(own.memory != VK_NULL_HANDLE && own.memory != big[0].memory && own.offset == 0);
+    memory.release(vk.device(), own);
+    for (const Allocation& a : big) memory.release(vk.device(), a);
+    memory.shutdown(vk.device());
 }
 
 void test_maxwell_shader_compiler(b2::gfx::VkContext& vk) {
@@ -651,6 +799,60 @@ void test_host_memory_import(b2::gfx::VkContext& vk) {
     ::operator delete(host, kAlign);
 }
 
+// A draw must get the part of its own shader whether a background thread compiled it, is compiling it or never saw it.
+void test_shader_parts(b2::gfx::VkContext& vk) {
+    if (!vk.has_pipeline_library()) {
+        std::printf("  [shader parts] not supported on this device, skipped\n");
+        return;
+    }
+    using b2::gfx::vk_init;
+    VkDevice dev = vk.device();
+    const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+    auto plci = vk_init<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &layout) == VK_SUCCESS);
+
+    struct Shader {
+        b2::gfx::ShaderParts::Key key;
+        std::vector<b2::u32> spirv;
+        VkShaderModule module = VK_NULL_HANDLE;
+    };
+    std::vector<Shader> shaders(40);
+    for (b2::u32 i = 0; i < shaders.size(); ++i) {
+        b2::gfx::CompiledShader cs;
+        CHECK(compile_sass(5u, {sass_mov32i(0, i), sass_mov32i(1, 0), sass_mov32i(2, 0), sass_mov32i(3, 0), kExit}, cs));
+        auto smci = vk_init<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+        smci.codeSize = cs.spirv.size() * sizeof(b2::u32);
+        smci.pCode = cs.spirv.data();
+        CHECK(vkCreateShaderModule(dev, &smci, nullptr, &shaders[i].module) == VK_SUCCESS);
+        shaders[i].key = {b2::gfx::hash_spirv(cs.spirv), VK_SHADER_STAGE_FRAGMENT_BIT};
+        shaders[i].spirv = std::move(cs.spirv);
+    }
+
+    b2::gfx::ShaderParts parts;
+    for (int round = 0; round < 2; ++round) {  // It can start again after a stop
+        parts.start(dev, layout, 2);
+        for (std::size_t i = 0; i < shaders.size(); i += 2) parts.enqueue(shaders[i].key, shaders[i].spirv, i % 4 == 0);
+        std::set<VkPipeline> distinct;
+        for (const auto& s : shaders) {
+            const VkPipeline part = parts.get(s.key, s.module);
+            CHECK(part != VK_NULL_HANDLE);
+            CHECK(parts.get(s.key, s.module) == part);
+            distinct.insert(part);
+        }
+        CHECK(distinct.size() == shaders.size());
+        parts.stop();
+    }
+    parts.start(dev, layout, 1);
+    for (const auto& s : shaders) parts.enqueue(s.key, s.spirv, true);
+    parts.stop();  // With shaders still queued
+
+    for (const auto& s : shaders) vkDestroyShaderModule(dev, s.module, nullptr);
+    vkDestroyPipelineLayout(dev, layout, nullptr);
+}
+
 // A game may read a counter right after nvnSyncWait, without invalidating the memory range first.
 void test_sync_wait_delivers_counters() {
     constexpr b2::u64 kSync = 0x100, kCmdBuf = 0x200, kQueue = 0x300, kHandles = 0x400, kReport = 0x11000;
@@ -696,6 +898,8 @@ void test_vk_headless_context() {
         test_maxwell_sync_limit(vk);
         test_maxwell_fmul_scale(vk);
         test_host_memory_import(vk);
+        test_shader_parts(vk);
+        test_image_memory(vk);
     }
     vk.shutdown();
 }
@@ -770,6 +974,7 @@ int main(int argc, char** argv) {
     } else {
         test_tegra_swizzle_roundtrip();
         test_astc_decoder();
+        test_texture_convert();
         test_sync_wait_delivers_counters();
         test_vk_headless_context();
     }

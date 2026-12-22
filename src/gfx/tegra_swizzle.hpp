@@ -56,6 +56,20 @@ void deswizzle_block_linear(
     u32 gob_height,
     u32 gob_depth = 1);
 
+// Same, but only for some block rows of one depth slice. dst_linear receives the first of those rows.
+void deswizzle_block_linear_rows(
+    const u8* src_swizzled,
+    std::size_t src_size,
+    u8* dst_linear,
+    u32 blocks_x,
+    u32 blocks_y,
+    u32 bytes_per_block,
+    u32 gob_height,
+    u32 gob_depth,
+    u32 z,
+    u32 first_row,
+    u32 num_rows);
+
 // Swizzle linear data into Tegra X1 Block-Linear (useful for unit tests and round-trip verification).
 void swizzle_block_linear(
     const u8* src_linear,

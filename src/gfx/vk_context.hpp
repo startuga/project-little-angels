@@ -64,6 +64,8 @@ public:
     bool has_vertex_input_dynamic_state() const { return has_vids_; }
     bool has_color_write_enable() const { return has_cwe_; }
     bool has_precise_occlusion_query() const { return has_precise_occlusion_; }
+    // Shaders can be compiled on their own and linked into a pipeline at once
+    bool has_pipeline_library() const { return has_pipeline_library_; }
     const std::string& device_name() const { return device_name_; }
 
     u32 find_memory_type(u32 type_bits, VkMemoryPropertyFlags props) const;
@@ -113,6 +115,7 @@ private:
     bool has_vids_ = false;
     bool has_cwe_ = false;
     bool has_precise_occlusion_ = false;
+    bool has_pipeline_library_ = false;
     VkDeviceSize host_import_align_ = 0;  // 0 = VK_EXT_external_memory_host not available
 };
 

@@ -113,7 +113,26 @@ void deswizzle_block_linear(
     u32 bytes_per_block,
     u32 gob_height,
     u32 gob_depth) {
-    if (!src_swizzled || !dst_linear || blocks_x == 0 || blocks_y == 0 || depth == 0) return;
+    const std::size_t slice_bytes = static_cast<std::size_t>(blocks_x) * blocks_y * bytes_per_block;
+    for (u32 z = 0; z < depth; ++z) {
+        deswizzle_block_linear_rows(src_swizzled, src_size, dst_linear ? dst_linear + z * slice_bytes : nullptr, blocks_x, blocks_y,
+                                    bytes_per_block, gob_height, gob_depth, z, 0, blocks_y);
+    }
+}
+
+void deswizzle_block_linear_rows(
+    const u8* src_swizzled,
+    std::size_t src_size,
+    u8* dst_linear,
+    u32 blocks_x,
+    u32 blocks_y,
+    u32 bytes_per_block,
+    u32 gob_height,
+    u32 gob_depth,
+    u32 z,
+    u32 first_row,
+    u32 num_rows) {
+    if (!src_swizzled || !dst_linear || blocks_x == 0 || blocks_y == 0) return;
     gob_height = std::max(1u, gob_height);
     gob_depth = std::max(1u, gob_depth);
 
@@ -121,35 +140,33 @@ void deswizzle_block_linear(
     const u32 gobs_x = div_ceil(row_bytes, kGobWidthBytes);
     const u32 num_blocks_y = div_ceil(blocks_y, gob_height * kGobHeightRows);
     const u32 gobs_per_block = gob_height * gob_depth;
+    const u32 blk_z = z / gob_depth;
+    const u32 gz_in_blk = z % gob_depth;
 
-    for (u32 z = 0; z < depth; ++z) {
-        const u32 blk_z = z / gob_depth;
-        const u32 gz_in_blk = z % gob_depth;
-        for (u32 y = 0; y < blocks_y; ++y) {
-            const u32 gob_y_total = y >> 3;
-            const u32 y_in_gob = y & 7u;
-            const u32 blk_y = gob_y_total / gob_height;
-            const u32 gy_in_blk = gob_y_total % gob_height;
-            const std::size_t row_block_base = (static_cast<std::size_t>(blk_z) * num_blocks_y + blk_y) * gobs_x;
-            const u32 gob_yz_in_blk = gz_in_blk * gob_height + gy_in_blk;
+    for (u32 y = first_row; y < first_row + num_rows; ++y) {
+        const u32 gob_y_total = y >> 3;
+        const u32 y_in_gob = y & 7u;
+        const u32 blk_y = gob_y_total / gob_height;
+        const u32 gy_in_blk = gob_y_total % gob_height;
+        const std::size_t row_block_base = (static_cast<std::size_t>(blk_z) * num_blocks_y + blk_y) * gobs_x;
+        const u32 gob_yz_in_blk = gz_in_blk * gob_height + gy_in_blk;
 
-            u8* dst_row = dst_linear + (static_cast<std::size_t>(z) * blocks_y + y) * row_bytes;
+        u8* dst_row = dst_linear + static_cast<std::size_t>(y - first_row) * row_bytes;
 
-            // Process in 16-byte chunks where possible (intra-GOB offset is contiguous for 16 bytes!).
-            u32 x_byte = 0;
-            while (x_byte < row_bytes) {
-                const u32 gob_x = x_byte >> 6;
-                const u32 x_in_gob = x_byte & 63u;
-                const u32 chunk = std::min<u32>(16u - (x_in_gob & 15u), row_bytes - x_byte);
-                const std::size_t gob_idx = (row_block_base + gob_x) * gobs_per_block + gob_yz_in_blk;
-                const std::size_t src_off = (gob_idx << 9) + intra_gob_offset(x_in_gob, y_in_gob);
-                if (src_off + chunk <= src_size) {
-                    std::memcpy(dst_row + x_byte, src_swizzled + src_off, chunk);
-                } else {
-                    std::memset(dst_row + x_byte, 0, chunk);
-                }
-                x_byte += chunk;
+        // Process in 16-byte chunks where possible (intra-GOB offset is contiguous for 16 bytes!).
+        u32 x_byte = 0;
+        while (x_byte < row_bytes) {
+            const u32 gob_x = x_byte >> 6;
+            const u32 x_in_gob = x_byte & 63u;
+            const u32 chunk = std::min<u32>(16u - (x_in_gob & 15u), row_bytes - x_byte);
+            const std::size_t gob_idx = (row_block_base + gob_x) * gobs_per_block + gob_yz_in_blk;
+            const std::size_t src_off = (gob_idx << 9) + intra_gob_offset(x_in_gob, y_in_gob);
+            if (src_off + chunk <= src_size) {
+                std::memcpy(dst_row + x_byte, src_swizzled + src_off, chunk);
+            } else {
+                std::memset(dst_row + x_byte, 0, chunk);
             }
+            x_byte += chunk;
         }
     }
 }

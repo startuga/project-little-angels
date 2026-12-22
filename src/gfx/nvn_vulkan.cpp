@@ -1,9 +1,11 @@
 #include "gfx/nvn_vulkan.hpp"
 
-#include "gfx/astc_decoder.hpp"
+#include "gfx/image_memory.hpp"
 #include "gfx/maxwell_shader.hpp"
 #include "gfx/nvn_types.hpp"
+#include "gfx/shader_parts.hpp"
 #include "gfx/tegra_swizzle.hpp"
+#include "gfx/texture_convert.hpp"
 #include "gfx/vk_context.hpp"
 #include "platform/host_input.hpp"
 #include "runtime/memory.hpp"
@@ -336,13 +338,14 @@ struct NvnTexBuilder {
 struct VkImageBacking {
     VkDevice dev = VK_NULL_HANDLE;
     VkImage image = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
+    ImageMemory* pool = nullptr;
+    ImageMemory::Allocation memory;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool is_gpu_written = false;
     ~VkImageBacking() {
         if (dev != VK_NULL_HANDLE) {
             if (image != VK_NULL_HANDLE) vkDestroyImage(dev, image, nullptr);
-            if (memory != VK_NULL_HANDLE) vkFreeMemory(dev, memory, nullptr);
+            if (memory.memory != VK_NULL_HANDLE) pool->release(dev, memory);
         }
     }
 };
@@ -594,6 +597,7 @@ struct PipelineKeyHash {
 struct NvnVulkanEngine {
     std::mutex mtx;
     VkContext vk;
+    ImageMemory image_memory;  // Outlives the textures
     bool initialized = false;
     bool window_origin_upper_left = false;  // NVN default 0 = LOWER_LEFT
     bool depth_zero_to_one = false;         // NVN default 0 = NEAR_MINUS_ONE_TO_ONE
@@ -656,6 +660,8 @@ struct NvnVulkanEngine {
         VkCommandBuffer present_cmd = VK_NULL_HANDLE;
         VkFence cmd_fence = VK_NULL_HANDLE;
         VkFence present_fence = VK_NULL_HANDLE;
+        VkCommandBuffer spare_cmd = VK_NULL_HANDLE;  // Takes turns with cmd when submit_commands uploads many textures
+        VkFence spare_fence = VK_NULL_HANDLE;
         VkSemaphore img_avail_sem = VK_NULL_HANDLE;
         VkDescriptorPool ubo_pool = VK_NULL_HANDLE;
         VkBuffer readback_buf = VK_NULL_HANDLE;
@@ -700,6 +706,7 @@ struct NvnVulkanEngine {
     std::unordered_map<u64, NvnTexture> textures;
     std::unordered_map<BackingKey, std::weak_ptr<VkImageBacking>, BackingKeyHash> backing_cache;
     std::unordered_map<u64, std::vector<u64>> pool_textures;  // pool_va -> list of tex_va in that pool
+    std::vector<TextureRows> pending_rows;
     std::vector<u64> dirty_tex_queue;                         // tex_va pending CPU deswizzle/upload
     std::unordered_map<u64, NvnSamplerBuilder> smp_builders;
     std::unordered_map<u64, NvnSampler> samplers;
@@ -747,7 +754,10 @@ struct NvnVulkanEngine {
 
     // Shader & Pipeline caches
     std::unordered_map<u64, VkShaderModule> shader_mod_cache;
+    std::unordered_map<VkShaderModule, u64> shader_mod_hashes;
     std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> pipeline_cache;
+    ShaderParts shader_parts;                 // Only used with vk.has_pipeline_library()
+    std::vector<VkPipeline> interface_parts;  // Vertex input + color output of each linked pipeline
     // Format support flags cached on RTX 4090 / host GPU
     bool supports_d24_s8 = true;
     bool supports_rgba4 = true;
@@ -1058,8 +1068,10 @@ struct NvnVulkanEngine {
             for (u32 s = 0; s < kFramesInFlight; ++s) {
                 vkAllocateCommandBuffers(dev, &cbai, &frame_slots[s].cmd);
                 vkAllocateCommandBuffers(dev, &cbai, &frame_slots[s].present_cmd);
+                vkAllocateCommandBuffers(dev, &cbai, &frame_slots[s].spare_cmd);
                 vkCreateFence(dev, &fci, nullptr, &frame_slots[s].cmd_fence);
                 vkCreateFence(dev, &fci, nullptr, &frame_slots[s].present_fence);
+                vkCreateFence(dev, &fci, nullptr, &frame_slots[s].spare_fence);
                 vkCreateSemaphore(dev, &sci, nullptr, &frame_slots[s].img_avail_sem);
                 frame_slots[s].ring_base = (s == 0u) ? 65536ULL : kRingSliceSize;
                 frame_slots[s].ring_end = (s + 1u) * kRingSliceSize;
@@ -1102,6 +1114,11 @@ struct NvnVulkanEngine {
             }
         }
 
+        // Half of the CPU, so that the game keeps running well while its shaders compile.
+        if (vk.has_pipeline_library()) {
+            shader_parts.start(vk.device(), pipeline_layout, std::max(1u, std::thread::hardware_concurrency() / 2));
+        }
+
         initialized = true;
         return true;
     }
@@ -1118,11 +1135,16 @@ struct NvnVulkanEngine {
 
         for (auto& [_, p] : pipeline_cache) vkDestroyPipeline(dev, p, nullptr);
         pipeline_cache.clear();
+        for (VkPipeline p : interface_parts) vkDestroyPipeline(dev, p, nullptr);
+        interface_parts.clear();
+        shader_parts.stop();
         for (auto& [_, m] : shader_mod_cache) vkDestroyShaderModule(dev, m, nullptr);
         shader_mod_cache.clear();
+        shader_mod_hashes.clear();
         for (auto& [_, t] : textures) destroy_texture_vk(t);
         textures.clear();
         backing_cache.clear();
+        image_memory.shutdown(dev);
         pool_textures.clear();
         dirty_tex_queue.clear();
         for (auto& [_, s] : samplers) {
@@ -1139,6 +1161,7 @@ struct NvnVulkanEngine {
             if (fs.img_avail_sem) vkDestroySemaphore(dev, fs.img_avail_sem, nullptr);
             if (fs.cmd_fence) vkDestroyFence(dev, fs.cmd_fence, nullptr);
             if (fs.present_fence) vkDestroyFence(dev, fs.present_fence, nullptr);
+            if (fs.spare_fence) vkDestroyFence(dev, fs.spare_fence, nullptr);
             if (fs.ubo_pool) vkDestroyDescriptorPool(dev, fs.ubo_pool, nullptr);
             if (fs.query_pool) vkDestroyQueryPool(dev, fs.query_pool, nullptr);
             if (fs.readback_buf) vkDestroyBuffer(dev, fs.readback_buf, nullptr);
@@ -1544,16 +1567,21 @@ struct NvnVulkanEngine {
 
             VkMemoryRequirements req{};
             vkGetImageMemoryRequirements(dev, img, &req);
-            auto mai = vk_init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
-            mai.allocationSize = req.size;
-            mai.memoryTypeIndex = vk.find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            VkDeviceMemory mem = VK_NULL_HANDLE;
-            vkAllocateMemory(dev, &mai, nullptr, &mem);
-            vkBindImageMemory(dev, img, mem, 0);
+            // Only a block-linear texture from CPU memory is sure to be written whole before the game reads it.
+            const bool filled_by_upload = t.dirty_cpu_upload && !is_linear_tex(t.flags, t.stride, t.has_packaged) &&
+                                          !t.is_depth && !t.is_stencil;
+            const ImageMemory::Allocation mem = image_memory.allocate(vk, req, filled_by_upload);
+            if (mem.memory == VK_NULL_HANDLE) {
+                std::fprintf(stderr, "[b2_gfx] ERROR: no graphics memory for a %ux%u texture\n", t.width, t.height);
+                vkDestroyImage(dev, img, nullptr);
+                return;
+            }
+            vkBindImageMemory(dev, img, mem.memory, mem.offset);
 
             auto bk = std::make_shared<VkImageBacking>();
             bk->dev = dev;
             bk->image = img;
+            bk->pool = &image_memory;
             bk->memory = mem;
             bk->layout = VK_IMAGE_LAYOUT_UNDEFINED;
             t.backing = bk;
@@ -1675,6 +1703,34 @@ struct NvnVulkanEngine {
     }
 
     // Deswizzle (or linear-copy) all mip levels & array layers of an NVNtexture from CPU pool to VkImage!
+    static TexelConversion texel_conversion(const NvnTexture& t) {
+        if (t.decode_astc) return TexelConversion::AstcToRgba8;
+        return t.unpack_rgba4 ? TexelConversion::Rgba4ToRgba8 : TexelConversion::None;
+    }
+
+    TextureBlockLinearLayout texture_layout(const NvnTexture& t) {
+        NvnTexBuilder tb{};
+        tb.width = t.width;
+        tb.height = t.height;
+        tb.depth = t.depth;
+        tb.levels = t.levels;
+        tb.target = t.target;
+        tb.format = t.nvn_format;
+        tb.has_packaged = t.has_packaged;
+        std::memcpy(tb.packaged_layout, t.packaged_layout, 8);
+        return compute_block_linear_layout(make_bl_params(tb));
+    }
+
+    // Ring space that upload_texture_from_cpu needs at most.
+    u64 upload_size(const NvnTexture& t) {
+        const u32 bytes_per_block = std::max(1u, nvn_format_info(t.nvn_format).bytes_per_block);
+        if (is_linear_tex(t.flags, t.stride, t.has_packaged)) return static_cast<u64>(t.width) * bytes_per_block * t.height + 16u;
+        u64 layer_size = 0;
+        for (const auto& m : texture_layout(t).mips) layer_size += converted_size(m, bytes_per_block, texel_conversion(t)) + 16u;
+        return layer_size * t.array_layers;
+    }
+
+    // Records the copy, and leaves the pixels to convert_texture_rows(pending_rows) before the submission.
     void upload_texture_from_cpu(VkCommandBuffer cmd, NvnTexture& t) {
         if (t.image == VK_NULL_HANDLE || t.cpu_va == 0 || t.is_depth || t.is_stencil) {
             t.dirty_cpu_upload = false;
@@ -1707,77 +1763,27 @@ struct NvnVulkanEngine {
         }
 
         // Tegra X1 Block-Linear deswizzle for all mip levels & array layers!
-        NvnTexBuilder tb{};
-        tb.width = t.width;
-        tb.height = t.height;
-        tb.depth = t.depth;
-        tb.levels = t.levels;
-        tb.target = t.target;
-        tb.format = t.nvn_format;
-        tb.has_packaged = t.has_packaged;
-        std::memcpy(tb.packaged_layout, t.packaged_layout, 8);
-        const auto layout = compute_block_linear_layout(make_bl_params(tb));
-
-        std::vector<u8> tmp_unpack;
+        const auto layout = texture_layout(t);
+        TextureRows rows{};
+        rows.bytes_per_block = fi.bytes_per_block;
+        rows.block_w = fi.block_w;
+        rows.block_h = fi.block_h;
+        rows.conversion = texel_conversion(t);
         for (u32 layer = 0; layer < t.array_layers; ++layer) {
-            const u64 layer_base_off = static_cast<u64>(layer) * layout.layer_stride;
             for (u32 mip = 0; mip < layout.mips.size(); ++mip) {
-                const auto& m = layout.mips[mip];
-                const u64 lin_bytes = static_cast<u64>(m.blocks_x) * m.blocks_y * m.mip_d * fi.bytes_per_block;
-                if (lin_bytes == 0) continue;
-
-                const u8* mip_src = src_base + layer_base_off + m.offset_in_layer;
-                if (t.decode_astc) {
-                    tmp_unpack.resize(static_cast<std::size_t>(lin_bytes));
-                    deswizzle_block_linear(mip_src, m.swizzled_size, tmp_unpack.data(),
-                                           m.blocks_x, m.blocks_y, m.mip_d, fi.bytes_per_block,
-                                           m.gob_height, m.gob_depth);
-                    const u64 slice_blocks_bytes = static_cast<u64>(m.blocks_x) * m.blocks_y * 16u;
-                    const u64 slice_rgba_bytes = static_cast<u64>(m.mip_w) * m.mip_h * 4u;
-                    const u64 total_rgba_bytes = slice_rgba_bytes * m.mip_d;
-                    const u64 dst_off = ring_alloc(total_rgba_bytes, 16ULL);
-                    for (u32 z = 0; z < m.mip_d; ++z) {
-                        decode_astc_image_2d(tmp_unpack.data() + static_cast<std::size_t>(z) * slice_blocks_bytes,
-                                             static_cast<std::size_t>(slice_blocks_bytes),
-                                             m.mip_w, m.mip_h, fi.block_w, fi.block_h,
-                                             ring_mapped + dst_off + static_cast<u64>(z) * slice_rgba_bytes);
-                    }
-                    VkBufferImageCopy bic{};
-                    bic.bufferOffset = dst_off;
-                    bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1};
-                    bic.imageExtent = {m.mip_w, m.mip_h, m.mip_d};
-                    vkCmdCopyBufferToImage(cmd, ring_buf, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
-                } else if (t.unpack_rgba4) {
-                    tmp_unpack.resize(static_cast<std::size_t>(lin_bytes));
-                    deswizzle_block_linear(mip_src, m.swizzled_size, tmp_unpack.data(),
-                                           m.blocks_x, m.blocks_y, m.mip_d, fi.bytes_per_block,
-                                           m.gob_height, m.gob_depth);
-                    const u64 dst_off = ring_alloc(lin_bytes * 2u, 16ULL);
-                    u8* out = ring_mapped + dst_off;
-                    for (u64 i = 0; i < lin_bytes / 2u; ++i) {
-                        u16 px = 0;
-                        std::memcpy(&px, tmp_unpack.data() + i * 2u, 2);
-                        out[i * 4 + 0] = static_cast<u8>(((px >> 12) & 0xFu) * 17u);
-                        out[i * 4 + 1] = static_cast<u8>(((px >> 8) & 0xFu) * 17u);
-                        out[i * 4 + 2] = static_cast<u8>(((px >> 4) & 0xFu) * 17u);
-                        out[i * 4 + 3] = static_cast<u8>((px & 0xFu) * 17u);
-                    }
-                    VkBufferImageCopy bic{};
-                    bic.bufferOffset = dst_off;
-                    bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1};
-                    bic.imageExtent = {m.mip_w, m.mip_h, m.mip_d};
-                    vkCmdCopyBufferToImage(cmd, ring_buf, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
-                } else {
-                    const u64 dst_off = ring_alloc(lin_bytes, 16ULL);
-                    deswizzle_block_linear(mip_src, m.swizzled_size, ring_mapped + dst_off,
-                                           m.blocks_x, m.blocks_y, m.mip_d, fi.bytes_per_block,
-                                           m.gob_height, m.gob_depth);
-                    VkBufferImageCopy bic{};
-                    bic.bufferOffset = dst_off;
-                    bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1};
-                    bic.imageExtent = {m.mip_w, m.mip_h, m.mip_d};
-                    vkCmdCopyBufferToImage(cmd, ring_buf, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
-                }
+                rows.mip = layout.mips[mip];
+                const auto& m = rows.mip;
+                const u64 bytes = converted_size(m, fi.bytes_per_block, rows.conversion);
+                if (bytes == 0) continue;
+                const u64 dst_off = ring_alloc(bytes, 16ULL);
+                rows.src = src_base + static_cast<u64>(layer) * layout.layer_stride + m.offset_in_layer;
+                rows.dst = ring_mapped + dst_off;
+                add_texture_rows(pending_rows, rows);
+                VkBufferImageCopy bic{};
+                bic.bufferOffset = dst_off;
+                bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1};
+                bic.imageExtent = {m.mip_w, m.mip_h, m.mip_d};
+                vkCmdCopyBufferToImage(cmd, ring_buf, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
             }
         }
         transition_tex(cmd, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1809,6 +1815,37 @@ struct NvnVulkanEngine {
         }
     }
 
+    static bool translate_shader(const NvnProgramStage& st, CompiledShader& out, std::string& err, u32 uint_attr_mask,
+                                 u32 sint_attr_mask, u32 fs_rt_mask, u32& code_sz, u32& sph_off, std::size_t& gpu_sz) {
+        std::memcpy(&code_sz, g_mem_base + st.ctrl_va + 0x6F8, 4);
+        std::memcpy(&sph_off, g_mem_base + st.ctrl_va + 0x708, 4);
+        gpu_sz = std::clamp<std::size_t>(sph_off + 0x50 + code_sz + 0x400, 0x400, 0x40000);
+        return compile_maxwell_to_spirv(g_mem_base + st.ctrl_va, 0x1000, g_mem_base + st.gpu_data, gpu_sz,
+                                        out, err, uint_attr_mask, sint_attr_mask, fs_rt_mask);
+    }
+
+    // Starts compiling a shader the game has just loaded. The SPIR-V depends a little on how it is drawn, so this takes
+    // the usual case first and then the other one the game uses. A wrong guess only means compiling at the first draw.
+    void compile_ahead(const NvnProgramStage& st) {
+        if (!initialized || !vk.has_pipeline_library() || st.stage == MaxwellStage::Unknown) return;
+        const bool is_vs = (st.stage == MaxwellStage::Vertex);
+        auto enqueue = [&](u32 uint_attr_mask, u32 fs_rt_mask, bool likely) {
+            CompiledShader cs;
+            std::string err;
+            u32 code_sz = 0, sph_off = 0;
+            std::size_t gpu_sz = 0;
+            // The first draw reports the error
+            if (!translate_shader(st, cs, err, uint_attr_mask, 0u, fs_rt_mask, code_sz, sph_off, gpu_sz)) return CompiledShader{};
+            ShaderParts::Key key{hash_spirv(cs.spirv), is_vs ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT};
+            shader_parts.enqueue(key, std::move(cs.spirv), likely);
+            return cs;
+        };
+        const CompiledShader usual = enqueue(0u, 0xFFu, true);
+        constexpr u32 kBoneIndices = 1u << 2;  // Integer attribute of the animated models
+        if (is_vs && (usual.input_attr_mask & kBoneIndices)) enqueue(kBoneIndices, 0xFFu, false);
+        if (!is_vs && usual.output_attr_mask != 0) enqueue(0u, 0u, false);  // Depth only, for shadows
+    }
+
     VkShaderModule compile_and_cache_shader(NvnProgramStage& st, u32 uint_attr_mask = 0, u32 sint_attr_mask = 0, u32 fs_rt_mask = 0xFFu) {
         const u64 var_key = (st.stage == MaxwellStage::Fragment)
                                 ? static_cast<u64>(fs_rt_mask)
@@ -1819,14 +1856,10 @@ struct NvnVulkanEngine {
 
         // Read code size & hash ctrl+code for fast shader deduplication!
         u32 code_sz = 0, sph_off = 0;
-        std::memcpy(&code_sz, g_mem_base + st.ctrl_va + 0x6F8, 4);
-        std::memcpy(&sph_off, g_mem_base + st.ctrl_va + 0x708, 4);
-        const std::size_t gpu_sz = std::clamp<std::size_t>(sph_off + 0x50 + code_sz + 0x400, 0x400, 0x40000);
-
+        std::size_t gpu_sz = 0;
         CompiledShader local_compiled;
         std::string err;
-        if (!compile_maxwell_to_spirv(g_mem_base + st.ctrl_va, 0x1000, g_mem_base + st.gpu_data, gpu_sz,
-                                      local_compiled, err, uint_attr_mask, sint_attr_mask, fs_rt_mask)) {
+        if (!translate_shader(st, local_compiled, err, uint_attr_mask, sint_attr_mask, fs_rt_mask, code_sz, sph_off, gpu_sz)) {
             std::fprintf(stderr, "[b2_gfx] Shader compile error (ctrl=0x%llx, gpu=0x%llx): %s\n",
                          static_cast<unsigned long long>(st.ctrl_va),
                          static_cast<unsigned long long>(st.gpu_data), err.c_str());
@@ -1848,11 +1881,7 @@ struct NvnVulkanEngine {
         }
 
         // Hash SPIR-V binary for VkShaderModule cache
-        u64 h = 14695981039346656037ULL;
-        for (u32 w : local_compiled.spirv) {
-            h ^= w;
-            h *= 1099511628211ULL;
-        }
+        const u64 h = hash_spirv(local_compiled.spirv);
         const auto& cfg = nvn_config();
         if (!cfg.dump_gfx_dir.empty() && shader_mod_cache.find(h) == shader_mod_cache.end()) {
             std::error_code ec;
@@ -1929,6 +1958,7 @@ struct NvnVulkanEngine {
                 return VK_NULL_HANDLE;
             }
             shader_mod_cache[h] = mod;
+            shader_mod_hashes[mod] = h;
         }
         if (var_key == 0) st.module = mod;
         if (st.shader_hash == 0) st.shader_hash = h;
@@ -1954,6 +1984,41 @@ struct NvnVulkanEngine {
         MissingInputs m{vs_input_mask & ~supplied & 0xFFFFu, static_cast<u32>(std::countr_one(streams))};
         if (m.binding >= 16u) m.locations = 0;
         return m;
+    }
+
+    // Builds a pipeline from its compiled shaders. `full` describes the whole pipeline, and only its vertex input and
+    // color output are created here, which needs no compilation.
+    VkPipeline link_pipeline(const PipelineKey& key, const VkGraphicsPipelineCreateInfo& full) {
+        const VkPipeline vs = shader_parts.get({shader_mod_hashes[key.vs], VK_SHADER_STAGE_VERTEX_BIT, key.poly_mode, key.depth_clamp}, key.vs);
+        const VkPipeline fs = shader_parts.get({shader_mod_hashes[key.fs], VK_SHADER_STAGE_FRAGMENT_BIT}, key.fs);
+        if (!vs || !fs) return VK_NULL_HANDLE;
+
+        auto lib = vk_init<VkGraphicsPipelineLibraryCreateInfoEXT>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT);
+        lib.pNext = full.pNext;
+        lib.flags = VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT |
+                    VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+        auto ici = vk_init<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
+        ici.pNext = &lib;
+        ici.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+        ici.pVertexInputState = full.pVertexInputState;
+        ici.pInputAssemblyState = full.pInputAssemblyState;
+        ici.pMultisampleState = full.pMultisampleState;
+        ici.pColorBlendState = full.pColorBlendState;
+        ici.pDynamicState = full.pDynamicState;
+        VkPipeline interface_part = VK_NULL_HANDLE;
+        if (vkCreateGraphicsPipelines(vk.device(), VK_NULL_HANDLE, 1, &ici, nullptr, &interface_part) != VK_SUCCESS) return VK_NULL_HANDLE;
+        interface_parts.push_back(interface_part);
+
+        const VkPipeline parts[] = {interface_part, vs, fs};
+        auto plci = vk_init<VkPipelineLibraryCreateInfoKHR>(VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR);
+        plci.libraryCount = static_cast<u32>(std::size(parts));
+        plci.pLibraries = parts;
+        auto gpci = vk_init<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
+        gpci.pNext = &plci;
+        gpci.layout = full.layout;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (vkCreateGraphicsPipelines(vk.device(), VK_NULL_HANDLE, 1, &gpci, nullptr, &pipe) != VK_SUCCESS) return VK_NULL_HANDLE;
+        return pipe;
     }
 
     VkPipeline get_or_create_pipeline(const PipelineKey& key) {
@@ -2020,12 +2085,7 @@ struct NvnVulkanEngine {
         vps.viewportCount = 1;
         vps.scissorCount = 1;
 
-        auto ras = vk_init<VkPipelineRasterizationStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
-        ras.polygonMode = (key.poly_mode == 0) ? VK_POLYGON_MODE_POINT
-                        : (key.poly_mode == 1) ? VK_POLYGON_MODE_LINE
-                                               : VK_POLYGON_MODE_FILL;
-        ras.lineWidth = 1.0f;
-        ras.depthClampEnable = key.depth_clamp ? VK_TRUE : VK_FALSE;
+        const auto ras = rasterization_state(key.poly_mode, key.depth_clamp != 0);
 
         auto mss = vk_init<VkPipelineMultisampleStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
         mss.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -2051,30 +2111,9 @@ struct NvnVulkanEngine {
         cbs.attachmentCount = key.num_colors;
         cbs.pAttachments = cbas.data();
 
-        static constexpr VkDynamicState kDynStates[] = {
-            VK_DYNAMIC_STATE_VIEWPORT,
-            VK_DYNAMIC_STATE_SCISSOR,
-            VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-            VK_DYNAMIC_STATE_DEPTH_BOUNDS,
-            VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
-            VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-            VK_DYNAMIC_STATE_STENCIL_REFERENCE,
-            VK_DYNAMIC_STATE_CULL_MODE,
-            VK_DYNAMIC_STATE_FRONT_FACE,
-            VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,
-            VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
-            VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
-            VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
-            VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE,
-            VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
-            VK_DYNAMIC_STATE_STENCIL_OP,
-            VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
-            VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
-            VK_DYNAMIC_STATE_DEPTH_BIAS,
-        };
         auto dyn = vk_init<VkPipelineDynamicStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
-        dyn.dynamicStateCount = static_cast<u32>(std::size(kDynStates));
-        dyn.pDynamicStates = kDynStates;
+        dyn.dynamicStateCount = static_cast<u32>(std::size(kPipelineDynamicStates));
+        dyn.pDynamicStates = kPipelineDynamicStates;
 
         auto prci = vk_init<VkPipelineRenderingCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
         prci.colorAttachmentCount = key.num_colors;
@@ -2097,7 +2136,9 @@ struct NvnVulkanEngine {
         gpci.layout = pipeline_layout;
 
         VkPipeline pipe = VK_NULL_HANDLE;
-        if (vkCreateGraphicsPipelines(vk.device(), VK_NULL_HANDLE, 1, &gpci, nullptr, &pipe) != VK_SUCCESS) {
+        if (vk.has_pipeline_library()) pipe = link_pipeline(key, gpci);
+        if (pipe == VK_NULL_HANDLE &&
+            vkCreateGraphicsPipelines(vk.device(), VK_NULL_HANDLE, 1, &gpci, nullptr, &pipe) != VK_SUCCESS) {
             std::fprintf(stderr, "[b2_gfx] WARNING: vkCreateGraphicsPipelines failed!\n");
             return VK_NULL_HANDLE;
         }
@@ -2143,13 +2184,19 @@ struct NvnVulkanEngine {
         if (!dirty_tex_queue.empty()) {
             std::vector<u64> pending;
             pending.swap(dirty_tex_queue);
-            const u64 tex_flush_thresh = ring_slice_base + (kRingSliceSize - 32ULL * 1024ULL * 1024ULL);
+            // More than half of the ring slice goes in several submissions. The GPU copies one half of the slice while
+            // the CPU converts the next textures into the other half.
+            const u64 half_size = (ring_slice_end - ring_slice_base) / 2u;
+            u64 part_begin = ring_slice_base, part_end = ring_slice_base + half_size;
+            bool split = false;
             for (u64 tva : pending) {
                 auto tit = textures.find(tva);
                 if (tit == textures.end()) continue;
                 auto& t = tit->second;
                 if (!t.dirty_cpu_upload || t.image == VK_NULL_HANDLE) continue;
-                if (ring_cursor > tex_flush_thresh) {
+                const u64 size = upload_size(t);
+                if (ring_cursor + size > part_end) {
+                    convert_texture_rows(pending_rows);
                     vkEndCommandBuffer(frame_cmd);
                     auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
                     si.commandBufferCount = 1;
@@ -2158,16 +2205,32 @@ struct NvnVulkanEngine {
                     if (sr != VK_SUCCESS) {
                         std::fprintf(stderr, "[b2_gfx] ERROR: vkQueueSubmit (tex upload) failed: %d\n", static_cast<int>(sr));
                     }
+                    std::swap(slot.cmd, slot.spare_cmd);
+                    std::swap(slot.cmd_fence, slot.spare_fence);
+                    frame_cmd = slot.cmd;
+                    frame_fence = slot.cmd_fence;
+                    split = true;
+
+                    // A texture larger than one half gets the whole slice, once the GPU is done with all of it.
+                    const bool had_whole = part_end - part_begin > half_size;
+                    const bool needs_whole = size > half_size;
+                    if (had_whole || needs_whole) vkWaitForFences(dev, 1, &slot.spare_fence, VK_TRUE, UINT64_MAX);
+                    const bool upper = !had_whole && !needs_whole && part_begin == ring_slice_base;
+                    part_begin = upper ? ring_slice_base + half_size : ring_slice_base;
+                    part_end = needs_whole ? ring_slice_end : part_begin + half_size;
+                    ring_cursor = part_begin;
+
                     vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, UINT64_MAX);
                     vkResetFences(dev, 1, &frame_fence);
                     vkResetCommandBuffer(frame_cmd, 0);
                     vkBeginCommandBuffer(frame_cmd, &bi);
                     vkCmdBindDescriptorSets(frame_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
                                             2, 1, &bindless_set, 0, nullptr);
-                    ring_cursor = ring_slice_base;
                 }
                 upload_texture_from_cpu(frame_cmd, t);
             }
+            convert_texture_rows(pending_rows);
+            if (split) vkWaitForFences(dev, 1, &slot.spare_fence, VK_TRUE, UINT64_MAX);  // The draws may use the whole slice
         }
         prof_tex_ms += std::chrono::duration<double, std::milli>(SteadyClock::now() - t_tex0).count();
 
@@ -4004,7 +4067,7 @@ void nvn_prog_set_shaders(CpuContext& ctx) {
         NvnProgramStage st{};
         st.gpu_data = gpu_data;
         st.ctrl_va = ctrl_va;
-        // Detect stage from SPH header right now (lazy SPIR-V compilation happens on first draw!)
+        // Detect stage from SPH header right now
         if (ctrl_va >= 0x10000ULL && gpu_data >= 0x10000ULL) {
             u32 sph_off = 0, sph0 = 0;
             std::memcpy(&sph_off, g_mem_base + ctrl_va + 0x708, 4);
@@ -4013,6 +4076,7 @@ void nvn_prog_set_shaders(CpuContext& ctx) {
             if (sc == 1) st.stage = MaxwellStage::Vertex;
             else if (sc == 5) st.stage = MaxwellStage::Fragment;
         }
+        g_eng.compile_ahead(st);
         prog.stages.push_back(std::move(st));
     }
     g_eng.programs[prog_va] = std::move(prog);
