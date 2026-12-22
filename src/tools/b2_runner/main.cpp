@@ -1,0 +1,285 @@
+#include "gfx/nvn_vulkan.hpp"
+#include "hle/hle_fs.hpp"
+#include "hle/hle_registry.hpp"
+#include "platform/host_audio.hpp"
+#include "platform/host_input.hpp"
+#include "recomp_decls.hpp"
+#include "runtime/cpu_context.hpp"
+#include "runtime/dispatch.hpp"
+#include "runtime/image_loader.hpp"
+#include "runtime/memory.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <string>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <dbghelp.h>
+#include <timeapi.h>
+#include <tlhelp32.h>
+#pragma comment(lib, "dbghelp.lib")
+#pragma comment(lib, "winmm.lib")
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+static LONG WINAPI b2_crash_handler(EXCEPTION_POINTERS* ep) {
+    const auto* r = ep->ExceptionRecord;
+    std::fprintf(stderr,
+                 "\n[b2_runner] HARDWARE EXCEPTION 0x%08lx at host RIP=0x%llx\n",
+                 static_cast<unsigned long>(r->ExceptionCode),
+                 static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(r->ExceptionAddress)));
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2) {
+        const std::uintptr_t fault_host = static_cast<std::uintptr_t>(r->ExceptionInformation[1]);
+        const std::uintptr_t base_host = reinterpret_cast<std::uintptr_t>(b2::rt::g_mem_base);
+        const auto guest_off = static_cast<long long>(fault_host - base_host);
+        std::fprintf(stderr,
+                     "  Access Violation (%s) at host=0x%llx (guest_offset=0x%llx, rel_image=0x%llx)\n",
+                     r->ExceptionInformation[0] == 0 ? "READ" : "WRITE",
+                     static_cast<unsigned long long>(fault_host),
+                     static_cast<unsigned long long>(guest_off),
+                     static_cast<unsigned long long>(guest_off - static_cast<long long>(b2::rt::g_image_base)));
+    }
+    HANDLE proc = GetCurrentProcess();
+    CONTEXT ctx_copy = *ep->ContextRecord;
+    STACKFRAME64 frame{};
+    frame.AddrPC.Offset = ctx_copy.Rip;
+    frame.AddrPC.Mode = AddrModeFlat;
+    frame.AddrFrame.Offset = ctx_copy.Rbp;
+    frame.AddrFrame.Mode = AddrModeFlat;
+    frame.AddrStack.Offset = ctx_copy.Rsp;
+    frame.AddrStack.Mode = AddrModeFlat;
+    alignas(SYMBOL_INFO) char sym_buf[sizeof(SYMBOL_INFO) + 256]{};
+    auto* sym = reinterpret_cast<SYMBOL_INFO*>(sym_buf);
+    sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+    sym->MaxNameLen = 255;
+    std::fprintf(stderr, "  Backtrace:\n");
+    for (int i = 0; i < 20; ++i) {
+        if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, proc, GetCurrentThread(), &frame, &ctx_copy,
+                         nullptr, SymFunctionTableAccess64, SymGetModuleBase64, nullptr)) break;
+        if (frame.AddrPC.Offset == 0) break;
+        DWORD64 disp = 0;
+        if (SymFromAddr(proc, frame.AddrPC.Offset, &disp, sym)) {
+            std::fprintf(stderr, "    #%02d %s + 0x%llx\n", i, sym->Name, static_cast<unsigned long long>(disp));
+        } else {
+            std::fprintf(stderr, "    #%02d 0x%llx\n", i, static_cast<unsigned long long>(frame.AddrPC.Offset));
+        }
+    }
+    std::fflush(stderr);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+#endif
+
+namespace b2::hle {
+extern std::uint64_t g_nvn_max_frames;
+extern std::uint32_t g_nvn_vsync_ms;
+extern std::string g_nvn_dump_dir;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::cerr << "Usage: b2_runner <path_to_main_nso> [--romfs <dir>] [--save <dir>] "
+                     "[--max-frames N] [--vsync-ms N] [--headless] [--vk-validation] "
+                     "[--screenshot <dir>] [--dump-gfx <dir>] [--mute] [--volume F] "
+                     "[--mouse-sens F] [--invert-mouse-y] [--auto-input SCRIPT] [--quiet]\n";
+        return 1;
+    }
+
+    const std::filesystem::path main_nso = argv[1];
+    std::filesystem::path romfs_dir;
+    std::filesystem::path save_dir = std::filesystem::current_path() / "savedata";
+    auto& gfx_cfg = b2::gfx::nvn_config();
+    auto& in_cfg = b2::platform::input_config();
+    auto& aud_cfg = b2::platform::audio_config();
+    bool explicit_audio_flag = false;
+
+    bool enable_profile = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--romfs" && i + 1 < argc) romfs_dir = argv[++i];
+        else if (arg == "--profile") enable_profile = true;
+        else if (arg == "--save" && i + 1 < argc) save_dir = argv[++i];
+        else if (arg == "--max-frames" && i + 1 < argc) {
+            const auto n = std::strtoull(argv[++i], nullptr, 10);
+            b2::hle::g_nvn_max_frames = n;
+            gfx_cfg.max_frames = n;
+        } else if (arg == "--vsync-ms" && i + 1 < argc) {
+            const auto ms = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            b2::hle::g_nvn_vsync_ms = ms;
+            gfx_cfg.vsync_ms = ms;
+        } else if (arg == "--headless") {
+            gfx_cfg.headless = true;
+        } else if (arg == "--uncapped") {
+            gfx_cfg.uncapped = true;
+        } else if (arg == "--vk-validation") {
+            gfx_cfg.vk_validation = true;
+        } else if (arg == "--screenshot" && i + 1 < argc) {
+            gfx_cfg.screenshot_dir = argv[++i];
+        } else if (arg == "--dump-gfx" && i + 1 < argc) {
+            const std::string d = argv[++i];
+            b2::hle::g_nvn_dump_dir = d;
+            gfx_cfg.dump_gfx_dir = d;
+        } else if (arg == "--mute") {
+            aud_cfg.muted = true;
+            explicit_audio_flag = true;
+        } else if (arg == "--audio") {
+            aud_cfg.muted = false;
+            explicit_audio_flag = true;
+        } else if (arg == "--volume" && i + 1 < argc) {
+            aud_cfg.master_volume = std::strtof(argv[++i], nullptr);
+        } else if (arg == "--mouse-sens" && i + 1 < argc) {
+            in_cfg.mouse_sensitivity = std::strtof(argv[++i], nullptr);
+        } else if (arg == "--invert-mouse-y") {
+            in_cfg.invert_mouse_y = true;
+        } else if (arg == "--auto-input" && i + 1 < argc) {
+            in_cfg.auto_input_script = argv[++i];
+        } else if (arg == "--quiet") {
+            b2::hle::g_trace_hle = false;
+        }
+    }
+    if (gfx_cfg.headless && !explicit_audio_flag) {
+        aud_cfg.muted = true;
+    }
+
+#ifdef _WIN32
+    timeBeginPeriod(1);
+    SymInitialize(GetCurrentProcess(), nullptr, TRUE);
+    SetUnhandledExceptionFilter(&b2_crash_handler);
+#endif
+
+    // 1. Initialize HLE import registry BEFORE loading relocations (so GLOB_DAT/ABS64 bind handlers)
+    b2::hle::init_all_hle();
+    if (!romfs_dir.empty()) b2::hle::fs_set_romfs_root(romfs_dir);
+    b2::hle::fs_set_savedata_root(save_dir);
+
+    // 2. Load `main` NSO into guest 6 GiB arena & apply all 99,585 .rela.dyn relocations
+    b2::rt::LoadedGameImage img{};
+    std::string err;
+    if (!b2::rt::load_main_image_for_runtime(main_nso, img, err)) {
+        std::cerr << "[b2_runner] ERROR loading image: " << err << "\n";
+        return 1;
+    }
+
+    std::printf("[b2_runner] Loaded Bayonetta 2 main (Build ID %s) at guest base 0x%llx\n",
+                img.nso.build_id_hex().c_str(),
+                static_cast<unsigned long long>(img.image_base));
+    std::printf("[b2_runner] Applied %llu relocations (%llu unresolved). .init_array=%zu\n",
+                static_cast<unsigned long long>(img.relocs_applied),
+                static_cast<unsigned long long>(img.relocs_unresolved),
+                img.mod0.init_array.size());
+    std::printf("[b2_runner] Entrypoints: nninitStartup=0x%llx, _init=0x%llx, nnMain=0x%llx\n",
+                static_cast<unsigned long long>(img.nn_init_startup_va),
+                static_cast<unsigned long long>(img.init_va),
+                static_cast<unsigned long long>(img.nn_main_va));
+    std::fflush(stdout);
+
+    // 3. Register all 49,470 recompiled functions + 472 PLT thunks into O(1) dispatch table
+    b2::gen::register_main_functions(img.image_base);
+
+    // 4. Prepare main thread CpuContext
+    b2::rt::CpuContext ctx{};
+    ctx.sp() = img.main_stack_top;
+
+    // 5. Phase 2 Boot Step A: nninitStartup()
+    std::printf("\n[b2_runner] === STEP 1: Calling nninitStartup() ===\n");
+    std::fflush(stdout);
+    b2::rt::dispatch_indirect(ctx, img.image_base + img.nn_init_startup_va);
+    std::printf("[b2_runner] === nninitStartup() RETURNED SUCCESSFULLY! ===\n");
+    std::fflush(stdout);
+
+    // 6. Phase 2 Boot Step B: 162 C++ static constructors in .init_array
+    std::printf("\n[b2_runner] === STEP 2: Running %zu .init_array constructors ===\n",
+                img.mod0.init_array.size());
+    std::fflush(stdout);
+    for (std::size_t i = 0; i < img.mod0.init_array.size(); ++i) {
+        const b2::u64 ctor_rel = img.mod0.init_array[i];
+        if (ctor_rel == 0 || ctor_rel == ~0ULL) continue;
+        // Note: .init_array entries in .data were relocated by R_AARCH64_RELATIVE!
+        // Read the relocated value from guest memory (or use image_base + mod0.init_array[i]).
+        const b2::u64 ctor_va = img.image_base + ctor_rel;
+        b2::rt::dispatch_indirect(ctx, ctor_va);
+    }
+    std::printf("[b2_runner] === All %zu .init_array constructors RETURNED SUCCESSFULLY! ===\n",
+                img.mod0.init_array.size());
+    std::fflush(stdout);
+
+    // 7. Phase 2 Boot Step C: nnMain()!
+#ifdef _WIN32
+    if (enable_profile) {
+        const DWORD main_tid = GetCurrentThreadId();
+        const DWORD pid = GetCurrentProcessId();
+        std::thread([main_tid, pid]() {
+            std::this_thread::sleep_for(std::chrono::seconds(13));
+            std::unordered_map<DWORD64, std::uint64_t> main_rips;
+            std::unordered_map<DWORD64, std::uint64_t> worker_rips;
+            const DWORD self_tid = GetCurrentThreadId();
+            for (int iter = 0; iter < 300; ++iter) {
+                HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                if (snap != INVALID_HANDLE_VALUE) {
+                    THREADENTRY32 te{};
+                    te.dwSize = sizeof(te);
+                    if (Thread32First(snap, &te)) {
+                        do {
+                            if (te.th32OwnerProcessID != pid || te.th32ThreadID == self_tid) continue;
+                            HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+                            if (!th) continue;
+                            if (SuspendThread(th) != static_cast<DWORD>(-1)) {
+                                CONTEXT tc{};
+                                tc.ContextFlags = CONTEXT_CONTROL;
+                                if (GetThreadContext(th, &tc)) {
+                                    if (te.th32ThreadID == main_tid) main_rips[tc.Rip]++;
+                                    else worker_rips[tc.Rip]++;
+                                }
+                                ResumeThread(th);
+                            }
+                            CloseHandle(th);
+                        } while (Thread32Next(snap, &te));
+                    }
+                    CloseHandle(snap);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            HANDLE proc = GetCurrentProcess();
+            alignas(SYMBOL_INFO) char sym_buf[sizeof(SYMBOL_INFO) + 256]{};
+            auto* sym = reinterpret_cast<SYMBOL_INFO*>(sym_buf);
+            sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+            sym->MaxNameLen = 255;
+            auto dump_top = [&](const char* title, const std::unordered_map<DWORD64, std::uint64_t>& raw) {
+                std::unordered_map<std::string, std::uint64_t> by_fn;
+                for (const auto& [rip, cnt] : raw) {
+                    DWORD64 disp = 0;
+                    std::string name;
+                    if (SymFromAddr(proc, rip, &disp, sym)) name = sym->Name;
+                    else {
+                        char hex[32];
+                        std::snprintf(hex, sizeof(hex), "0x%llx", static_cast<unsigned long long>(rip));
+                        name = hex;
+                    }
+                    by_fn[name] += cnt;
+                }
+                std::vector<std::pair<std::uint64_t, std::string>> v;
+                for (const auto& [k, c] : by_fn) v.emplace_back(c, k);
+                std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                std::fprintf(stderr, "\n=== %s ===\n", title);
+                for (std::size_t i = 0; i < std::min<std::size_t>(25, v.size()); ++i) {
+                    std::fprintf(stderr, "  %5llu  %s\n", static_cast<unsigned long long>(v[i].first), v[i].second.c_str());
+                }
+                std::fflush(stderr);
+            };
+            dump_top("MAIN THREAD TOP FUNCTIONS (300 samples)", main_rips);
+            dump_top("WORKER THREADS TOP FUNCTIONS", worker_rips);
+        }).detach();
+    }
+#endif
+    std::printf("\n[b2_runner] === STEP 3: Entering nnMain() ===\n");
+    std::fflush(stdout);
+    b2::rt::dispatch_indirect(ctx, img.image_base + img.nn_main_va);
+    std::printf("[b2_runner] === nnMain() RETURNED! ===\n");
+    return 0;
+}

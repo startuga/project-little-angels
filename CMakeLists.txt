@@ -1,0 +1,179 @@
+cmake_minimum_required(VERSION 3.24)
+project(b2recomp VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+include(FetchContent)
+
+# Phase 3 Graphics Dependencies (Hybrid: FetchContent for headers/volk/SDL3; local Vulkan SDK for validation layers & spirv-val)
+FetchContent_Declare(
+    vulkan_headers
+    GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
+    GIT_TAG        v1.4.370
+    GIT_SHALLOW    TRUE
+)
+
+set(VOLK_PULL_IN_VULKAN OFF CACHE BOOL "" FORCE)
+if(WIN32)
+    set(VOLK_STATIC_DEFINES VK_USE_PLATFORM_WIN32_KHR CACHE STRING "" FORCE)
+endif()
+FetchContent_Declare(
+    volk
+    GIT_REPOSITORY https://github.com/zeux/volk.git
+    GIT_TAG        vulkan-sdk-1.4.370.0
+    GIT_SHALLOW    TRUE
+)
+
+set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    SDL3
+    GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+    GIT_TAG        release-3.4.22
+    GIT_SHALLOW    TRUE
+)
+
+FetchContent_MakeAvailable(vulkan_headers volk SDL3)
+target_link_libraries(volk PUBLIC Vulkan::Headers)
+
+# Common compiler warnings
+add_library(b2_warnings INTERFACE)
+if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    target_compile_options(b2_warnings INTERFACE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(b2_warnings INTERFACE -Wall -Wextra -Wpedantic)
+endif()
+if(WIN32)
+    target_compile_definitions(b2_warnings INTERFACE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+
+# Core clean-room libraries
+add_library(b2_common STATIC
+    src/common/lz4.cpp
+)
+target_include_directories(b2_common PUBLIC src)
+target_link_libraries(b2_common PUBLIC b2_warnings)
+
+add_library(b2_loader STATIC
+    src/loader/nso.cpp
+    src/loader/mod0.cpp
+    src/loader/eh_frame.cpp
+)
+target_include_directories(b2_loader PUBLIC src)
+target_link_libraries(b2_loader PUBLIC b2_common b2_warnings)
+
+add_library(b2_aarch64 STATIC
+    src/aarch64/decode.cpp
+    src/aarch64/format.cpp
+)
+target_include_directories(b2_aarch64 PUBLIC src)
+target_link_libraries(b2_aarch64 PUBLIC b2_common b2_warnings)
+
+add_library(b2_analysis STATIC
+    src/analysis/program.cpp
+)
+target_include_directories(b2_analysis PUBLIC src)
+target_link_libraries(b2_analysis PUBLIC b2_loader b2_aarch64 b2_common b2_warnings)
+
+add_library(b2_runtime STATIC
+    src/runtime/memory.cpp
+    src/runtime/dispatch.cpp
+    src/runtime/image_loader.cpp
+)
+target_include_directories(b2_runtime PUBLIC src)
+target_link_libraries(b2_runtime PUBLIC b2_loader b2_common b2_warnings)
+
+add_library(b2_platform STATIC
+    src/platform/host_input.cpp
+    src/platform/host_audio.cpp
+)
+target_include_directories(b2_platform PUBLIC src)
+target_link_libraries(b2_platform PUBLIC b2_common SDL3::SDL3-static b2_warnings)
+
+add_library(b2_gfx STATIC
+    src/gfx/vk_context.cpp
+    src/gfx/tegra_swizzle.cpp
+    src/gfx/astc_decoder.cpp
+    src/gfx/maxwell_shader.cpp
+    src/gfx/nvn_vulkan.cpp
+)
+target_include_directories(b2_gfx PUBLIC src)
+target_link_libraries(b2_gfx PUBLIC b2_platform b2_runtime b2_common volk Vulkan::Headers SDL3::SDL3-static b2_warnings)
+
+add_library(b2_hle STATIC
+    src/hle/hle_registry.cpp
+    src/hle/hle_libc.cpp
+    src/hle/hle_os.cpp
+    src/hle/hle_mem_util.cpp
+    src/hle/hle_fs.cpp
+    src/hle/hle_platform.cpp
+    src/hle/hle_graphics_stub.cpp
+    src/hle/hle_net_stubs.cpp
+)
+target_include_directories(b2_hle PUBLIC src)
+target_link_libraries(b2_hle PUBLIC b2_gfx b2_platform b2_runtime b2_common b2_warnings)
+
+add_library(b2_recomp_lib STATIC
+    src/recomp/lifter.cpp
+)
+target_include_directories(b2_recomp_lib PUBLIC src)
+target_link_libraries(b2_recomp_lib PUBLIC b2_analysis b2_loader b2_aarch64 b2_common b2_warnings)
+
+# Phase 0/1 tool: Binary Reconnaissance & CFG/Jump-Table Analyzer
+add_executable(b2_analyze
+    src/tools/b2_analyze/main.cpp
+)
+target_link_libraries(b2_analyze PRIVATE b2_analysis b2_loader b2_aarch64 b2_common b2_warnings)
+
+# Phase 1C tool: Clean-Room AArch64 -> C++20 Static Recompiler
+add_executable(b2_recomp
+    src/tools/b2_recomp/main.cpp
+)
+target_link_libraries(b2_recomp PRIVATE b2_recomp_lib b2_analysis b2_loader b2_aarch64 b2_common b2_warnings)
+
+# Optional: include generated game code + Phase 2 runner executable
+option(B2_BUILD_GENERATED "Build statically recompiled Bayonetta 2 game code" OFF)
+set(B2_GENERATED_DIR "${CMAKE_SOURCE_DIR}/generated" CACHE PATH "Path to generated C++20 shards")
+if(B2_BUILD_GENERATED AND EXISTS "${B2_GENERATED_DIR}/CMakeLists.txt")
+    add_subdirectory("${B2_GENERATED_DIR}" "${CMAKE_BINARY_DIR}/generated")
+    if(EXISTS "${B2_GENERATED_DIR}/recomp_hle_trampolines.cpp")
+        add_executable(b2_runner
+            src/tools/b2_runner/main.cpp
+            "${B2_GENERATED_DIR}/recomp_hle_trampolines.cpp"
+        )
+        target_link_libraries(b2_runner PRIVATE b2_game_code b2_hle b2_runtime b2_loader b2_common b2_warnings)
+    endif()
+endif()
+
+# Tests
+enable_testing()
+add_executable(b2_tests
+    tests/test_loader_and_decode.cpp
+)
+target_link_libraries(b2_tests PRIVATE b2_recomp_lib b2_hle b2_runtime b2_analysis b2_loader b2_aarch64 b2_common b2_warnings)
+add_test(NAME b2_tests COMMAND b2_tests)
+
+add_executable(b2_isa_tests
+    tests/test_isa_semantics.cpp
+)
+target_link_libraries(b2_isa_tests PRIVATE b2_hle b2_runtime b2_recomp_lib b2_analysis b2_loader b2_aarch64 b2_common b2_warnings)
+add_test(NAME b2_isa_tests COMMAND b2_isa_tests)
+
+add_executable(b2_gfx_tests
+    tests/test_gfx.cpp
+)
+target_link_libraries(b2_gfx_tests PRIVATE b2_gfx b2_runtime b2_common b2_warnings)
+add_test(NAME b2_gfx_tests COMMAND b2_gfx_tests)
+
+add_executable(b2_platform_tests
+    tests/test_platform.cpp
+)
+target_link_libraries(b2_platform_tests PRIVATE b2_platform b2_common b2_warnings)
+add_test(NAME b2_platform_tests COMMAND b2_platform_tests)

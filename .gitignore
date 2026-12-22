@@ -1,0 +1,29 @@
+# Build directories
+build/
+out/
+cmake-build-*/
+
+# IDE / Editor
+.vs/
+.vscode/
+*.user
+*.suo
+
+# Proprietary game dumps, keys, extracted assets, and generated recompiled code
+*.xci
+*.nsp
+*.nca
+*.nso
+*.npdm
+*.tik
+*.cert
+*.keys
+*.7z
+*.cpk
+*.dat
+*.dtt
+*.usm
+extracted/
+romfs/
+exefs/
+generated/

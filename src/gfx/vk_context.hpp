@@ -1,0 +1,105 @@
+#pragma once
+
+#include "common/types.hpp"
+
+#ifndef VK_NO_PROTOTYPES
+#define VK_NO_PROTOTYPES
+#endif
+#include <volk.h>
+
+#include <string>
+#include <vector>
+
+struct SDL_Window;
+
+namespace b2::gfx {
+
+// Zero-initialize any Vulkan struct with sType set (clean under -Wmissing-field-initializers).
+template <typename T>
+constexpr T vk_init(VkStructureType st) {
+    T s{};
+    s.sType = st;
+    return s;
+}
+
+struct VkContextConfig {
+    u32 width = 1280;
+    u32 height = 720;
+    bool headless = false;
+    bool enable_validation = false;
+    std::string title = "Bayonetta 2 — Static Recompilation (Vulkan 1.3)";
+};
+
+class VkContext {
+public:
+    VkContext() = default;
+    ~VkContext();
+
+    VkContext(const VkContext&) = delete;
+    VkContext& operator=(const VkContext&) = delete;
+
+    bool init(const VkContextConfig& cfg, std::string& err);
+    void shutdown();
+
+    bool is_initialized() const { return device_ != VK_NULL_HANDLE; }
+    bool is_headless() const { return headless_; }
+    bool poll_events();  // returns false if user closed window
+
+    SDL_Window* window() const { return window_; }
+    VkInstance instance() const { return instance_; }
+    VkPhysicalDevice physical_device() const { return phys_dev_; }
+    VkDevice device() const { return device_; }
+    VkQueue graphics_queue() const { return gfx_queue_; }
+    u32 graphics_queue_family() const { return gfx_queue_family_; }
+    VkCommandPool command_pool() const { return cmd_pool_; }
+
+    VkSwapchainKHR swapchain() const { return swapchain_; }
+    VkFormat swapchain_format() const { return swapchain_format_; }
+    VkExtent2D swapchain_extent() const { return swapchain_extent_; }
+    const std::vector<VkImage>& swapchain_images() const { return swapchain_images_; }
+    const std::vector<VkImageView>& swapchain_views() const { return swapchain_views_; }
+
+    bool has_extended_dynamic_state3() const { return has_eds3_; }
+    bool has_vertex_input_dynamic_state() const { return has_vids_; }
+    bool has_color_write_enable() const { return has_cwe_; }
+    const std::string& device_name() const { return device_name_; }
+
+    u32 find_memory_type(u32 type_bits, VkMemoryPropertyFlags props) const;
+    bool recreate_swapchain(u32 w, u32 h);
+
+    // One-shot command buffer helper for uploads/transitions
+    VkCommandBuffer begin_immediate();
+    void end_immediate(VkCommandBuffer cmd);
+
+private:
+    bool create_swapchain(u32 w, u32 h, std::string& err);
+    void destroy_swapchain();
+
+    bool headless_ = false;
+    bool validation_enabled_ = false;
+    SDL_Window* window_ = nullptr;
+
+    VkInstance instance_ = VK_NULL_HANDLE;
+    VkDebugUtilsMessengerEXT debug_messenger_ = VK_NULL_HANDLE;
+    VkSurfaceKHR surface_ = VK_NULL_HANDLE;
+    VkPhysicalDevice phys_dev_ = VK_NULL_HANDLE;
+    VkPhysicalDeviceMemoryProperties mem_props_{};
+    std::string device_name_;
+
+    u32 gfx_queue_family_ = 0;
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkQueue gfx_queue_ = VK_NULL_HANDLE;
+    VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
+
+    VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
+    VkFormat swapchain_format_ = VK_FORMAT_B8G8R8A8_UNORM;
+    VkExtent2D swapchain_extent_{1280, 720};
+    std::vector<VkImage> swapchain_images_;
+    std::vector<VkImageView> swapchain_views_;
+
+    bool has_eds3_ = false;
+    bool has_vids_ = false;
+    bool has_cwe_ = false;
+};
+
+}  // namespace b2::gfx

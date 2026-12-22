@@ -1,0 +1,394 @@
+#include "gfx/astc_decoder.hpp"
+#include "gfx/maxwell_shader.hpp"
+#include "gfx/nvn_types.hpp"
+#include "gfx/tegra_swizzle.hpp"
+#include "gfx/vk_context.hpp"
+
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_fails = 0;
+
+void check(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL (line %d): %s\n", line, expr);
+        ++g_fails;
+    }
+}
+#define CHECK(x) check((x), #x, __LINE__)
+
+void test_tegra_swizzle_roundtrip() {
+    // 1. RGBA8 128x64 (uncompressed 4 Bpp)
+    {
+        b2::gfx::BlockLinearParams p{};
+        p.width = 128;
+        p.height = 64;
+        p.mip_levels = 4;
+        p.bytes_per_block = 4;
+        p.gob_height_log2 = 3;  // 8 GOBs
+        const auto layout = b2::gfx::compute_block_linear_layout(p);
+        CHECK(layout.mips.size() == 4);
+        CHECK(layout.mips[0].blocks_x == 128 && layout.mips[0].blocks_y == 64);
+
+        const auto& m0 = layout.mips[0];
+        std::vector<b2::u8> linear(m0.blocks_x * m0.blocks_y * 4);
+        for (std::size_t i = 0; i < linear.size(); ++i) linear[i] = static_cast<b2::u8>((i * 37u + 13u) & 0xFFu);
+
+        std::vector<b2::u8> swizzled(m0.swizzled_size, 0xCCu);
+        b2::gfx::swizzle_block_linear(linear.data(), swizzled.data(), swizzled.size(),
+                                      m0.blocks_x, m0.blocks_y, 1, 4, m0.gob_height, m0.gob_depth);
+
+        // Must actually permute bytes (not identity)
+        CHECK(std::memcmp(linear.data(), swizzled.data(), std::min(linear.size(), swizzled.size())) != 0);
+
+        std::vector<b2::u8> unswizzled(linear.size(), 0);
+        b2::gfx::deswizzle_block_linear(swizzled.data(), swizzled.size(), unswizzled.data(),
+                                        m0.blocks_x, m0.blocks_y, 1, 4, m0.gob_height, m0.gob_depth);
+        CHECK(unswizzled == linear);
+    }
+
+    // 2. Non-power-of-two BC7 (4x4, 16 bytes/block): 300x180 -> 75x45 blocks
+    {
+        b2::gfx::BlockLinearParams p{};
+        p.width = 300;
+        p.height = 180;
+        p.block_w = 4;
+        p.block_h = 4;
+        p.bytes_per_block = 16;
+        p.gob_height_log2 = 2;  // 4 GOBs
+        const auto layout = b2::gfx::compute_block_linear_layout(p);
+        const auto& m0 = layout.mips[0];
+        CHECK(m0.blocks_x == 75 && m0.blocks_y == 45);
+
+        std::vector<b2::u8> linear(m0.blocks_x * m0.blocks_y * 16);
+        for (std::size_t i = 0; i < linear.size(); ++i) linear[i] = static_cast<b2::u8>((i * 19u + 7u) & 0xFFu);
+
+        std::vector<b2::u8> swizzled(m0.swizzled_size, 0);
+        b2::gfx::swizzle_block_linear(linear.data(), swizzled.data(), swizzled.size(),
+                                      m0.blocks_x, m0.blocks_y, 1, 16, m0.gob_height, m0.gob_depth);
+
+        std::vector<b2::u8> unswizzled(linear.size(), 0);
+        b2::gfx::deswizzle_block_linear(swizzled.data(), swizzled.size(), unswizzled.data(),
+                                        m0.blocks_x, m0.blocks_y, 1, 16, m0.gob_height, m0.gob_depth);
+        CHECK(unswizzled == linear);
+    }
+
+    // 3. 3D texture R8 (32x16x8, gob_depth=4)
+    {
+        b2::gfx::BlockLinearParams p{};
+        p.width = 32;
+        p.height = 16;
+        p.depth = 8;
+        p.bytes_per_block = 1;
+        p.gob_height_log2 = 1;
+        p.gob_depth_log2 = 2;
+        const auto layout = b2::gfx::compute_block_linear_layout(p);
+        const auto& m0 = layout.mips[0];
+
+        std::vector<b2::u8> linear(32 * 16 * 8);
+        for (std::size_t i = 0; i < linear.size(); ++i) linear[i] = static_cast<b2::u8>(i ^ 0x5Au);
+
+        std::vector<b2::u8> swizzled(m0.swizzled_size, 0);
+        b2::gfx::swizzle_block_linear(linear.data(), swizzled.data(), swizzled.size(),
+                                      m0.blocks_x, m0.blocks_y, m0.mip_d, 1, m0.gob_height, m0.gob_depth);
+        std::vector<b2::u8> unswizzled(linear.size(), 0);
+        b2::gfx::deswizzle_block_linear(swizzled.data(), swizzled.size(), unswizzled.data(),
+                                        m0.blocks_x, m0.blocks_y, m0.mip_d, 1, m0.gob_height, m0.gob_depth);
+        CHECK(unswizzled == linear);
+    }
+}
+
+void test_astc_decoder() {
+    // 1. ASTC 8x8 Void-Extent constant color block (R=0x12, G=0x56, B=0x9A, A=0xFE)
+    {
+        b2::u8 blk[16]{};
+        blk[0] = 0xFC;  // bits[8:0] = 0x1FC (2D void-extent)
+        blk[1] = 0xFD;
+        blk[2] = 0xFF;
+        blk[3] = 0xFF;
+        blk[4] = 0xFF;
+        blk[5] = 0xFF;
+        blk[6] = 0xFF;
+        blk[7] = 0xFF;
+        const b2::u16 rgba16[4] = {0x1212u, 0x5656u, 0x9A9Au, 0xFEFEu};
+        std::memcpy(blk + 8, rgba16, 8);
+
+        std::array<b2::u8, 8 * 8 * 4> out{};
+        b2::gfx::decode_astc_block_2d(blk, 8, 8, out.data());
+        for (int i = 0; i < 64; ++i) {
+            CHECK(out[i * 4 + 0] == 0x12u);
+            CHECK(out[i * 4 + 1] == 0x56u);
+            CHECK(out[i * 4 + 2] == 0x9Au);
+            CHECK(out[i * 4 + 3] == 0xFEu);
+        }
+    }
+
+    // 2. ASTC 4x4 1-partition CEM 8 (LDR RGB direct), 4x4 weight grid, 1-bit weights (all 0 vs all 1)
+    {
+        // Block mode: D=0, H=0, B=0 (W=4), A=2 (H=4), R=2 (1b weights):
+        // m[1:0]=R2R1=01, m[3:2]=00, m[4]=R0=0, m[6:5]=A=2, m[8:7]=B=0, m[10:9]=00 => 0x0041
+        // Wait: 16 weights * 1 bit = 16 bits (< 24 min), so use R=4 (2b weights -> 32 bits):
+        // m[1:0]=10, m[3:2]=00, m[4]=0, m[6:5]=2, m[8:7]=0 => 0x0042!
+        // Partitions: bits[12:11]=00 (1 partition); CEM: bits[16:13]=8 (LDR RGB direct, 6 values, 8-bit = 48 bits!)
+        // Remaining bits: 128 - 17 - 32 = 79 >= 48 -> color range = 8-bit (255)!
+        // Endpoint values at bits[17..64]: r0=0x10, r1=0xF0, g0=0x20, g1=0xE0, b0=0x30, b1=0xD0
+        b2::u64 lo = 0x0042ULL | (8ULL << 13);
+        const b2::u8 vals[6] = {0x10, 0xF0, 0x20, 0xE0, 0x30, 0xD0};
+        b2::u64 hi = 0;
+        for (int i = 0; i < 6; ++i) {
+            const b2::u32 pos = 17u + i * 8u;
+            if (pos + 8u <= 64u) {
+                lo |= static_cast<b2::u64>(vals[i]) << pos;
+            } else {
+                const b2::u32 lo_b = 64u - pos;
+                lo |= static_cast<b2::u64>(vals[i]) << pos;
+                hi |= static_cast<b2::u64>(vals[i]) >> lo_b;
+            }
+        }
+        // All weights = 0 -> every pixel == (0x10, 0x20, 0x30, 0xFF)
+        b2::u8 blk[16]{};
+        std::memcpy(blk, &lo, 8);
+        std::memcpy(blk + 8, &hi, 8);
+        std::array<b2::u8, 4 * 4 * 4> out{};
+        b2::gfx::decode_astc_block_2d(blk, 4, 4, out.data());
+        CHECK(out[0] == 0x10 && out[1] == 0x20 && out[2] == 0x30 && out[3] == 0xFF);
+        CHECK(out[60] == 0x10 && out[61] == 0x20 && out[62] == 0x30 && out[63] == 0xFF);
+
+        // Set all 32 weight bits at top of block (bits 96..127) to 1 -> all weights = 64 -> endpoint 1!
+        hi |= 0xFFFFFFFF00000000ULL;
+        std::memcpy(blk + 8, &hi, 8);
+        b2::gfx::decode_astc_block_2d(blk, 4, 4, out.data());
+        CHECK(out[0] == 0xF0 && out[1] == 0xE0 && out[2] == 0xD0 && out[3] == 0xFF);
+        CHECK(out[60] == 0xF0 && out[61] == 0xE0 && out[62] == 0xD0 && out[63] == 0xFF);
+    }
+
+    // 3. Multi-block non-power-of-two 10x10 image with 8x8 blocks (2x2 blocks cropped to 10x10)
+    {
+        b2::u8 blocks[4 * 16]{};
+        for (int i = 0; i < 4; ++i) {
+            b2::u8* b = blocks + i * 16;
+            b[0] = 0xFC; b[1] = 0xFD;
+            std::memset(b + 2, 0xFF, 6);
+            const b2::u16 c[4] = {static_cast<b2::u16>((i + 1) * 0x2020u), 0x4040u, 0x8080u, 0xFFFFu};
+            std::memcpy(b + 8, c, 8);
+        }
+        std::vector<b2::u8> img(10 * 10 * 4, 0);
+        b2::gfx::decode_astc_image_2d(blocks, sizeof(blocks), 10, 10, 8, 8, img.data());
+        CHECK(img[(0 * 10 + 0) * 4 + 0] == 0x20u);  // block (0,0)
+        CHECK(img[(0 * 10 + 9) * 4 + 0] == 0x40u);  // block (1,0)
+        CHECK(img[(9 * 10 + 0) * 4 + 0] == 0x60u);  // block (0,1)
+        CHECK(img[(9 * 10 + 9) * 4 + 0] == 0x80u);  // block (1,1)
+    }
+}
+
+void test_maxwell_shader_compiler(b2::gfx::VkContext& vk) {
+    // 1. Synthetic minimal Maxwell Vertex Shader (clean-room unit test):
+    //    ALD R0..R3 from attr 0 (0x80..0x8C), AST R0..R3 to gl_Position (0x70..0x7C), EXIT
+    std::vector<b2::u8> ctrl(0x720, 0);
+    std::vector<b2::u8> gpu(0x200, 0);
+    auto wr32 = [](std::vector<b2::u8>& buf, std::size_t off, b2::u32 v) { std::memcpy(buf.data() + off, &v, 4); };
+    auto wr64 = [](std::vector<b2::u8>& buf, std::size_t off, b2::u64 v) { std::memcpy(buf.data() + off, &v, 8); };
+    wr32(ctrl, 0x000, 0x98761234u);
+    wr32(ctrl, 0x6F8, 0x80u);  // code_size
+    wr32(ctrl, 0x700, 0x180u); // c1_off
+    wr32(ctrl, 0x704, 0x180u); // c1_end
+    wr32(ctrl, 0x708, 0x30u);  // sph_off
+    wr32(ctrl, 0x70C, 8u);     // num_regs
+    wr32(gpu, 0x30, (1u << 10));  // SPH stage = Vertex (1)
+    // Bundle 0 at 0x80: sched, ALD R0..R3 (attr 0), AST R0..R3 to 0x70, AST R0 to 0x6C (PointSize)
+    // Bundle 1 at 0xA0: sched, XMAD R4, R1, 0x30, RZ; RRO R5, R0; EXIT
+    wr32(ctrl, 0x6F8, 0x60u);  // code_size
+    wr64(gpu, 0x80, 0x0000000000000000ULL);
+    wr64(gpu, 0x88, 0xEFD980000807FF00ULL);  // ALD.128 R0, a[0x80]
+    wr64(gpu, 0x90, 0xEFF180000707FF00ULL);  // AST.128 a[0x70], R0
+    wr64(gpu, 0x98, 0xEFF0000006C7FF00ULL);  // AST.32  a[0x6C], R0 (PointSize)
+    wr64(gpu, 0xA0, 0x0000000000000000ULL);
+    wr64(gpu, 0xA8, 0x36007F8003070104ULL);  // XMAD R4, R1, 0x30, RZ
+    wr64(gpu, 0xB0, 0x5C90000000070005ULL);  // RRO.SINCOS R5, R0
+    wr64(gpu, 0xB8, 0xE30000000007000FULL);  // EXIT
+
+    b2::gfx::CompiledShader cs;
+    std::string err;
+    const bool ok = b2::gfx::compile_maxwell_to_spirv(ctrl.data(), ctrl.size(), gpu.data(), gpu.size(), cs, err, 0u, 0u);
+    if (!ok) std::fprintf(stderr, "Synthetic VS compile failed: %s\n", err.c_str());
+    CHECK(ok);
+    CHECK(cs.stage == b2::gfx::MaxwellStage::Vertex);
+    CHECK(cs.num_unsupported == 0);
+    CHECK(!cs.spirv.empty());
+
+    auto smci = b2::gfx::vk_init<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+    smci.codeSize = cs.spirv.size() * sizeof(b2::u32);
+    smci.pCode = cs.spirv.data();
+    VkShaderModule mod = VK_NULL_HANDLE;
+    const VkResult res = vkCreateShaderModule(vk.device(), &smci, nullptr, &mod);
+    CHECK(res == VK_SUCCESS);
+    if (mod != VK_NULL_HANDLE) vkDestroyShaderModule(vk.device(), mod, nullptr);
+
+    // Also validate typed UINT vertex attribute variant (uvec4 at location 0)
+    b2::gfx::CompiledShader cs_u;
+    CHECK(b2::gfx::compile_maxwell_to_spirv(ctrl.data(), ctrl.size(), gpu.data(), gpu.size(), cs_u, err, 1u, 0u));
+    CHECK(cs_u.num_unsupported == 0);
+    smci.codeSize = cs_u.spirv.size() * sizeof(b2::u32);
+    smci.pCode = cs_u.spirv.data();
+    mod = VK_NULL_HANDLE;
+    CHECK(vkCreateShaderModule(vk.device(), &smci, nullptr, &mod) == VK_SUCCESS);
+    if (mod != VK_NULL_HANDLE) vkDestroyShaderModule(vk.device(), mod, nullptr);
+
+    // 2. Verify NVN 53.x BPTC/BC7/BC6H format enum table (77=BC7_UNORM, 78=BC7_SRGB, 79=BC6H_SFLOAT, 80=BC6H_UFLOAT)
+    CHECK(b2::gfx::nvn_format_info(77).vk_format == VK_FORMAT_BC7_UNORM_BLOCK);
+    CHECK(b2::gfx::nvn_format_info(78).vk_format == VK_FORMAT_BC7_SRGB_BLOCK);
+    CHECK(b2::gfx::nvn_format_info(79).vk_format == VK_FORMAT_BC6H_SFLOAT_BLOCK);
+    CHECK(b2::gfx::nvn_format_info(80).vk_format == VK_FORMAT_BC6H_UFLOAT_BLOCK);
+
+    // 3. Synthetic Maxwell Fragment Shader testing FSET (reg 0x5896 + cbuf 0x48f3 + cbuf 0x48b1),
+    //    IMNMX.S32 (0x5c21), and depth-only fs_rt_mask=0 output suppression
+    {
+        std::vector<b2::u8> fctrl(0x720, 0);
+        std::vector<b2::u8> fgpu(0x200, 0);
+        wr32(fctrl, 0x000, 0x98761234u);
+        wr32(fctrl, 0x6F8, 0x60u);
+        wr32(fctrl, 0x700, 0x180u);
+        wr32(fctrl, 0x704, 0x180u);
+        wr32(fctrl, 0x708, 0x30u);
+        wr32(fctrl, 0x70C, 32u);
+        wr32(fgpu, 0x30, (5u << 10));  // SPH stage = Fragment (5)
+        wr32(fgpu, 0x30 + 18 * 4, 0xFu);  // RT0 RGBA
+        wr64(fgpu, 0x80, 0ULL);
+        wr64(fgpu, 0x88, 0x48F30BB400370C15ULL);  // FSET.FTZ.BF.LE.AND R21, -|R12|, -c[13][0x0C], PT
+        wr64(fgpu, 0x90, 0x5896038001171711ULL);  // FSET.FTZ.BF.GE.AND R17, R23, R17, PT
+        wr64(fgpu, 0x98, 0x48B1039C0447FF14ULL);  // FSET.FTZ.BF.LT.AND R20, RZ, -c[7][0x110], PT
+        wr64(fgpu, 0xA0, 0ULL);
+        wr64(fgpu, 0xA8, 0x5C21078001270404ULL);  // IMNMX.S32 R4, R4, R18, !PT
+        wr64(fgpu, 0xB0, 0xE30000000007000FULL);  // EXIT
+        wr64(fgpu, 0xB8, 0x50B0000000070F00ULL);  // NOP
+
+        b2::gfx::CompiledShader fcs;
+        std::string ferr;
+        CHECK(b2::gfx::compile_maxwell_to_spirv(fctrl.data(), fctrl.size(), fgpu.data(), fgpu.size(), fcs, ferr, 0u, 0u, 0x1u));
+        CHECK(fcs.num_unsupported == 0);
+        CHECK(fcs.output_attr_mask == 1u);
+        smci.codeSize = fcs.spirv.size() * sizeof(b2::u32);
+        smci.pCode = fcs.spirv.data();
+        mod = VK_NULL_HANDLE;
+        CHECK(vkCreateShaderModule(vk.device(), &smci, nullptr, &mod) == VK_SUCCESS);
+        if (mod != VK_NULL_HANDLE) vkDestroyShaderModule(vk.device(), mod, nullptr);
+
+        // Depth-only pass variant (fs_rt_mask = 0): zero color outputs!
+        b2::gfx::CompiledShader fcs_z;
+        CHECK(b2::gfx::compile_maxwell_to_spirv(fctrl.data(), fctrl.size(), fgpu.data(), fgpu.size(), fcs_z, ferr, 0u, 0u, 0u));
+        CHECK(fcs_z.num_unsupported == 0);
+        CHECK(fcs_z.output_attr_mask == 0u);
+        smci.codeSize = fcs_z.spirv.size() * sizeof(b2::u32);
+        smci.pCode = fcs_z.spirv.data();
+        mod = VK_NULL_HANDLE;
+        CHECK(vkCreateShaderModule(vk.device(), &smci, nullptr, &mod) == VK_SUCCESS);
+        if (mod != VK_NULL_HANDLE) vkDestroyShaderModule(vk.device(), mod, nullptr);
+    }
+}
+
+void test_vk_headless_context() {
+    b2::gfx::VkContext vk;
+    b2::gfx::VkContextConfig cfg{};
+    cfg.headless = true;
+    cfg.enable_validation = true;
+    std::string err;
+    const bool ok = vk.init(cfg, err);
+    if (!ok) {
+        std::fprintf(stderr, "VkContext::init failed: %s\n", err.c_str());
+    }
+    CHECK(ok);
+    CHECK(vk.device() != VK_NULL_HANDLE);
+    CHECK(!vk.device_name().empty());
+    if (ok) {
+        test_maxwell_shader_compiler(vk);
+    }
+    vk.shutdown();
+}
+
+void run_shader_dir_validation(const char* dir_path, const char* out_spv_dir) {
+    namespace fs = std::filesystem;
+    b2::gfx::VkContext vk;
+    b2::gfx::VkContextConfig cfg{};
+    cfg.headless = true;
+    cfg.enable_validation = true;
+    std::string err;
+    if (!vk.init(cfg, err)) {
+        std::fprintf(stderr, "VkContext init failed: %s\n", err.c_str());
+        ++g_fails;
+        return;
+    }
+    if (out_spv_dir && *out_spv_dir) fs::create_directories(out_spv_dir);
+
+    int count = 0;
+    for (const auto& entry : fs::directory_iterator(dir_path)) {
+        const std::string name = entry.path().filename().string();
+        if (name.size() < 9 || name.substr(name.size() - 9) != ".ctrl.bin") continue;
+        const std::string stem = name.substr(0, name.size() - 9);
+        const fs::path code_path = entry.path().parent_path() / (stem + ".code.bin");
+        if (!fs::exists(code_path)) continue;
+
+        auto read_all = [](const fs::path& p) {
+            std::ifstream f(p, std::ios::binary);
+            return std::vector<b2::u8>(std::istreambuf_iterator<char>(f), {});
+        };
+        const auto ctrl = read_all(entry.path());
+        const auto gpu = read_all(code_path);
+
+        b2::gfx::CompiledShader cs;
+        std::string cerr;
+        const bool ok = b2::gfx::compile_maxwell_to_spirv(ctrl.data(), ctrl.size(), gpu.data(), gpu.size(), cs, cerr);
+        CHECK(ok);
+        CHECK(cs.num_unsupported == 0);
+        if (ok) {
+            VkShaderModuleCreateInfo smci{};
+            smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            smci.codeSize = cs.spirv.size() * sizeof(b2::u32);
+            smci.pCode = cs.spirv.data();
+            VkShaderModule mod = VK_NULL_HANDLE;
+            const VkResult r = vkCreateShaderModule(vk.device(), &smci, nullptr, &mod);
+            CHECK(r == VK_SUCCESS);
+            if (mod != VK_NULL_HANDLE) vkDestroyShaderModule(vk.device(), mod, nullptr);
+
+            if (out_spv_dir && *out_spv_dir) {
+                const fs::path spv_path = fs::path(out_spv_dir) / (stem + ".spv");
+                std::ofstream out(spv_path, std::ios::binary);
+                out.write(reinterpret_cast<const char*>(cs.spirv.data()),
+                          static_cast<std::streamsize>(cs.spirv.size() * sizeof(b2::u32)));
+            }
+            std::printf("  [shader] %s: stage=%u insns=%u unsup=%u cbufs=0x%X tex=%u spv_words=%zu vk=%d\n",
+                        stem.c_str(), static_cast<unsigned>(cs.stage), cs.num_insns, cs.num_unsupported,
+                        cs.cbuf_mask, cs.tex_used, cs.spirv.size(), static_cast<int>(r));
+        } else {
+            std::fprintf(stderr, "  [shader] %s FAILED: %s\n", stem.c_str(), cerr.c_str());
+        }
+        ++count;
+    }
+    CHECK(count > 0);
+    vk.shutdown();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc >= 3 && std::strcmp(argv[1], "--validate-shaders") == 0) {
+        run_shader_dir_validation(argv[2], argc >= 4 ? argv[3] : nullptr);
+    } else {
+        test_tegra_swizzle_roundtrip();
+        test_astc_decoder();
+        test_vk_headless_context();
+    }
+    if (g_fails == 0) {
+        std::printf("[b2_gfx_tests] ALL PASSED!\n");
+        return 0;
+    }
+    std::fprintf(stderr, "[b2_gfx_tests] %d FAILURES!\n", g_fails);
+    return 1;
+}
