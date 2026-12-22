@@ -134,6 +134,31 @@ void test_fp_and_neon() {
     Vec128 res = simd_fp_elem(acc, a, b, 2, 2 /*b[2]=4.0*/, true, 1 /*FMLA*/);
     expect(res.f32_at(0) == 14.0f && res.f32_at(3) == 26.0f, "SIMD FMLA (elem 4S)");
 
+    // FMLA / FMLS round once: x * x - round(x * x) keeps the bit that a separate multiplication drops
+    Vec128 xf{}, rf{}, nf{}, xd{}, rd{}, nd{};
+    for (unsigned i = 0; i < 4; ++i) {
+        xf.set_f32(i, 1.0f + 0x1p-12f);
+        rf.set_f32(i, 1.0f + 0x1p-11f);
+        nf.set_f32(i, -(1.0f + 0x1p-11f));
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        xd.set_f64(i, 1.0 + 0x1p-27);
+        rd.set_f64(i, 1.0 + 0x1p-26);
+        nd.set_f64(i, -(1.0 + 0x1p-26));
+    }
+    const Vec128 mla_f = simd_fp_mla(nf, xf, xf, 2, true, false), mls_f = simd_fp_mla(rf, xf, xf, 2, true, true);
+    const Vec128 mla_d = simd_fp_mla(nd, xd, xd, 3, true, false), mls_d = simd_fp_mla(rd, xd, xd, 3, true, true);
+    const Vec128 el_f = simd_fp_elem(nf, xf, xf, 2, 3, true, 1), es_f = simd_fp_elem(rf, xf, xf, 2, 3, true, 2);
+    const Vec128 el_d = simd_fp_elem(nd, xd, xd, 3, 1, true, 1), es_d = simd_fp_elem(rd, xd, xd, 3, 1, true, 2);
+    for (unsigned i = 0; i < 4; ++i) {
+        expect(mla_f.f32_at(i) == 0x1p-24f && mls_f.f32_at(i) == -0x1p-24f, "SIMD FMLA / FMLS fused (4S)");
+        expect(el_f.f32_at(i) == 0x1p-24f && es_f.f32_at(i) == -0x1p-24f, "SIMD FMLA / FMLS (elem) fused (4S)");
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        expect(mla_d.f64_at(i) == 0x1p-54 && mls_d.f64_at(i) == -0x1p-54, "SIMD FMLA / FMLS fused (2D)");
+        expect(el_d.f64_at(i) == 0x1p-54 && es_d.f64_at(i) == -0x1p-54, "SIMD FMLA / FMLS (elem) fused (2D)");
+    }
+
     // NEON ZIP1 / UZP1 / EXT
     Vec128 p0{}, p1{};
     for (unsigned i = 0; i < 4; ++i) { p0.set_u32(i, i); p1.set_u32(i, 10 + i); }

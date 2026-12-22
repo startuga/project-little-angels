@@ -17,6 +17,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <intrin.h>
 #include <dbghelp.h>
 #include <timeapi.h>
 #include <tlhelp32.h>
@@ -74,6 +75,13 @@ static LONG WINAPI b2_crash_handler(EXCEPTION_POINTERS* ep) {
     std::fflush(stderr);
     return EXCEPTION_EXECUTE_HANDLER;
 }
+
+// The game code uses FMA3 instructions (see b2_game_code in the generated CMakeLists.txt)
+static bool cpu_has_fma3() {
+    int regs[4]{};
+    __cpuid(regs, 1);
+    return (regs[2] & (1 << 12)) != 0 && IsProcessorFeaturePresent(PF_AVX_INSTRUCTIONS_AVAILABLE);
+}
 #endif
 
 namespace b2::hle {
@@ -83,6 +91,13 @@ extern std::string g_nvn_dump_dir;
 }
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (!cpu_has_fma3()) {
+        std::cerr << "[b2_runner] This processor does not support FMA3, which the game needs "
+                     "(Intel Core since 2013, AMD since 2012).\n";
+        return 1;
+    }
+#endif
     if (argc < 2) {
         std::cerr << "Usage: b2_runner <path_to_main_nso> [--romfs <dir>] [--save <dir>] "
                      "[--max-frames N] [--vsync-ms N] [--headless] [--vk-validation] "

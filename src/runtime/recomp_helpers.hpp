@@ -813,19 +813,18 @@ inline Vec128 simd_fp_bin(const Vec128& a, const Vec128& b, u8 esize, bool q, u8
     return r;
 }
 
+// FMLA / FMLS round once, after the addition. The game code is built with -mfma: without it std::fma is a slow library call.
 inline Vec128 simd_fp_mla(const Vec128& acc, const Vec128& a, const Vec128& b, u8 esize, bool q, bool sub) {
     Vec128 r{};
     if (esize == 2) {
         const unsigned n = q ? 4u : 2u;
         for (unsigned i = 0; i < n; ++i) {
-            const float prod = a.f32_at(i) * b.f32_at(i);
-            r.set_f32(i, sub ? (acc.f32_at(i) - prod) : (acc.f32_at(i) + prod));
+            r.set_f32(i, std::fma(sub ? -a.f32_at(i) : a.f32_at(i), b.f32_at(i), acc.f32_at(i)));
         }
     } else {
         const unsigned n = q ? 2u : 1u;
         for (unsigned i = 0; i < n; ++i) {
-            const double prod = a.f64_at(i) * b.f64_at(i);
-            r.set_f64(i, sub ? (acc.f64_at(i) - prod) : (acc.f64_at(i) + prod));
+            r.set_f64(i, std::fma(sub ? -a.f64_at(i) : a.f64_at(i), b.f64_at(i), acc.f64_at(i)));
         }
     }
     return r;
@@ -838,19 +837,17 @@ inline Vec128 simd_fp_elem(const Vec128& acc, const Vec128& a, const Vec128& b, 
         const unsigned n = q ? 4u : 2u;
         const float s = b.f32_at(idx);
         for (unsigned i = 0; i < n; ++i) {
-            const float p = a.f32_at(i) * s;
-            if (mode == 0) r.set_f32(i, p);
-            else if (mode == 1) r.set_f32(i, acc.f32_at(i) + p);
-            else r.set_f32(i, acc.f32_at(i) - p);
+            const float x = a.f32_at(i);
+            if (mode == 0) r.set_f32(i, x * s);
+            else r.set_f32(i, std::fma(mode == 1 ? x : -x, s, acc.f32_at(i)));
         }
     } else {
         const unsigned n = q ? 2u : 1u;
         const double s = b.f64_at(idx);
         for (unsigned i = 0; i < n; ++i) {
-            const double p = a.f64_at(i) * s;
-            if (mode == 0) r.set_f64(i, p);
-            else if (mode == 1) r.set_f64(i, acc.f64_at(i) + p);
-            else r.set_f64(i, acc.f64_at(i) - p);
+            const double x = a.f64_at(i);
+            if (mode == 0) r.set_f64(i, x * s);
+            else r.set_f64(i, std::fma(mode == 1 ? x : -x, s, acc.f64_at(i)));
         }
     }
     return r;

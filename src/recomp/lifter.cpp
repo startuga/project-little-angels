@@ -1455,7 +1455,7 @@ bool emit_recompiled_project(const NsoModule& nso,
         cm << "target_include_directories(b2_game_code PUBLIC \"${CMAKE_CURRENT_SOURCE_DIR}\")\n";
         cm << "target_link_libraries(b2_game_code PUBLIC b2_runtime)\n";
         cm << "if(NOT CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL \"MSVC\")\n";
-        cm << "    target_compile_options(b2_game_code PRIVATE -O2 -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable)\n";
+        cm << "    target_compile_options(b2_game_code PRIVATE -O2 -mfma -ffp-contract=off -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable)\n";
         cm << "endif()\n";
     }
 
