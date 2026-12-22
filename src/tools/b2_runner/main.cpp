@@ -21,8 +21,6 @@
 #include <dbghelp.h>
 #include <timeapi.h>
 #include <tlhelp32.h>
-#pragma comment(lib, "dbghelp.lib")
-#pragma comment(lib, "winmm.lib")
 #include <algorithm>
 #include <atomic>
 #include <chrono>

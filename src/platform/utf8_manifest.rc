@@ -1,0 +1,2 @@
+// Same manifest as utf8.manifest, embedded as a resource (type 24) for MinGW
+1 24 "utf8.manifest"

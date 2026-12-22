@@ -60,8 +60,11 @@ add_library(b2_common STATIC
 )
 target_include_directories(b2_common PUBLIC src)
 target_link_libraries(b2_common PUBLIC b2_warnings)
-if(WIN32)
-    # Every program takes and passes paths as UTF-8, so that any folder name works
+# Every program takes and passes paths as UTF-8, so that any folder name works
+if(MINGW)
+    enable_language(RC)  # This linker takes manifests only as a resource
+    target_sources(b2_common INTERFACE "${CMAKE_SOURCE_DIR}/src/platform/utf8_manifest.rc")
+elseif(WIN32)
     target_sources(b2_common INTERFACE "${CMAKE_SOURCE_DIR}/src/platform/utf8.manifest")
 endif()
 
@@ -93,6 +96,9 @@ add_library(b2_runtime STATIC
 )
 target_include_directories(b2_runtime PUBLIC src)
 target_link_libraries(b2_runtime PUBLIC b2_loader b2_common b2_warnings)
+if(WIN32)
+    target_link_libraries(b2_runtime PUBLIC dbghelp)
+endif()
 
 add_library(b2_platform STATIC
     src/platform/host_input.cpp
@@ -156,6 +162,9 @@ if(B2_BUILD_GENERATED AND EXISTS "${B2_GENERATED_DIR}/CMakeLists.txt")
             "${B2_GENERATED_DIR}/recomp_hle_trampolines.cpp"
         )
         target_link_libraries(b2_runner PRIVATE b2_game_code b2_hle b2_runtime b2_loader b2_common b2_warnings)
+        if(WIN32)
+            target_link_libraries(b2_runner PRIVATE winmm)
+        endif()
     endif()
 endif()
 

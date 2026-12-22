@@ -2,9 +2,12 @@
 
 #include "gfx/astc_decoder.hpp"
 
+#include <windows.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cstring>
-#include <execution>
+#include <thread>
 
 namespace b2::gfx {
 
@@ -45,6 +48,29 @@ void convert(const TextureRows& r) {
     }
 }
 
+// Shares the pieces between this thread and the Windows thread pool (libc++ has no std::execution::par).
+void convert_in_parallel(const std::vector<TextureRows>& list) {
+    struct Shared {
+        const std::vector<TextureRows>& list;
+        std::atomic<std::size_t> next{0};
+        void run() {
+            for (std::size_t i = next++; i < list.size(); i = next++) convert(list[i]);
+        }
+    } shared{list};
+
+    PTP_WORK work = CreateThreadpoolWork(
+        [](PTP_CALLBACK_INSTANCE, PVOID context, PTP_WORK) { static_cast<Shared*>(context)->run(); }, &shared, nullptr);
+    if (work) {
+        const std::size_t helpers = std::min<std::size_t>(std::max(std::thread::hardware_concurrency(), 1u), list.size()) - 1;
+        for (std::size_t i = 0; i < helpers; ++i) SubmitThreadpoolWork(work);
+    }
+    shared.run();
+    if (work) {
+        WaitForThreadpoolWorkCallbacks(work, TRUE);  // Drops helpers that have not started; no pieces are left for them
+        CloseThreadpoolWork(work);
+    }
+}
+
 }  // namespace
 
 u64 converted_size(const MipLayout& mip, u32 bytes_per_block, TexelConversion conversion) {
@@ -74,7 +100,7 @@ void convert_texture_rows(std::vector<TextureRows>& list) {
     if (list.size() < kMinParallelPieces) {
         std::for_each(list.begin(), list.end(), convert);
     } else {
-        std::for_each(std::execution::par, list.begin(), list.end(), convert);
+        convert_in_parallel(list);
     }
     list.clear();
 }
