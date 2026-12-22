@@ -4,8 +4,10 @@
 #include "runtime/memory.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +15,7 @@
 #include <cwchar>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -224,8 +227,10 @@ u64 get_thread_errno_va() {
     return t_errno_va;
 }
 
-// C++ static local guard mutex
+// C++ static local guards: the map holds the guards whose constructor is running and the thread running it.
 std::mutex g_cxa_guard_mtx;
+std::condition_variable g_cxa_guard_cv;
+std::unordered_map<u64, std::thread::id> g_cxa_guards_running;
 
 // Guest callback helper (used by qsort & bsearch)
 i32 invoke_guest_cmp(const CpuContext& caller, u64 cmp_fn, u64 a_va, u64 b_va) {
@@ -567,7 +572,17 @@ void hle_div(CpuContext& ctx) {
     // 8-byte struct {int quot, int rem} returned packed in x0 on AArch64!
     ctx.x[0] = (static_cast<u64>(static_cast<u32>(d.rem)) << 32) | static_cast<u64>(static_cast<u32>(d.quot));
 }
-void hle_rand(CpuContext& ctx) { ctx.x[0] = static_cast<u64>(static_cast<u32>(std::rand())); }
+// The guest RAND_MAX is 2^31-1 and the game scales results by 2^-31, so the host rand() cannot be used
+// (Windows only returns 15 bits). One 64-bit LCG shared by all guest threads; the top 31 bits are returned.
+std::atomic<u64> g_rand_state{0};
+void hle_rand(CpuContext& ctx) {
+    u64 cur = g_rand_state.load(std::memory_order_relaxed);
+    u64 next = 0;
+    do {
+        next = cur * 6364136223846793005ULL + 1ULL;
+    } while (!g_rand_state.compare_exchange_weak(cur, next, std::memory_order_relaxed));
+    ctx.x[0] = next >> 33;
+}
 void hle_errno_location(CpuContext& ctx) { ctx.x[0] = get_thread_errno_va(); }
 void hle_getenv(CpuContext& ctx) { ctx.x[0] = 0; }
 void hle_time(CpuContext& ctx) {
@@ -724,18 +739,35 @@ void hle_ftell(CpuContext& ctx) {
 }
 
 // C++ Runtime / ABI / libc++
+// Returns 1 to the one thread that must run the constructor; the others wait until it is done and get 0.
 void hle_cxa_guard_acquire(CpuContext& ctx) {
-    std::lock_guard<std::mutex> lk(g_cxa_guard_mtx);
     const u64 guard = ctx.x[0];
-    if (mem_read<u8>(guard) != 0) {
-        ctx.x[0] = 0;
-        return;
+    const auto self = std::this_thread::get_id();
+    std::unique_lock<std::mutex> lk(g_cxa_guard_mtx);
+    while (true) {
+        if (mem_read<u8>(guard) != 0) {
+            ctx.x[0] = 0;
+            return;
+        }
+        const auto [it, inserted] = g_cxa_guards_running.try_emplace(guard, self);
+        if (inserted) break;
+        if (it->second == self) {
+            std::fprintf(stderr, "[b2_hle] ERROR: recursive static initialization (guard=0x%llx, lr=0x%llx)\n",
+                         static_cast<unsigned long long>(guard), static_cast<unsigned long long>(ctx.lr()));
+            break;
+        }
+        g_cxa_guard_cv.wait(lk);
     }
     ctx.x[0] = 1;
 }
 void hle_cxa_guard_release(CpuContext& ctx) {
-    std::lock_guard<std::mutex> lk(g_cxa_guard_mtx);
-    mem_write<u8>(ctx.x[0], 1);
+    {
+        std::lock_guard<std::mutex> lk(g_cxa_guard_mtx);
+        // Guest code tests this byte with LDARB, without taking the lock
+        std::atomic_ref<u8>(*(g_mem_base + ctx.x[0])).store(1u, std::memory_order_release);
+        g_cxa_guards_running.erase(ctx.x[0]);
+    }
+    g_cxa_guard_cv.notify_all();
 }
 void hle_noop(CpuContext&) {}
 

@@ -1122,12 +1122,15 @@ void emit_insn(const DecodedInsn& d,
         }
 
         case Opcode::SIMD_FABS: case Opcode::SIMD_FNEG: case Opcode::SIMD_FSQRT:
-        case Opcode::SIMD_SCVTF: case Opcode::SIMD_UCVTF: {
+        case Opcode::SIMD_SCVTF: case Opcode::SIMD_UCVTF:
+        case Opcode::SIMD_FRECPE: case Opcode::SIMD_FRSQRTE: {
             u8 mode = 0;
             if (d.op == Opcode::SIMD_FNEG) mode = 1;
             else if (d.op == Opcode::SIMD_FSQRT) mode = 2;
             else if (d.op == Opcode::SIMD_SCVTF) mode = 3;
             else if (d.op == Opcode::SIMD_UCVTF) mode = 4;
+            else if (d.op == Opcode::SIMD_FRECPE) mode = 5;
+            else if (d.op == Opcode::SIMD_FRSQRTE) mode = 6;
             os << "    ctx.v[" << static_cast<int>(d.rd) << "] = simd_fp_unary(ctx.v[" << static_cast<int>(d.rn)
                << "], " << static_cast<unsigned>(d.elem_size) << "u, " << (d.q ? "true" : "false")
                << ", " << static_cast<unsigned>(mode) << "u);\n";

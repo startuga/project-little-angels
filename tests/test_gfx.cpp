@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -294,6 +295,312 @@ void test_maxwell_shader_compiler(b2::gfx::VkContext& vk) {
     }
 }
 
+// ---- Maxwell control flow, executed on the GPU ----
+
+// Hand-assembled SM_50 instructions (predicate 7 = PT, 8 = !P0).
+constexpr b2::u32 kFloatOne = 0x3F800000u;
+constexpr b2::u64 kExit = 0xE30000000007000FULL;
+constexpr b2::u64 sass_mov32i(b2::u32 rd, b2::u32 imm) { return 0x010000000007F000ULL | (b2::u64(imm) << 20) | rd; }
+constexpr b2::u64 sass_isetp_ne_zero(b2::u32 ra) { return 0x5B6A03800FF70007ULL | (b2::u64(ra) << 8); }  // P0 = (ra != 0)
+constexpr b2::u64 sass_sync(b2::u32 pred = 7) { return 0xF0F800000000000FULL | (b2::u64(pred) << 16); }
+// Each 32-byte bundle holds a scheduling word followed by three instructions.
+constexpr b2::u32 sass_offset(b2::u32 index) { return (index / 3u) * 32u + 8u + (index % 3u) * 8u; }
+constexpr b2::u64 sass_rel(b2::u32 from, b2::u32 to) { return b2::u64((sass_offset(to) - sass_offset(from) - 8u) & 0xFFFFFFu) << 20; }
+constexpr b2::u64 sass_ssy(b2::u32 at, b2::u32 to) { return 0xE290000000000000ULL | sass_rel(at, to); }
+constexpr b2::u64 sass_bra(b2::u32 at, b2::u32 to, b2::u32 pred) { return 0xE24000000000000FULL | sass_rel(at, to) | (b2::u64(pred) << 16); }
+
+bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::CompiledShader& out) {
+    std::vector<b2::u8> ctrl(0x720, 0);
+    std::vector<b2::u8> gpu(0x1000, 0);
+    auto wr32 = [](std::vector<b2::u8>& buf, std::size_t off, b2::u32 v) { std::memcpy(buf.data() + off, &v, 4); };
+    wr32(ctrl, 0x000, 0x98761234u);
+    wr32(ctrl, 0x6F8, (static_cast<b2::u32>(code.size() + 2u) / 3u) * 32u);  // code_size
+    wr32(ctrl, 0x700, 0x800u);                                               // c1_off == c1_end: no constants
+    wr32(ctrl, 0x704, 0x800u);
+    wr32(ctrl, 0x708, 0x30u);  // sph_off
+    wr32(ctrl, 0x70C, 32u);    // num_regs
+    wr32(gpu, 0x30, stage << 10);
+    wr32(gpu, 0x30 + 18 * 4, 0xFu);  // RT0 RGBA comes from R0..R3
+    for (b2::u32 i = 0; i < code.size(); ++i) std::memcpy(gpu.data() + 0x80 + sass_offset(i), &code[i], 8);
+    std::string err;
+    return b2::gfx::compile_maxwell_to_spirv(ctrl.data(), ctrl.size(), gpu.data(), gpu.size(), out, err, 0u, 0u, 0x1u);
+}
+
+// Draw one full-screen triangle with the given fragment shader and return the RGBA8 value of a pixel.
+b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>& fs_code) {
+    using b2::gfx::vk_init;
+    VkDevice dev = vk.device();
+    b2::gfx::CompiledShader cs[2];
+    // ALD.128 R0, a[0x80]; AST.128 a[0x70], R0; EXIT
+    CHECK(compile_sass(1u, {0xEFD980000807FF00ULL, 0xEFF180000707FF00ULL, kExit}, cs[0]));
+    CHECK(compile_sass(5u, fs_code, cs[1]));
+    CHECK(cs[1].num_unsupported == 0);
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    for (int i = 0; i < 2; ++i) {
+        auto smci = vk_init<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+        smci.codeSize = cs[i].spirv.size() * sizeof(b2::u32);
+        smci.pCode = cs[i].spirv.data();
+        stages[i] = vk_init<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+        stages[i].stage = (i == 0) ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[i].pName = "main";
+        CHECK(vkCreateShaderModule(dev, &smci, nullptr, &stages[i].module) == VK_SUCCESS);
+    }
+
+    // 4x4 render target, and one host-visible buffer: vertices at 0, pixel readback at 256
+    constexpr VkFormat kFmt = VK_FORMAT_R8G8B8A8_UNORM;
+    constexpr VkExtent3D kExtent{4, 4, 1};
+    constexpr VkDeviceSize kReadbackOff = 256;
+    auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = kFmt;
+    ici.extent = kExtent;
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkImage img = VK_NULL_HANDLE;
+    vkCreateImage(dev, &ici, nullptr, &img);
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(dev, img, &req);
+    auto mai = vk_init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = vk.find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkDeviceMemory img_mem = VK_NULL_HANDLE;
+    vkAllocateMemory(dev, &mai, nullptr, &img_mem);
+    vkBindImageMemory(dev, img, img_mem, 0);
+    auto ivci = vk_init<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+    ivci.image = img;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = kFmt;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageView view = VK_NULL_HANDLE;
+    vkCreateImageView(dev, &ivci, nullptr, &view);
+
+    auto bci = vk_init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+    bci.size = 4096;
+    bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer buf = VK_NULL_HANDLE;
+    vkCreateBuffer(dev, &bci, nullptr, &buf);
+    vkGetBufferMemoryRequirements(dev, buf, &req);
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = vk.find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkDeviceMemory buf_mem = VK_NULL_HANDLE;
+    vkAllocateMemory(dev, &mai, nullptr, &buf_mem);
+    vkBindBufferMemory(dev, buf, buf_mem, 0);
+    b2::u8* mapped = nullptr;
+    vkMapMemory(dev, buf_mem, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&mapped));
+    const float verts[12] = {-1.f, -1.f, 0.5f, 1.f, 3.f, -1.f, 0.5f, 1.f, -1.f, 3.f, 0.5f, 1.f};
+    std::memcpy(mapped, verts, sizeof(verts));
+
+    const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+    auto plci = vk_init<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(dev, &plci, nullptr, &layout);
+
+    const VkVertexInputBindingDescription vbind{0, 16, VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputAttributeDescription vattr{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+    auto vis = vk_init<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &vbind;
+    vis.vertexAttributeDescriptionCount = 1;
+    vis.pVertexAttributeDescriptions = &vattr;
+    auto ias = vk_init<VkPipelineInputAssemblyStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    const VkViewport vp{0.f, 0.f, 4.f, 4.f, 0.f, 1.f};
+    const VkRect2D area{{0, 0}, {4, 4}};
+    auto vps = vk_init<VkPipelineViewportStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &area;
+    auto ras = vk_init<VkPipelineRasterizationStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
+    ras.lineWidth = 1.0f;
+    auto mss = vk_init<VkPipelineMultisampleStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
+    mss.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.colorWriteMask = 0xFu;
+    auto cbs = vk_init<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+    auto prci = vk_init<VkPipelineRenderingCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
+    prci.colorAttachmentCount = 1;
+    prci.pColorAttachmentFormats = &kFmt;
+    auto gpci = vk_init<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
+    gpci.pNext = &prci;
+    gpci.stageCount = 2;
+    gpci.pStages = stages;
+    gpci.pVertexInputState = &vis;
+    gpci.pInputAssemblyState = &ias;
+    gpci.pViewportState = &vps;
+    gpci.pRasterizationState = &ras;
+    gpci.pMultisampleState = &mss;
+    gpci.pColorBlendState = &cbs;
+    gpci.layout = layout;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipe) == VK_SUCCESS);
+
+    VkCommandBuffer cmd = vk.begin_immediate();
+    auto barrier = [&](VkImageLayout from, VkImageLayout to) {
+        auto b = vk_init<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+        b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        b.oldLayout = from;
+        b.newLayout = to;
+        b.image = img;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        auto dep = vk_init<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cmd, &dep);
+    };
+    barrier(VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    auto att = vk_init<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+    att.imageView = view;
+    att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    auto ri = vk_init<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+    ri.renderArea = area;
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &att;
+    vkCmdBeginRendering(cmd, &ri);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    const struct { float y_flip; float alpha_ref; b2::u32 alpha_func; b2::u32 flags; } pc{1.0f, 0.0f, 8u, 0u};
+    vkCmdPushConstants(cmd, layout, pcr.stageFlags, 0, sizeof(pc), &pc);
+    const VkDeviceSize vb_off = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &buf, &vb_off);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+    barrier(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy bic{};
+    bic.bufferOffset = kReadbackOff;
+    bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    bic.imageExtent = kExtent;
+    vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &bic);
+    vk.end_immediate(cmd);
+    b2::u32 pixel = 0;
+    std::memcpy(&pixel, mapped + kReadbackOff + (1 * 4 + 1) * 4, 4);
+
+    vkDestroyPipeline(dev, pipe, nullptr);
+    vkDestroyPipelineLayout(dev, layout, nullptr);
+    for (auto& s : stages) vkDestroyShaderModule(dev, s.module, nullptr);
+    vkDestroyImageView(dev, view, nullptr);
+    vkDestroyImage(dev, img, nullptr);
+    vkFreeMemory(dev, img_mem, nullptr);
+    vkDestroyBuffer(dev, buf, nullptr);
+    vkFreeMemory(dev, buf_mem, nullptr);
+    return pixel;
+}
+
+void test_maxwell_sync_control_flow(b2::gfx::VkContext& vk) {
+    // Output is RGBA8 with R in the low byte. Blue is written after the reconvergence point, so it must always be set.
+    constexpr b2::u32 kRed = 0x000000FFu, kGreen = 0x0000FF00u, kBlueAlpha = 0xFFFF0000u;
+    for (b2::u32 cond = 0; cond < 2; ++cond) {
+        // if (cond) red = 1; else green = 1;   both sides end in SYNC
+        const std::vector<b2::u64> if_else = {
+            sass_mov32i(3, kFloatOne),
+            sass_mov32i(20, cond),
+            sass_isetp_ne_zero(20),
+            sass_ssy(3, 9),
+            sass_bra(4, 7, 0),  // @P0 BRA 7
+            sass_mov32i(1, kFloatOne),
+            sass_sync(),
+            sass_mov32i(0, kFloatOne),
+            sass_sync(),
+            sass_mov32i(2, kFloatOne),
+            kExit,
+        };
+        CHECK(render_fragment_sass(vk, if_else) == ((cond ? kRed : kGreen) | kBlueAlpha));
+
+        // if (cond) red = 1;   the skip is a predicated SYNC and there is no BRA (the form Bayonetta 2 uses)
+        const std::vector<b2::u64> predicated_sync = {
+            sass_mov32i(3, kFloatOne),
+            sass_mov32i(20, cond),
+            sass_isetp_ne_zero(20),
+            sass_ssy(3, 7),
+            sass_sync(8),  // @!P0 SYNC
+            sass_mov32i(0, kFloatOne),
+            sass_sync(),
+            sass_mov32i(2, kFloatOne),
+            kExit,
+        };
+        CHECK(render_fragment_sass(vk, predicated_sync) == ((cond ? kRed : 0u) | kBlueAlpha));
+    }
+
+    // Nested SSY: the first SYNC goes to the inner target, the second one to the outer target.
+    const std::vector<b2::u64> nested = {
+        sass_mov32i(3, kFloatOne),
+        sass_ssy(1, 8),
+        sass_ssy(2, 5),
+        sass_sync(),
+        sass_mov32i(0, kFloatOne),  // skipped
+        sass_mov32i(1, kFloatOne),  // inner target
+        sass_sync(),
+        sass_mov32i(0, kFloatOne),  // skipped
+        sass_mov32i(2, kFloatOne),  // outer target
+        kExit,
+    };
+    CHECK(render_fragment_sass(vk, nested) == (kGreen | kBlueAlpha));
+
+    // A SYNC without a matching SSY must be reported, not silently ignored.
+    b2::gfx::CompiledShader cs;
+    CHECK(compile_sass(5u, {sass_sync(), kExit}, cs));
+    CHECK(cs.num_unsupported == 1);
+}
+
+// The game streams models into a CPU_UNCACHED pool without flushing it, so the GPU has to see writes made
+// after the buffer was created. A stale copy of that pool made every character invisible.
+void test_host_memory_import(b2::gfx::VkContext& vk) {
+    constexpr VkDeviceSize kSize = 64 * 1024;
+    constexpr std::align_val_t kAlign{64 * 1024};
+    auto* host = static_cast<b2::u32*>(::operator new(kSize, kAlign));
+    std::memset(host, 0, kSize);
+
+    VkBuffer src = VK_NULL_HANDLE, dst = VK_NULL_HANDLE;
+    VkDeviceMemory src_mem = VK_NULL_HANDLE, dst_mem = VK_NULL_HANDLE;
+    if (vk.import_host_buffer(host, kSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, src, src_mem)) {
+        VkDevice dev = vk.device();
+        auto bci = b2::gfx::vk_init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+        bci.size = kSize;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        CHECK(vkCreateBuffer(dev, &bci, nullptr, &dst) == VK_SUCCESS);
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(dev, dst, &req);
+        auto mai = b2::gfx::vk_init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = vk.find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        CHECK(vkAllocateMemory(dev, &mai, nullptr, &dst_mem) == VK_SUCCESS);
+        CHECK(vkBindBufferMemory(dev, dst, dst_mem, 0) == VK_SUCCESS);
+        void* mapped = nullptr;
+        CHECK(vkMapMemory(dev, dst_mem, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+
+        for (b2::u32 round = 1; round <= 2; ++round) {
+            for (b2::u32 i = 0; i < kSize / 4; ++i) host[i] = i * 2654435761u + round;
+            VkCommandBuffer cmd = vk.begin_immediate();
+            const VkBufferCopy region{0, 0, kSize};
+            vkCmdCopyBuffer(cmd, src, dst, 1, &region);
+            vk.end_immediate(cmd);
+            CHECK(std::memcmp(mapped, host, kSize) == 0);
+        }
+
+        vkDestroyBuffer(dev, dst, nullptr);
+        vkFreeMemory(dev, dst_mem, nullptr);
+        vkDestroyBuffer(dev, src, nullptr);
+        vkFreeMemory(dev, src_mem, nullptr);
+    } else {
+        std::printf("  [host import] not supported on this device, skipped\n");
+    }
+
+    CHECK(!vk.import_host_buffer(reinterpret_cast<b2::u8*>(host) + 16, kSize / 2, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, src, src_mem));
+    CHECK(src == VK_NULL_HANDLE && src_mem == VK_NULL_HANDLE);
+    ::operator delete(host, kAlign);
+}
+
 void test_vk_headless_context() {
     b2::gfx::VkContext vk;
     b2::gfx::VkContextConfig cfg{};
@@ -309,6 +616,8 @@ void test_vk_headless_context() {
     CHECK(!vk.device_name().empty());
     if (ok) {
         test_maxwell_shader_compiler(vk);
+        test_maxwell_sync_control_flow(vk);
+        test_host_memory_import(vk);
     }
     vk.shutdown();
 }

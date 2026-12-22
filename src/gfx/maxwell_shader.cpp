@@ -361,13 +361,13 @@ public:
         add_capability(spv::CapSampledImageArrayNonUniformIndexing);
         add_extension("SPV_EXT_descriptor_indexing");
 
-        // sampler[256] at set=2, binding=1
+        // sampler[kMaxBindlessSamplers] at set=2, binding=1
         t_sampler_ = alloc_id();
         emit_op(types_, spv::OpTypeSampler, {t_sampler_});
         t_ptr_sampler_ = alloc_id();
         emit_op(types_, spv::OpTypePointer, {t_ptr_sampler_, spv::SCUniformConstant, t_sampler_});
         const u32 arr_smp = alloc_id();
-        emit_op(types_, spv::OpTypeArray, {arr_smp, t_sampler_, const_u32(256)});
+        emit_op(types_, spv::OpTypeArray, {arr_smp, t_sampler_, const_u32(kMaxBindlessSamplers)});
         const u32 ptr_arr_smp = alloc_id();
         emit_op(types_, spv::OpTypePointer, {ptr_arr_smp, spv::SCUniformConstant, arr_smp});
         sampler_arr_var_ = add_global_var(ptr_arr_smp, spv::SCUniformConstant);
@@ -386,7 +386,7 @@ public:
         t_ptr_img = alloc_id();
         emit_op(types_, spv::OpTypePointer, {t_ptr_img, spv::SCUniformConstant, t_img});
         const u32 arr_img = alloc_id();
-        emit_op(types_, spv::OpTypeArray, {arr_img, t_img, const_u32(4096)});
+        emit_op(types_, spv::OpTypeArray, {arr_img, t_img, const_u32(kMaxBindlessTextures)});
         const u32 ptr_arr_img = alloc_id();
         emit_op(types_, spv::OpTypePointer, {ptr_arr_img, spv::SCUniformConstant, arr_img});
         arr_var = add_global_var(ptr_arr_img, spv::SCUniformConstant);
@@ -603,6 +603,65 @@ struct DecodedInsn {
     u64 raw = 0;
 };
 
+// Target of a relative BRA/SSY (24-bit byte offset from the next instruction).
+u32 branch_target(const DecodedInsn& d) {
+    const i32 rel = sext(bits(d.raw, 43, 20), 24);
+    u32 target = static_cast<u32>(static_cast<i32>(d.byte_off + 8u) + rel);
+    if ((target % 32u) == 0u) target += 8u;  // skip bundle scheduling control word
+    return target;
+}
+
+constexpr u32 kUnresolvedSync = 0xFFFFFFFFu;
+
+// SSY pushes a reconvergence address and SYNC pops it and jumps there. Walk the control flow from the entry
+// point carrying that stack, and return the jump target of every reachable SYNC (byte_off -> target).
+// A SYNC with no target, or with different targets on different paths, maps to kUnresolvedSync.
+std::map<u32, u32> resolve_sync_targets(const std::vector<DecodedInsn>& insns) {
+    constexpr std::size_t kMaxDepth = 16;
+    constexpr std::size_t kMaxStates = 8192;
+    std::map<u32, std::size_t> index_of;
+    for (std::size_t i = 0; i < insns.size(); ++i) index_of[insns[i].byte_off] = i;
+
+    std::map<u32, u32> targets;
+    using State = std::pair<std::size_t, std::vector<u32>>;  // instruction index, SSY stack
+    std::set<State> seen;
+    std::vector<State> work{{0, {}}};
+    auto follow = [&](u32 target, const std::vector<u32>& stack) {
+        const auto it = index_of.find(target);
+        if (it != index_of.end()) work.emplace_back(it->second, stack);
+    };
+    while (!work.empty() && seen.size() < kMaxStates) {
+        auto [i, stack] = std::move(work.back());
+        work.pop_back();
+        if (!seen.insert({i, stack}).second) continue;
+        for (; i < insns.size(); ++i) {
+            const DecodedInsn& d = insns[i];
+            const u32 top12 = bits(d.raw, 63, 52);
+            const bool always = bits(d.raw, 19, 16) == 7u;  // predicate PT
+            if (top12 == 0xE29u) {  // SSY
+                if (stack.size() >= kMaxDepth) break;
+                stack.push_back(branch_target(d));
+            } else if (bits(d.raw, 63, 48) == 0xF0F8u) {  // SYNC
+                const bool cc_always = bits(d.raw, 4, 0) == 0xFu;
+                const u32 target = (stack.empty() || !cc_always) ? kUnresolvedSync : stack.back();
+                const auto [it, added] = targets.emplace(d.byte_off, target);
+                if (!added && it->second != target) it->second = kUnresolvedSync;
+                if (target != kUnresolvedSync) {
+                    follow(target, std::vector<u32>(stack.begin(), stack.end() - 1));
+                    if (always) break;
+                }
+            } else if (top12 == 0xE24u) {  // BRA
+                const u32 target = branch_target(d);
+                if (target != d.byte_off) follow(target, stack);
+                if (always) break;
+            } else if ((top12 == 0xE30u || top12 == 0xE33u) && always) {  // EXIT / KIL
+                break;
+            }
+        }
+    }
+    return targets;
+}
+
 struct ShaderState {
     SpirvBuilder sb;
     MaxwellStage stage = MaxwellStage::Unknown;
@@ -615,6 +674,7 @@ struct ShaderState {
     u32 pc_var = 0;            // Function-scope u32 PC (only if multi-block loop)
     u32 run_var = 0;           // Function-scope bool running (only if multi-block loop)
     bool use_loop = false;
+    std::map<u32, u32> sync_targets;  // SYNC byte_off -> jump target (see resolve_sync_targets)
 
     std::vector<u32> iface_vars;
     u32 pos_var = 0;           // VS Output BuiltIn Position (vec4)
@@ -985,6 +1045,18 @@ struct ShaderState {
         }
     }
 
+    // Jump to `target` if the predicate holds, else continue at next_pc. Ends the basic block (loop mode only).
+    void emit_jump(u32 pred_idx, bool pred_neg, u32 target, u32 next_pc) {
+        u32 pc_val = sb.const_u32(target);
+        if (pred_idx != 7 || pred_neg) {
+            const u32 cond = read_p(pred_idx, pred_neg);
+            const u32 sel = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpSelect, {sb.t_u32_, sel, cond, pc_val, sb.const_u32(next_pc)});
+            pc_val = sel;
+        }
+        SpirvBuilder::emit_op(sb.body_, spv::OpStore, {pc_var, pc_val});
+    }
+
     // Translate ONE Maxwell SM_50/52 64-bit instruction.
     // Sets `terminated_block = true` when control flow leaves the current basic block, and
     // sets `emitted_spv_terminator = true` if a SPIR-V block terminator (OpReturn/OpKill) was emitted.
@@ -1000,9 +1072,24 @@ struct ShaderState {
         const u32 rb = bits(insn, 27, 20);
         const u32 rc = bits(insn, 46, 39);
 
-        // NOP (0x50B0) / DEPBAR (0xF0F0) / SSY (0xE290) / SYNC (0xF0F8)
+        // SYNC (0xF0F8): jump to the address pushed by the matching SSY
+        if (top16 == 0xF0F8u) {
+            const auto it = sync_targets.find(d.byte_off);
+            if (it == sync_targets.end()) return true;  // unreachable code
+            if (it->second == kUnresolvedSync) {
+                ++num_unsupported;
+                unsupported_insns.push_back(insn);
+                return true;
+            }
+            if (it->second == next_pc) return true;  // already at the reconvergence point
+            emit_jump(pred_idx, pred_neg, it->second, next_pc);
+            terminated_block = true;
+            return true;
+        }
+
+        // NOP (0x50B0) / DEPBAR (0xF0F0) / SSY (0xE290, resolved ahead of time by resolve_sync_targets)
         if (top12 == 0x50Bu || top12 == 0xF0Fu || top12 == 0xE29u) {
-            if (top16 != 0x50B0u && top16 != 0xF0F0u && top16 != 0xF0F8u && top16 != 0xE290u) {
+            if (top16 != 0x50B0u && top16 != 0xF0F0u && top16 != 0xE290u) {
                 char buf[64];
                 std::snprintf(buf, sizeof(buf), "SKIP_top16=0x%04x", top16);
                 diag_hist[buf]++;
@@ -1062,23 +1149,11 @@ struct ShaderState {
 
         // BRA (0xE240)
         if (top12 == 0xE24u) {
-            const i32 rel = sext(bits(insn, 43, 20), 24);
-            u32 target = static_cast<u32>(static_cast<i32>(d.byte_off + 8u) + rel);
-            if ((target % 32u) == 0u) target += 8u;  // skip bundle scheduling control word
             if (!use_loop) {
                 // Self-branch padding after EXIT
                 return true;
             }
-            if (pred_idx == 7 && !pred_neg) {
-                SpirvBuilder::emit_op(sb.body_, spv::OpStore, {pc_var, sb.const_u32(target)});
-                terminated_block = true;
-                return true;
-            }
-            const u32 cond = read_p(pred_idx, pred_neg);
-            const u32 next_pc_sel = sb.alloc_id();
-            SpirvBuilder::emit_op(sb.body_, spv::OpSelect,
-                                  {sb.t_u32_, next_pc_sel, cond, sb.const_u32(target), sb.const_u32(next_pc)});
-            SpirvBuilder::emit_op(sb.body_, spv::OpStore, {pc_var, next_pc_sel});
+            emit_jump(pred_idx, pred_neg, branch_target(d), next_pc);
             terminated_block = true;
             return true;
         }
@@ -1942,11 +2017,11 @@ struct ShaderState {
             // Load NVN bindless texture handle from c[2][cbuf_off]
             const u32 handle = load_cbuf_u32(2, cbuf_off);
             const u32 tex_id_raw = sb.alloc_id();
-            SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, tex_id_raw, handle, sb.const_u32(0xFFFu)});
+            SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, tex_id_raw, handle, sb.const_u32(kMaxBindlessTextures - 1u)});
             const u32 smp_shift = sb.alloc_id();
             SpirvBuilder::emit_op(sb.body_, spv::OpShiftRightLogical, {sb.t_u32_, smp_shift, handle, sb.const_u32(20u)});
             const u32 smp_id_raw = sb.alloc_id();
-            SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, smp_id_raw, smp_shift, sb.const_u32(0xFFu)});
+            SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, smp_id_raw, smp_shift, sb.const_u32(kMaxBindlessSamplers - 1u)});
 
             const u32 p_img = sb.alloc_id();
             SpirvBuilder::emit_op(sb.body_, spv::OpAccessChain, {t_ptr_img, p_img, arr_var, tex_id_raw});
@@ -2095,26 +2170,25 @@ bool compile_maxwell_to_spirv(
         return false;
     }
 
-    // Trim trailing dead self-branches / NOP padding after the last unconditional EXIT
-    // (First detect whether any internal BRA jumps to a real basic-block target!)
+    // Split into basic blocks if any BRA or SYNC really jumps (self-branch padding after EXIT does not count)
+    st.sync_targets = resolve_sync_targets(insns);
     std::set<u32> block_starts;
     block_starts.insert(insns[0].byte_off);
-    bool has_internal_bra = false;
     for (std::size_t i = 0; i < insns.size(); ++i) {
-        const u32 top12 = bits(insns[i].raw, 63, 52);
-        if (top12 == 0xE24u) {
-            const i32 rel = sext(bits(insns[i].raw, 43, 20), 24);
-            u32 target = static_cast<u32>(static_cast<i32>(insns[i].byte_off + 8u) + rel);
-            if ((target % 32u) == 0u) target += 8u;
-            if (target != insns[i].byte_off) {
-                // Only count branches reachable before unconditional EXIT or anywhere in code
-                block_starts.insert(target);
-                if (i + 1 < insns.size()) block_starts.insert(insns[i + 1].byte_off);
-                has_internal_bra = true;
-            }
+        const u32 off = insns[i].byte_off;
+        const u32 next_off = (i + 1 < insns.size()) ? insns[i + 1].byte_off : 0xFFFFu;
+        u32 target = off;  // off = not a jump
+        if (bits(insns[i].raw, 63, 52) == 0xE24u) {
+            target = branch_target(insns[i]);
+        } else if (const auto it = st.sync_targets.find(off);
+                   it != st.sync_targets.end() && it->second != kUnresolvedSync && it->second != next_off) {
+            target = it->second;
         }
+        if (target == off) continue;
+        block_starts.insert(target);
+        if (i + 1 < insns.size()) block_starts.insert(next_off);
+        st.use_loop = true;
     }
-    st.use_loop = has_internal_bra;
 
     // Initialize SPIR-V module
     st.sb.init_base_types();

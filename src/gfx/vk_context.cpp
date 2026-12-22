@@ -6,6 +6,7 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -213,6 +214,15 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
         enabled_dev_exts.push_back(VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME);
         has_cwe_ = true;
     }
+    if (has_extension(dev_exts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
+        enabled_dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        auto host_props = vk_init<VkPhysicalDeviceExternalMemoryHostPropertiesEXT>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT);
+        auto props2 = vk_init<VkPhysicalDeviceProperties2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
+        props2.pNext = &host_props;
+        vkGetPhysicalDeviceProperties2(phys_dev_, &props2);
+        host_import_align_ = host_props.minImportedHostPointerAlignment;
+    }
 
     auto feats2 = vk_init<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
     feats2.features.independentBlend = VK_TRUE;
@@ -228,6 +238,10 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
     feats2.features.shaderInt64 = VK_TRUE;
     feats2.features.dualSrcBlend = VK_TRUE;
     feats2.features.fragmentStoresAndAtomics = VK_TRUE;
+    VkPhysicalDeviceFeatures supported{};
+    vkGetPhysicalDeviceFeatures(phys_dev_, &supported);
+    has_precise_occlusion_ = (supported.occlusionQueryPrecise == VK_TRUE);
+    feats2.features.occlusionQueryPrecise = supported.occlusionQueryPrecise;
 
     auto vk12 = vk_init<VkPhysicalDeviceVulkan12Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
     vk12.descriptorIndexing = VK_TRUE;
@@ -432,6 +446,52 @@ u32 VkContext::find_memory_type(u32 type_bits, VkMemoryPropertyFlags props) cons
         }
     }
     return 0;
+}
+
+bool VkContext::import_host_buffer(void* ptr, VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer& buf, VkDeviceMemory& mem) const {
+    buf = VK_NULL_HANDLE;
+    mem = VK_NULL_HANDLE;
+    if (host_import_align_ == 0 || !ptr || size == 0) return false;
+    if ((reinterpret_cast<std::uintptr_t>(ptr) | size) & (host_import_align_ - 1)) return false;
+
+    constexpr auto kHandleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    auto ptr_props = vk_init<VkMemoryHostPointerPropertiesEXT>(VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT);
+    if (vkGetMemoryHostPointerPropertiesEXT(device_, kHandleType, ptr, &ptr_props) != VK_SUCCESS) return false;
+
+    auto ext_ci = vk_init<VkExternalMemoryBufferCreateInfo>(VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+    ext_ci.handleTypes = kHandleType;
+    auto bci = vk_init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+    bci.pNext = &ext_ci;
+    bci.size = size;
+    bci.usage = usage;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(device_, &bci, nullptr, &buf) != VK_SUCCESS) {
+        buf = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device_, buf, &req);
+    constexpr VkMemoryPropertyFlags kCoherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const u32 type_bits = req.memoryTypeBits & ptr_props.memoryTypeBits;
+    const u32 type = find_memory_type(type_bits, kCoherent);
+    const bool type_ok = (type_bits & (1u << type)) && (mem_props_.memoryTypes[type].propertyFlags & kCoherent) == kCoherent;
+
+    auto import = vk_init<VkImportMemoryHostPointerInfoEXT>(VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+    import.handleType = kHandleType;
+    import.pHostPointer = ptr;
+    auto mai = vk_init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+    mai.pNext = &import;
+    mai.allocationSize = size;
+    mai.memoryTypeIndex = type;
+    if (type_ok && req.size <= size && vkAllocateMemory(device_, &mai, nullptr, &mem) == VK_SUCCESS) {
+        if (vkBindBufferMemory(device_, buf, mem, 0) == VK_SUCCESS) return true;
+        vkFreeMemory(device_, mem, nullptr);
+    }
+    vkDestroyBuffer(device_, buf, nullptr);
+    buf = VK_NULL_HANDLE;
+    mem = VK_NULL_HANDLE;
+    return false;
 }
 
 VkCommandBuffer VkContext::begin_immediate() {

@@ -345,10 +345,11 @@ void hle_aud_open_default(CpuContext& ctx) {
                         }
                     }
                     {
+                        // The event mirrors "released_bufs is not empty", so both change under the same lock.
                         std::lock_guard<std::mutex> lk(ao->mtx);
                         ao->released_bufs.push_back(buf_va);
+                        audio_out_signal_event(ao->event_va, true);
                     }
-                    audio_out_signal_event(ao->event_va, true);
                     if (muted) {
                         // Pace muted/headless mode accurately to real buffer duration (~5 ms)
                         const u64 sleep_us = std::clamp<u64>((data_sz * 1000000ULL) / bytes_per_sec, 1000ULL, 20000ULL);
@@ -416,16 +417,14 @@ void hle_aud_append_buf(CpuContext& ctx) {
 void hle_aud_get_released_buf(CpuContext& ctx) {
     auto* ao = get_audio_out(ctx.x[0]);
     u64 b = 0;
-    bool now_empty = false;
     {
         std::lock_guard<std::mutex> lk(ao->mtx);
         if (!ao->released_bufs.empty()) {
             b = ao->released_bufs.front();
             ao->released_bufs.pop_front();
         }
-        now_empty = ao->released_bufs.empty();
+        if (ao->released_bufs.empty()) audio_out_signal_event(ao->event_va, false);
     }
-    if (now_empty) audio_out_signal_event(ao->event_va, false);
     ctx.x[0] = b;
 }
 void hle_aud_list_devices(CpuContext& ctx) {

@@ -283,6 +283,16 @@ bool resolve_const_addr_backward(const std::vector<DecodedInsn>& insns,
     return false;
 }
 
+// True if `copy` was set by `mov copy, src` before `idx` and both registers still hold that value there.
+bool is_live_copy(const std::vector<DecodedInsn>& insns, usize idx, usize min_idx, u8 copy, u8 src) {
+    for (usize k = idx; k-- > min_idx;) {
+        u8 m_dst = 31, m_src = 31;
+        if (is_mov_reg(insns[k], m_dst, m_src) && m_dst == copy) return m_src == src;
+        if (writes_gpr(insns[k], copy) || writes_gpr(insns[k], src)) return false;
+    }
+    return false;
+}
+
 // Search backward near `from_idx` for a switch bounds check on `idx_reg`:
 //   CMP/SUBS xzr/wzr, idx_reg, #max_val ; B.HI/B.HS/B.LS default_pc
 // Or bitmask clamp:
@@ -301,7 +311,9 @@ bool find_switch_bound(const std::vector<DecodedInsn>& insns,
     for (usize k = from_idx; k-- > min_scan;) {
         const auto& br = insns[k];
         if (br.op == Opcode::B_COND) {
-            const bool skips_br = (br.branch_target > br_pc || br.branch_target < insns[min_scan].pc);
+            // Only a forward branch that lands at or before the BR reaches the table; a default block may
+            // also sit just before the check.
+            const bool skips_br = (br.branch_target > br_pc || br.branch_target <= br.pc);
             const bool is_hi_hs = (br.cond == Cond::HI || br.cond == Cond::CS);
             const bool is_ls_lo = (br.cond == Cond::LS || br.cond == Cond::CC);
 
@@ -311,7 +323,9 @@ bool find_switch_bound(const std::vector<DecodedInsn>& insns,
                 for (usize j = k; j-- > cmp_min;) {
                     const auto& c = insns[j];
                     if (c.set_flags) {
-                        if (c.op == Opcode::SUBS_IMM && c.rd == 31 && c.rn == cur_reg) {
+                        // The compiler may test the original register after copying it: mov w10, w9 ; cmp w9, #4
+                        if (c.op == Opcode::SUBS_IMM && c.rd == 31 &&
+                            (c.rn == cur_reg || is_live_copy(insns, j, min_scan, cur_reg, c.rn))) {
                             const u64 max_val = c.uimm;
                             if (max_val < 65536) {
                                 if (br.cond == Cond::HI || br.cond == Cond::LS) {
@@ -338,6 +352,10 @@ bool find_switch_bound(const std::vector<DecodedInsn>& insns,
             cur_reg = br.rn;
             continue;
         }
+        if (br.op == Opcode::AND_IMM && br.rd == cur_reg && br.uimm == 0xFFFFFFFFULL) {  // 32 -> 64-bit zero-extension
+            cur_reg = br.rn;
+            continue;
+        }
         if (br.op == Opcode::AND_IMM && br.rd == cur_reg) {
             // Bitmask clamp e.g. AND w8, w8, #0xF -> max 16 cases
             if (br.uimm > 0 && br.uimm < 4096 && ((br.uimm + 1) & br.uimm) == 0) {
@@ -346,6 +364,8 @@ bool find_switch_bound(const std::vector<DecodedInsn>& insns,
                 return true;
             }
         }
+        // An earlier check says nothing about a value computed after it.
+        if (writes_gpr(br, cur_reg)) return false;
     }
     return false;
 }

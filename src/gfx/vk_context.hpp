@@ -62,9 +62,14 @@ public:
     bool has_extended_dynamic_state3() const { return has_eds3_; }
     bool has_vertex_input_dynamic_state() const { return has_vids_; }
     bool has_color_write_enable() const { return has_cwe_; }
+    bool has_precise_occlusion_query() const { return has_precise_occlusion_; }
     const std::string& device_name() const { return device_name_; }
 
     u32 find_memory_type(u32 type_bits, VkMemoryPropertyFlags props) const;
+
+    // Creates a buffer whose storage is `ptr` itself, so later CPU writes reach the GPU without a copy.
+    // Fails when VK_EXT_external_memory_host is missing or ptr / size are not aligned (4 KiB on most GPUs).
+    bool import_host_buffer(void* ptr, VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer& buf, VkDeviceMemory& mem) const;
     bool recreate_swapchain(u32 w, u32 h);
 
     // One-shot command buffer helper for uploads/transitions
@@ -100,6 +105,8 @@ private:
     bool has_eds3_ = false;
     bool has_vids_ = false;
     bool has_cwe_ = false;
+    bool has_precise_occlusion_ = false;
+    VkDeviceSize host_import_align_ = 0;  // 0 = VK_EXT_external_memory_host not available
 };
 
 }  // namespace b2::gfx

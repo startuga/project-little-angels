@@ -1222,53 +1222,43 @@ DecodedInsn decode_fp_simd(u32 raw, u64 pc) {
                     case 0x14: d.op = U ? Opcode::SIMD_UQXTN : Opcode::SIMD_SQXTN; d.mnemonic = U ? "SIMD.UQXTN" : "SIMD.SQXTN"; return d;
                     case 0x16: d.op = U ? Opcode::SIMD_FCVTXN : Opcode::SIMD_FCVTN; d.mnemonic = U ? "SIMD.FCVTXN" : "SIMD.FCVTN"; return d;
                     case 0x17: d.op = Opcode::SIMD_FCVTL; d.mnemonic = "SIMD.FCVTL"; return d;
+                    // For 0x18..0x1F, bit 23 (sz_hi) is part of the opcode, not the element size.
                     case 0x18:
                         d.elem_size = sz_lo ? 3 : 2;
-                        if (!U && !sz_hi) { d.op = Opcode::SIMD_FRINTN; d.mnemonic = "SIMD.FRINTN"; }
-                        else if (!U && sz_hi) { d.op = Opcode::SIMD_FRINTM; d.mnemonic = "SIMD.FRINTM"; }
-                        else if (U && !sz_hi) { d.op = Opcode::SIMD_FRINTA; d.mnemonic = "SIMD.FRINTA"; }
-                        else { d.op = Opcode::SIMD_FRINTX; d.mnemonic = "SIMD.FRINTX"; }
+                        if (U && sz_hi) break;  // Unallocated
+                        d.op = U ? Opcode::SIMD_FRINTA : (sz_hi ? Opcode::SIMD_FRINTP : Opcode::SIMD_FRINTN);
+                        d.mnemonic = U ? "SIMD.FRINTA" : (sz_hi ? "SIMD.FRINTP" : "SIMD.FRINTN");
                         return d;
                     case 0x19:
                         d.elem_size = sz_lo ? 3 : 2;
-                        if (!U && !sz_hi) { d.op = Opcode::SIMD_FRINTP; d.mnemonic = "SIMD.FRINTP"; }
-                        else if (!U && sz_hi) { d.op = Opcode::SIMD_FRINTZ; d.mnemonic = "SIMD.FRINTZ"; }
-                        else { d.op = Opcode::SIMD_FRINTI; d.mnemonic = "SIMD.FRINTI"; }
+                        d.op = U ? (sz_hi ? Opcode::SIMD_FRINTI : Opcode::SIMD_FRINTX) : (sz_hi ? Opcode::SIMD_FRINTZ : Opcode::SIMD_FRINTM);
+                        d.mnemonic = U ? (sz_hi ? "SIMD.FRINTI" : "SIMD.FRINTX") : (sz_hi ? "SIMD.FRINTZ" : "SIMD.FRINTM");
                         return d;
                     case 0x1A:
                         d.elem_size = sz_lo ? 3 : 2;
-                        if (!U && !sz_hi) { d.op = Opcode::SIMD_FCVTNS; d.mnemonic = "SIMD.FCVTNS"; }
-                        else if (!U && sz_hi) { d.op = Opcode::SIMD_FCVTMS; d.mnemonic = "SIMD.FCVTMS"; }
-                        else if (U && !sz_hi) { d.op = Opcode::SIMD_FCVTNU; d.mnemonic = "SIMD.FCVTNU"; }
-                        else { d.op = Opcode::SIMD_FCVTMU; d.mnemonic = "SIMD.FCVTMU"; }
+                        d.op = U ? (sz_hi ? Opcode::SIMD_FCVTPU : Opcode::SIMD_FCVTNU) : (sz_hi ? Opcode::SIMD_FCVTPS : Opcode::SIMD_FCVTNS);
+                        d.mnemonic = U ? (sz_hi ? "SIMD.FCVTPU" : "SIMD.FCVTNU") : (sz_hi ? "SIMD.FCVTPS" : "SIMD.FCVTNS");
                         return d;
                     case 0x1B:
                         d.elem_size = sz_lo ? 3 : 2;
-                        if (!U && !sz_hi) { d.op = Opcode::SIMD_FCVTPS; d.mnemonic = "SIMD.FCVTPS"; }
-                        else if (!U && sz_hi) { d.op = Opcode::SIMD_FCVTZS; d.mnemonic = "SIMD.FCVTZS"; }
-                        else if (U && !sz_hi) { d.op = Opcode::SIMD_FCVTPU; d.mnemonic = "SIMD.FCVTPU"; }
-                        else { d.op = Opcode::SIMD_FCVTZU; d.mnemonic = "SIMD.FCVTZU"; }
+                        d.op = U ? (sz_hi ? Opcode::SIMD_FCVTZU : Opcode::SIMD_FCVTMU) : (sz_hi ? Opcode::SIMD_FCVTZS : Opcode::SIMD_FCVTMS);
+                        d.mnemonic = U ? (sz_hi ? "SIMD.FCVTZU" : "SIMD.FCVTMU") : (sz_hi ? "SIMD.FCVTZS" : "SIMD.FCVTMS");
                         return d;
                     case 0x1C:
                         d.elem_size = sz_lo ? 3 : 2;
-                        d.op = U ? Opcode::SIMD_FCVTAU : Opcode::SIMD_FCVTAS;
-                        d.mnemonic = U ? "SIMD.FCVTAU" : "SIMD.FCVTAS";
+                        d.op = U ? (sz_hi ? Opcode::SIMD_URSQRTE : Opcode::SIMD_FCVTAU) : (sz_hi ? Opcode::SIMD_URECPE : Opcode::SIMD_FCVTAS);
+                        d.mnemonic = U ? (sz_hi ? "SIMD.URSQRTE" : "SIMD.FCVTAU") : (sz_hi ? "SIMD.URECPE" : "SIMD.FCVTAS");
                         return d;
                     case 0x1D:
                         d.elem_size = sz_lo ? 3 : 2;
-                        d.op = U ? Opcode::SIMD_UCVTF : Opcode::SIMD_SCVTF;
-                        d.mnemonic = U ? "SIMD.UCVTF" : "SIMD.SCVTF";
-                        return d;
-                    case 0x1E:
-                        d.elem_size = sz_lo ? 3 : 2;
-                        d.op = U ? Opcode::SIMD_URSQRTE : Opcode::SIMD_URECPE;
-                        d.mnemonic = U ? "SIMD.URSQRTE" : "SIMD.URECPE";
+                        d.op = U ? (sz_hi ? Opcode::SIMD_FRSQRTE : Opcode::SIMD_UCVTF) : (sz_hi ? Opcode::SIMD_FRECPE : Opcode::SIMD_SCVTF);
+                        d.mnemonic = U ? (sz_hi ? "SIMD.FRSQRTE" : "SIMD.UCVTF") : (sz_hi ? "SIMD.FRECPE" : "SIMD.SCVTF");
                         return d;
                     case 0x1F:
                         d.elem_size = sz_lo ? 3 : 2;
-                        if (!U && sz_hi) { d.op = Opcode::SIMD_FRECPE; d.mnemonic = "SIMD.FRECPE"; }
-                        else if (U && !sz_hi) { d.op = Opcode::SIMD_FRSQRTE; d.mnemonic = "SIMD.FRSQRTE"; }
-                        else { d.op = Opcode::SIMD_FSQRT; d.mnemonic = "SIMD.FSQRT"; }
+                        if (!U || !sz_hi) break;  // FRINT64X/Z (ARMv8.5) or unallocated
+                        d.op = Opcode::SIMD_FSQRT;
+                        d.mnemonic = "SIMD.FSQRT";
                         return d;
                     default: break;
                 }

@@ -1,11 +1,18 @@
 #include "aarch64/decode.hpp"
+#include "hle/hle_registry.hpp"
+#include "hle/range_heap.hpp"
 #include "recomp/lifter.hpp"
 #include "runtime/recomp_helpers.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <random>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -198,6 +205,104 @@ void test_exclusives_llsc() {
            "STLXP64 writes pair atomically");
 }
 
+// Store-buffering litmus test. Each thread does STLR to its own variable and then LDAR of the other one.
+// ARM forbids both loads missing the other store; an x86 plain store followed by a load allows it.
+void test_store_release_load_acquire_order() {
+    alignas(64) static u8 mem[4096]{};
+    mem_attach_external(mem, sizeof(mem), 0);
+    constexpr u32 kRounds = 200000;
+    constexpr u64 kVar[2] = {0x100, 0x200};
+    static std::atomic<u32> ready[2][32]{};  // [i][0] is used; the rest keeps the two counters on separate lines
+    std::vector<u32> seen[2] = {std::vector<u32>(kRounds + 1), std::vector<u32>(kRounds + 1)};
+    auto body = [&](u32 self) {
+        for (u32 round = 1; round <= kRounds; ++round) {
+            ready[self][0].store(round);
+            while (ready[1 - self][0].load() < round) {}
+            atomic_stlr<u32>(kVar[self], round);
+            seen[self][round] = atomic_ldar<u32>(kVar[1 - self]);
+        }
+    };
+    std::thread other(body, 1u);
+    body(0u);
+    other.join();
+    u32 reordered = 0;
+    for (u32 round = 1; round <= kRounds; ++round) {
+        if (seen[0][round] < round && seen[1][round] < round) ++reordered;
+    }
+    expect(reordered == 0, "LDAR never passes an earlier STLR");
+}
+
+void test_reciprocal_estimates() {
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+
+    // Values from the architecture's estimate tables
+    expect(frecpe_arm(1.0f) == 0.998046875f, "FRECPE 1.0");
+    expect(frecpe_arm(3.0f) == 0.3330078125f, "FRECPE 3.0");
+    expect(frecpe_arm(-2.0f) == -0.4990234375f, "FRECPE -2.0");
+    expect(frsqrte_arm(1.0f) == 0.998046875f, "FRSQRTE 1.0");
+    expect(frsqrte_arm(2.0f) == 0.705078125f, "FRSQRTE 2.0");
+    expect(frsqrte_arm(4.0f) == 0.4990234375f, "FRSQRTE 4.0");
+
+    expect(frecpe_arm(0.0f) == inf && frecpe_arm(-0.0f) == -inf, "FRECPE of zero is infinity");
+    expect(frecpe_arm(inf) == 0.0f && std::signbit(frecpe_arm(-inf)), "FRECPE of infinity is zero");
+    expect(frsqrte_arm(0.0f) == inf && frsqrte_arm(inf) == 0.0f, "FRSQRTE of zero and infinity");
+    expect(std::isnan(frecpe_arm(nan)) && std::isnan(frsqrte_arm(nan)) && std::isnan(frsqrte_arm(-1.0f)), "Estimates of NaN / negative");
+    expect(frecps_arm(inf, 0.0f) == 2.0f && frsqrts_arm(inf, 0.0f) == 1.5f, "FRECPS / FRSQRTS infinity * 0");
+
+    // The estimates are good to 8 bits for every exponent, subnormals included
+    bool recip_ok = true, sqrt_ok = true;
+    for (u32 raw = 0x00200001u; raw < 0x7F800000u; raw += 0x3011u) {
+        const float x = std::bit_cast<float>(raw);
+        recip_ok &= std::fabs(double(frecpe_arm(x)) * double(x) - 1.0) <= 1.0 / 256;
+        sqrt_ok &= std::fabs(double(frsqrte_arm(x)) * std::sqrt(double(x)) - 1.0) <= 1.0 / 256;
+    }
+    for (u32 raw = 1; raw < 0x00200000u; raw += 0x1Fu) {
+        const float x = std::bit_cast<float>(raw);
+        sqrt_ok &= std::fabs(double(frsqrte_arm(x)) * std::sqrt(double(x)) - 1.0) <= 1.0 / 256;
+    }
+    expect(recip_ok, "FRECPE relative error <= 2^-8");
+    expect(sqrt_ok, "FRSQRTE relative error <= 2^-8");
+    expect(std::fabs(frecpe_arm(3.0) * 3.0 - 1.0) <= 1.0 / 256 && std::fabs(frsqrte_arm(2.0) * std::sqrt(2.0) - 1.0) <= 1.0 / 256,
+           "Double-precision estimates");
+}
+
+std::string lift_one(b2::u32 raw) {
+    b2::NsoModule nso{};
+    nso.header.text = {0, 0, 16};
+    nso.image.assign(0x100, 0);
+    const b2::u32 insns[2] = {raw, 0xD65F03C0u};
+    std::memcpy(nso.image.data(), insns, sizeof(insns));
+    b2::analysis::ProgramAnalysis prog{};
+    b2::analysis::Function fn{};
+    fn.start = 0;
+    fn.end = 8;
+    std::ostringstream oss;
+    b2::recomp::RecompStats stats{};
+    b2::recomp::emit_function_cpp(nso, prog, fn, b2::recomp::RecompOptions{}, oss, stats);
+    return stats.insns_unsupported == 0 ? oss.str() : std::string();
+}
+
+// The game's quaternion slerp takes 1/x and 1/sqrt(x) this way. When FRECPE was decoded as SCVTF the
+// interpolated rotations overflowed to NaN and the whole opening scene lost its camera.
+void test_reciprocal_estimate_lifting() {
+    expect(lift_one(0x4ea1d820u).find("ctx.v[0] = simd_fp_unary(ctx.v[1], 2u, true, 5u);") != std::string::npos, "Lift FRECPE");
+    expect(lift_one(0x6ea1d820u).find("ctx.v[0] = simd_fp_unary(ctx.v[1], 2u, true, 6u);") != std::string::npos, "Lift FRSQRTE");
+    expect(lift_one(0x4e21d820u).find("ctx.v[0] = simd_fp_unary(ctx.v[1], 2u, true, 3u);") != std::string::npos, "Lift SCVTF");
+    expect(lift_one(0x6e21d820u).find("ctx.v[0] = simd_fp_unary(ctx.v[1], 2u, true, 4u);") != std::string::npos, "Lift UCVTF");
+
+    Vec128 x{};
+    x.set_f32(0, 0.75f);
+    x.set_f32(1, 1.0f);
+    x.set_f32(2, 1234.5f);
+    x.set_f32(3, 0.0f);
+    Vec128 r = simd_fp_unary(x, 2, true, 5);
+    for (int i = 0; i < 2; ++i) r = simd_fp_bin(r, simd_fp_bin(r, x, 2, true, 7), 2, true, 2);
+    expect(std::fabs(r.f32_at(0) * 0.75f - 1.0f) < 1e-6f && std::fabs(r.f32_at(1) - 1.0f) < 1e-6f &&
+           std::fabs(r.f32_at(2) * 1234.5f - 1.0f) < 1e-6f, "FRECPE + 2x FRECPS converges to 1/x");
+    expect(std::isinf(r.f32_at(3)), "FRECPE + 2x FRECPS of zero stays infinite");
+}
+
 void test_lifter_smoke() {
     b2::NsoModule nso{};
     nso.header.text = {0, 0, 16};
@@ -220,6 +325,115 @@ void test_lifter_smoke() {
     expect(oss.str().find("void sub_0(CpuContext& ctx)") != std::string::npos, "Lifter emits sub_0");
 }
 
+// The game multiplies rand() by 2^-31 to get a value in [0, 1], so results must span 31 bits.
+void test_hle_rand_range() {
+    b2::hle::register_all_libc();
+    const auto rand_fn = b2::hle::find_import("rand");
+    expect(rand_fn != nullptr, "rand is registered");
+    if (!rand_fn) return;
+    CpuContext ctx{};
+    constexpr int kSamples = 4096;
+    int per_quarter[4]{};
+    bool in_range = true;
+    for (int i = 0; i < kSamples; ++i) {
+        rand_fn(ctx);
+        in_range = in_range && ctx.x[0] <= 0x7FFFFFFFULL;
+        ++per_quarter[(ctx.x[0] >> 29) & 3u];
+    }
+    expect(in_range, "rand returns 0..2^31-1");
+    for (int n : per_quarter) expect(n > kSamples / 8, "rand covers the whole range evenly");
+}
+
+// Several threads reach the same function-local static at once: one constructs it, the others must wait for it.
+void test_hle_static_guard() {
+    alignas(16) static u8 mem[4096]{};
+    mem_attach_external(mem, sizeof(mem), 0);
+    b2::hle::register_all_libc();
+    const auto acquire = b2::hle::find_import("__cxa_guard_acquire");
+    const auto release = b2::hle::find_import("__cxa_guard_release");
+    expect(acquire && release, "static guards are registered");
+    if (!acquire || !release) return;
+    constexpr u64 kGuard = 0x100;
+    std::atomic<int> constructions{0};
+    std::atomic<int> early_uses{0};
+    std::atomic<bool> constructed{false};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 8; ++i) {
+        threads.emplace_back([&] {
+            CpuContext ctx{};
+            ctx.x[0] = kGuard;
+            acquire(ctx);
+            if (ctx.x[0] != 0) {
+                ++constructions;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                constructed = true;
+                ctx.x[0] = kGuard;
+                release(ctx);
+            } else if (!constructed) {
+                ++early_uses;
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
+    expect(constructions == 1, "a static is constructed exactly once");
+    expect(early_uses == 0, "no thread uses a static before it is constructed");
+}
+
+struct TestHeapPolicy {
+    static constexpr u32 kNumBuckets = 64u;
+    static constexpr u64 kPrefix = 0x40ULL;
+    static constexpr u32 kKeyShift = 4u;
+    static u32 bucket_of(u64 len) { return static_cast<u32>(std::bit_width(len)) - 1u; }
+};
+
+// Random allocations and frees, checked against a plain map of the live blocks.
+void test_range_heap() {
+    constexpr u64 kStart = 0x10000ULL;
+    constexpr u64 kSize = 0x40000ULL;
+    b2::hle::RangeHeap<TestHeapPolicy> heap;
+    expect(heap.add_range(kStart, kSize), "range is added");
+    expect(!heap.add_range(kStart + kSize / 2, 64), "overlapping range is rejected");
+
+    std::map<u64, u64> live;  // user address -> size
+    std::mt19937 rng(1234);
+    bool aligned = true, inside = true, disjoint = true, sizes_ok = true, frees_ok = true;
+    u32 failed = 0;
+    for (int i = 0; i < 200000; ++i) {
+        // Alternate between phases that fill the heap and phases that drain it
+        const bool filling = ((i / 5000) % 2) == 0;
+        if (live.empty() || rng() % 100u < (filling ? 70u : 30u)) {
+            const u64 size = 16u * (1u + rng() % 64u);
+            const u64 align = 16ULL << (rng() % 5u);
+            u64 addr = 0;
+            if (!heap.alloc(size, align, addr)) {
+                ++failed;
+                continue;
+            }
+            aligned = aligned && addr % align == 0;
+            inside = inside && addr >= kStart + TestHeapPolicy::kPrefix && addr + size <= kStart + kSize;
+            const auto next = live.lower_bound(addr);
+            if (next != live.end()) disjoint = disjoint && addr + size <= next->first - TestHeapPolicy::kPrefix;
+            if (next != live.begin()) {
+                const auto prev = std::prev(next);
+                disjoint = disjoint && prev->first + prev->second <= addr - TestHeapPolicy::kPrefix;
+            }
+            live.emplace(addr, size);
+        } else {
+            auto it = live.lower_bound(kStart + rng() % kSize);
+            if (it == live.end()) it = live.begin();
+            sizes_ok = sizes_ok && heap.size_of(it->first) == it->second;
+            frees_ok = frees_ok && heap.free(it->first) && !heap.free(it->first);
+            live.erase(it);
+        }
+    }
+    expect(aligned && inside && disjoint, "blocks are aligned, inside the range and never overlap");
+    expect(sizes_ok && frees_ok, "sizes are kept and a block can be freed only once");
+    expect(failed > 0, "the test also covers a full heap");
+    for (const auto& [addr, size] : live) heap.free(addr);
+    expect(heap.total_free() == kSize && heap.largest_free() == kSize - TestHeapPolicy::kPrefix,
+           "freed blocks merge back into one");
+}
+
 }  // namespace
 
 int main() {
@@ -227,7 +441,13 @@ int main() {
     test_bitfields_div_mul();
     test_fp_and_neon();
     test_exclusives_llsc();
+    test_store_release_load_acquire_order();
+    test_reciprocal_estimates();
+    test_reciprocal_estimate_lifting();
     test_lifter_smoke();
+    test_hle_rand_range();
+    test_hle_static_guard();
+    test_range_heap();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All b2_isa_tests passed.\n";

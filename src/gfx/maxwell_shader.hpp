@@ -18,6 +18,13 @@ enum class MaxwellStage : u32 {
     Compute = 6,
 };
 
+// Size of the bindless descriptor arrays (set 2), shared by the generated SPIR-V and the Vulkan set layout.
+// NVN texture handles hold the texture ID in bits 0-19 and the sampler ID in bits 20-31.
+inline constexpr u32 kMaxBindlessTextures = 16384;  // Bayonetta 2 creates a pool of 10496
+inline constexpr u32 kMaxBindlessSamplers = 4096;   // Every ID a handle can hold (the game uses a pool of 3328)
+static_assert((kMaxBindlessTextures & (kMaxBindlessTextures - 1u)) == 0u);
+static_assert((kMaxBindlessSamplers & (kMaxBindlessSamplers - 1u)) == 0u);
+
 struct CompiledShader {
     MaxwellStage stage = MaxwellStage::Unknown;
     std::vector<u32> spirv;

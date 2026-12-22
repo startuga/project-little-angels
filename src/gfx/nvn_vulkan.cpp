@@ -303,11 +303,10 @@ struct NvnMemPool {
     u64 gpu_va = 0;
     u64 size = 0;
     u32 flags = 0;
-    // Lazily created host-visible VkBuffer only if bound as a large VB/IB!
+    // The pool's own guest memory imported as a VkBuffer, created on the first large VB/IB bind
     VkBuffer vk_buf = VK_NULL_HANDLE;
     VkDeviceMemory vk_mem = VK_NULL_HANDLE;
-    u8* vk_mapped = nullptr;
-    u64 synced_frame = 0;
+    bool import_tried = false;
 };
 
 struct NvnBufBuilder {
@@ -482,6 +481,9 @@ enum class CmdKind : u8 {
     SetStencilValueMask,
     SetPolygonOffsetClamp,
     SetRasterizerDiscard,
+    SetDepthClamp,
+    ResetCounter,
+    ReportCounter,
     ClearTexture,
     ClearColor,
     ClearDepthStencil,
@@ -557,6 +559,7 @@ struct PipelineKey {
     u32 prim_class = 2;  // 0=point, 1=line, 2=triangle
     u32 poly_mode = 2;   // FILL
     u8 blend_enables = 0;
+    u8 depth_clamp = 0;
     u32 color_masks = 0xFFFFFFFFu;
     std::array<PackedBlendState, 8> blends{};
     u32 num_attribs = 0;
@@ -596,7 +599,7 @@ struct NvnVulkanEngine {
 
     // Descriptor & pipeline layouts
     VkDescriptorSetLayout ubo_set_layout = VK_NULL_HANDLE;      // bindings 2..16 (15 UBOs)
-    VkDescriptorSetLayout bindless_set_layout = VK_NULL_HANDLE; // binding 0: 4096 img, binding 1: 256 smp
+    VkDescriptorSetLayout bindless_set_layout = VK_NULL_HANDLE; // bindings 0/2/3/4: images, binding 1: samplers
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
     VkDescriptorPool bindless_pool = VK_NULL_HANDLE;
     VkDescriptorSet bindless_set = VK_NULL_HANDLE;
@@ -634,6 +637,18 @@ struct NvnVulkanEngine {
         u32 dst_stride = 0;
     };
 
+    // NVN samples-passed counter, emulated with occlusion queries. A report sums the query segments recorded
+    // since the last ResetCounter and is written to guest memory once the slot's fence has signaled.
+    static constexpr u32 kNvnCounterSamplesPassed = 1u;
+    static constexpr u64 kNvnCounterReportSize = 16u;  // {u64 value, u64 timestamp}
+    static constexpr u32 kMaxOcclusionQueries = 256u;  // per submission before a mid-submit flush
+    struct PendingCounter {
+        u64 dst_cpu_va = 0;
+        u64 base = 0;  // samples counted before the last mid-submit flush
+        u32 first_query = 0;
+        u32 num_queries = 0;
+    };
+
     struct FrameSlot {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkCommandBuffer present_cmd = VK_NULL_HANDLE;
@@ -646,20 +661,33 @@ struct NvnVulkanEngine {
         u8* readback_mapped = nullptr;
         u64 readback_cursor = 0;
         std::vector<PendingReadback> pending_readbacks;
+        VkQueryPool query_pool = VK_NULL_HANDLE;
+        std::vector<PendingCounter> pending_counters;
         u64 ring_base = 65536ULL;
         u64 ring_end = kRingSliceSize;
+        u64 submit_serial = 0;  // Last submission that used cmd_fence
     };
     std::array<FrameSlot, kFramesInFlight> frame_slots{};
     u32 cur_slot = 0;
+
+    // NVNsync -> the submission it was fenced after. The game waits on these before rewriting vertex data
+    // that the GPU reads straight from guest memory (see imported_pool_buffer).
+    struct SyncPoint {
+        u32 slot = 0;
+        u64 serial = 0;
+    };
+    std::unordered_map<u64, SyncPoint> syncs;
+    SyncPoint last_submit{};
     std::vector<VkSemaphore> render_done_sems;
     std::chrono::steady_clock::time_point next_present_deadline{};
     bool has_present_deadline = false;
 
     // Bindless slot mirror (slot -> NvnTexture* + binding for layout barrier tracking before draws!)
-    std::array<NvnTexture*, 4096> bound_tex_slots{};
-    std::array<VkImageView, 4096> bound_tex_views{};
-    std::array<u32, 4096> bound_tex_binding{};
-    std::array<VkSampler, 256> bound_smp_slots{};
+    std::array<NvnTexture*, kMaxBindlessTextures> bound_tex_slots{};
+    std::array<VkImageView, kMaxBindlessTextures> bound_tex_views{};
+    std::array<u32, kMaxBindlessTextures> bound_tex_binding{};
+    std::array<VkSampler, kMaxBindlessSamplers> bound_smp_slots{};
+    static u32 handle_tex_slot(u64 handle) { return static_cast<u32>(handle) & (kMaxBindlessTextures - 1u); }
 
     // Resource registries
     std::unordered_map<u64, NvnMemPoolBuilder> pool_builders;
@@ -741,7 +769,6 @@ struct NvnVulkanEngine {
     double prof_wait_ms = 0.0;
     double prof_tex_ms = 0.0;
     double prof_desc_ms = 0.0;
-    double prof_pool_sync_ms = 0.0;
     double prof_present_ms = 0.0;
     double prof_flush_ms = 0.0;
 
@@ -792,14 +819,14 @@ struct NvnVulkanEngine {
             vkCreateDescriptorSetLayout(dev, &ci, nullptr, &ubo_set_layout);
         }
 
-        // 2. Set 2 layout: Bindless 0=texture2D[4096], 1=sampler[256], 2=textureCube[4096], 3=texture2DArray[4096], 4=texture3D[4096]
+        // 2. Set 2 layout: Bindless 0=texture2D[], 1=sampler[], 2=textureCube[], 3=texture2DArray[], 4=texture3D[]
         {
             VkDescriptorSetLayoutBinding binds[5]{};
-            binds[0] = {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-            binds[1] = {1, VK_DESCRIPTOR_TYPE_SAMPLER, 256, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-            binds[2] = {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-            binds[3] = {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-            binds[4] = {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+            binds[0] = {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessTextures, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+            binds[1] = {1, VK_DESCRIPTOR_TYPE_SAMPLER, kMaxBindlessSamplers, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+            binds[2] = {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessTextures, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+            binds[3] = {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessTextures, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+            binds[4] = {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessTextures, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
 
             constexpr VkDescriptorBindingFlags kBf =
                 VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
@@ -835,8 +862,8 @@ struct NvnVulkanEngine {
         // 4. Bindless DescriptorPool & Set
         {
             VkDescriptorPoolSize sizes[2] = {
-                {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096u * 4u},
-                {VK_DESCRIPTOR_TYPE_SAMPLER, 256},
+                {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessTextures * 4u},
+                {VK_DESCRIPTOR_TYPE_SAMPLER, kMaxBindlessSamplers},
             };
             auto dpci = vk_init<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
             dpci.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
@@ -978,11 +1005,11 @@ struct NvnVulkanEngine {
             sci.maxLod = 16.0f;
             vkCreateSampler(dev, &sci, nullptr, &dummy_sampler);
 
-            std::vector<VkDescriptorImageInfo> img2d_infos(4096);
-            std::vector<VkDescriptorImageInfo> cube_infos(4096);
-            std::vector<VkDescriptorImageInfo> arr2d_infos(4096);
-            std::vector<VkDescriptorImageInfo> img3d_infos(4096);
-            for (u32 i = 0; i < 4096; ++i) {
+            std::vector<VkDescriptorImageInfo> img2d_infos(kMaxBindlessTextures);
+            std::vector<VkDescriptorImageInfo> cube_infos(kMaxBindlessTextures);
+            std::vector<VkDescriptorImageInfo> arr2d_infos(kMaxBindlessTextures);
+            std::vector<VkDescriptorImageInfo> img3d_infos(kMaxBindlessTextures);
+            for (u32 i = 0; i < kMaxBindlessTextures; ++i) {
                 img2d_infos[i] = {VK_NULL_HANDLE, dummy_img_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                 cube_infos[i] = {VK_NULL_HANDLE, dummy_cube_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                 arr2d_infos[i] = {VK_NULL_HANDLE, dummy_2darr_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -990,8 +1017,8 @@ struct NvnVulkanEngine {
                 bound_tex_views[i] = dummy_img_view;
                 bound_tex_binding[i] = 0;
             }
-            std::vector<VkDescriptorImageInfo> smp_infos(256);
-            for (u32 i = 0; i < 256; ++i) {
+            std::vector<VkDescriptorImageInfo> smp_infos(kMaxBindlessSamplers);
+            for (u32 i = 0; i < kMaxBindlessSamplers; ++i) {
                 smp_infos[i] = {dummy_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
                 bound_smp_slots[i] = dummy_sampler;
             }
@@ -1002,14 +1029,14 @@ struct NvnVulkanEngine {
                 writes[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 writes[k].dstSet = bindless_set;
                 writes[k].dstBinding = img_bindings[k];
-                writes[k].descriptorCount = 4096;
+                writes[k].descriptorCount = kMaxBindlessTextures;
                 writes[k].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
                 writes[k].pImageInfo = img_ptrs[k];
             }
             writes[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[4].dstSet = bindless_set;
             writes[4].dstBinding = 1;
-            writes[4].descriptorCount = 256;
+            writes[4].descriptorCount = kMaxBindlessSamplers;
             writes[4].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
             writes[4].pImageInfo = smp_infos.data();
             vkUpdateDescriptorSets(dev, 5, writes, 0, nullptr);
@@ -1058,6 +1085,11 @@ struct NvnVulkanEngine {
                 vkBindBufferMemory(dev, frame_slots[s].readback_buf, frame_slots[s].readback_mem, 0);
                 vkMapMemory(dev, frame_slots[s].readback_mem, 0, VK_WHOLE_SIZE, 0,
                             reinterpret_cast<void**>(&frame_slots[s].readback_mapped));
+
+                auto qpci = vk_init<VkQueryPoolCreateInfo>(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
+                qpci.queryType = VK_QUERY_TYPE_OCCLUSION;
+                qpci.queryCount = kMaxOcclusionQueries;
+                vkCreateQueryPool(dev, &qpci, nullptr, &frame_slots[s].query_pool);
             }
             cur_slot = 0u;
 
@@ -1106,6 +1138,7 @@ struct NvnVulkanEngine {
             if (fs.cmd_fence) vkDestroyFence(dev, fs.cmd_fence, nullptr);
             if (fs.present_fence) vkDestroyFence(dev, fs.present_fence, nullptr);
             if (fs.ubo_pool) vkDestroyDescriptorPool(dev, fs.ubo_pool, nullptr);
+            if (fs.query_pool) vkDestroyQueryPool(dev, fs.query_pool, nullptr);
             if (fs.readback_buf) vkDestroyBuffer(dev, fs.readback_buf, nullptr);
             if (fs.readback_mem) vkFreeMemory(dev, fs.readback_mem, nullptr);
             fs = FrameSlot{};
@@ -1186,7 +1219,35 @@ struct NvnVulkanEngine {
         t.backing->layout = new_l;
     }
 
+    // Sum occlusion query results. Only valid after the submission that recorded them has completed.
+    u64 sum_sample_queries(const FrameSlot& slot, u32 first, u32 count) {
+        u64 total = 0;
+        for (u32 q = first; q < first + count; ++q) {
+            u64 samples = 0;
+            if (vkGetQueryPoolResults(vk.device(), slot.query_pool, q, 1, sizeof(samples), &samples, sizeof(samples),
+                                      VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                total += samples;
+            }
+        }
+        return total;
+    }
+
+    static void warn_unsupported_counter(u32 type) {
+        static bool warned = false;
+        if (warned) return;
+        warned = true;
+        std::fprintf(stderr, "[b2_gfx] WARNING: unsupported NVN counter use (type=%u; only samples-passed after a reset "
+                             "in the same submission is emulated)\n", type);
+    }
+
+    // Write finished GPU->CPU results (counters and linear texture copies) to guest memory.
     void drain_slot_readbacks(FrameSlot& slot) {
+        for (const auto& pc : slot.pending_counters) {
+            // Only the value is written; the timestamp at +8 is not emulated.
+            const u64 value = pc.base + sum_sample_queries(slot, pc.first_query, pc.num_queries);
+            std::memcpy(g_mem_base + pc.dst_cpu_va, &value, sizeof(value));
+        }
+        slot.pending_counters.clear();
         if (slot.pending_readbacks.empty() || !slot.readback_mapped) return;
         for (const auto& rb : slot.pending_readbacks) {
             if (rb.dst_cpu_va < 0x10000ULL || rb.width == 0 || rb.height == 0) continue;
@@ -1276,46 +1337,24 @@ struct NvnVulkanEngine {
         return false;
     }
 
-    // Lazily back a large static vertex/index pool with a host-visible VkBuffer
-    VkBuffer get_or_sync_pool_vkbuf(NvnMemPool& p) {
-        VkDevice dev = vk.device();
-        if (p.vk_buf == VK_NULL_HANDLE) {
-            auto bci = vk_init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
-            bci.size = std::max<u64>(p.size, 256ULL);
-            bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-            bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-            vkCreateBuffer(dev, &bci, nullptr, &p.vk_buf);
-
-            VkMemoryRequirements req{};
-            vkGetBufferMemoryRequirements(dev, p.vk_buf, &req);
-            auto mai = vk_init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
-            mai.allocationSize = req.size;
-            mai.memoryTypeIndex = vk.find_memory_type(
-                req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            vkAllocateMemory(dev, &mai, nullptr, &p.vk_mem);
-            vkBindBufferMemory(dev, p.vk_buf, p.vk_mem, 0);
-            vkMapMemory(dev, p.vk_mem, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&p.vk_mapped));
-            if (p.cpu_va != 0 && p.vk_mapped) {
-                std::memcpy(p.vk_mapped, g_mem_base + p.cpu_va, static_cast<std::size_t>(p.size));
-                p.synced_frame = frame_count.load(std::memory_order_relaxed) + 1;
+    // Buffer over the pool's guest memory for large vertex / index data, or null if the driver cannot import it.
+    // Pools are CPU_UNCACHED (0x2) in this game: NVN then makes CPU writes visible to the GPU without any
+    // FlushMappedRange call, so a private copy of the pool would go stale as soon as a model is streamed in.
+    VkBuffer imported_pool_buffer(NvnMemPool& p) {
+        if (!p.import_tried && p.cpu_va != 0) {
+            p.import_tried = true;
+            if (!vk.import_host_buffer(g_mem_base + p.cpu_va, p.size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                       p.vk_buf, p.vk_mem)) {
+                std::fprintf(stderr, "[b2_gfx] Pool 0x%llx (%llu KiB): host memory import unavailable, copying vertex data per submit\n",
+                             static_cast<unsigned long long>(p.pool_va), static_cast<unsigned long long>(p.size >> 10));
             }
-            return p.vk_buf;
-        }
-        // Small dynamic pools (<= 16 MiB) re-sync once per frame; large static asset pools sync incrementally via FlushMappedRange!
-        const u64 cur_f = frame_count.load(std::memory_order_relaxed) + 1;
-        if (p.cpu_va != 0 && p.vk_mapped && p.synced_frame != cur_f && (p.size <= 16ULL * 1024ULL * 1024ULL || p.synced_frame == 0)) {
-            const auto t0 = SteadyClock::now();
-            std::memcpy(p.vk_mapped, g_mem_base + p.cpu_va, static_cast<std::size_t>(p.size));
-            prof_pool_sync_ms += std::chrono::duration<double, std::milli>(SteadyClock::now() - t0).count();
-            p.synced_frame = cur_f;
         }
         return p.vk_buf;
     }
 
     void destroy_texture_vk(NvnTexture& t) {
         VkDevice dev = vk.device();
-        for (u32 i = 0; i < 4096; ++i) {
+        for (u32 i = 0; i < kMaxBindlessTextures; ++i) {
             if (bound_tex_slots[i] == &t) {
                 const u32 old_b = bound_tex_binding[i];
                 bound_tex_slots[i] = nullptr;
@@ -1938,6 +1977,7 @@ struct NvnVulkanEngine {
                         : (key.poly_mode == 1) ? VK_POLYGON_MODE_LINE
                                                : VK_POLYGON_MODE_FILL;
         ras.lineWidth = 1.0f;
+        ras.depthClampEnable = key.depth_clamp ? VK_TRUE : VK_FALSE;
 
         auto mss = vk_init<VkPipelineMultisampleStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
         mss.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -2155,6 +2195,7 @@ struct NvnVulkanEngine {
         u32 stencil_cmask_f = 0xFF, stencil_cmask_b = 0xFF;
         float poly_off_factor = 0.0f, poly_off_units = 0.0f, poly_off_clamp = 0.0f;
         bool raster_discard = false;
+        bool depth_clamp = false;
 
         u32 cur_num_rts = 0;
         std::array<NvnTexture*, 8> cur_rts{};
@@ -2174,6 +2215,22 @@ struct NvnVulkanEngine {
             }
         };
 
+        // Samples-passed counter: queries [counter_first_query, query_next) are the segments since the last reset
+        // and, while counting_samples is set, query_next is open.
+        u32 query_next = 0;
+        u32 counter_first_query = 0;
+        u64 counter_base = 0;
+        bool counting_samples = false;
+        const VkQueryControlFlags query_flags = vk.has_precise_occlusion_query() ? VK_QUERY_CONTROL_PRECISE_BIT : 0u;
+        auto begin_sample_query = [&]() {
+            vkCmdResetQueryPool(frame_cmd, slot.query_pool, query_next, 1);
+            vkCmdBeginQuery(frame_cmd, slot.query_pool, query_next, query_flags);
+        };
+        auto end_sample_query = [&]() {
+            vkCmdEndQuery(frame_cmd, slot.query_pool, query_next);
+            ++query_next;
+        };
+
         auto is_active_rt = [&](const NvnTexture* t) -> bool {
             if (!t || !t->backing) return false;
             const VkImageBacking* bk = t->backing.get();
@@ -2186,6 +2243,7 @@ struct NvnVulkanEngine {
 
         auto flush_mid_submit = [&]() {
             end_rendering();
+            if (counting_samples) end_sample_query();
             vkEndCommandBuffer(frame_cmd);
             auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
             si.commandBufferCount = 1;
@@ -2196,10 +2254,14 @@ struct NvnVulkanEngine {
             }
             vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, UINT64_MAX);
             drain_slot_readbacks(slot);
+            if (counting_samples) counter_base += sum_sample_queries(slot, counter_first_query, query_next - counter_first_query);
+            query_next = 0;
+            counter_first_query = 0;
             vkResetFences(dev, 1, &frame_fence);
             vkResetDescriptorPool(dev, frame_ubo_pool, 0);
             vkResetCommandBuffer(frame_cmd, 0);
             vkBeginCommandBuffer(frame_cmd, &bi);
+            if (counting_samples) begin_sample_query();
             vkCmdBindDescriptorSets(frame_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
                                     2, 1, &bindless_set, 0, nullptr);
             ring_cursor = ring_slice_base;
@@ -2301,6 +2363,7 @@ struct NvnVulkanEngine {
                               : 2u;
                 pk.poly_mode = cur_poly.polygon_mode;
                 pk.blend_enables = cur_color.blend_enables;
+                pk.depth_clamp = depth_clamp ? 1u : 0u;
                 pk.color_masks = cur_cmask.masks;
                 pk.blends = cur_blends;
                 pk.num_attribs = cur_num_attribs;
@@ -2320,7 +2383,7 @@ struct NvnVulkanEngine {
                 for (u32 slot_i = 0; slot_i < 32; ++slot_i) {
                     const u64 h = sb.tex_handles[slot_i];
                     if (h == 0) continue;
-                    const u32 tid = static_cast<u32>(h & 0xFFFu);
+                    const u32 tid = handle_tex_slot(h);
                     NvnTexture* tex = bound_tex_slots[tid];
                     if (tex && tex->backing && !is_active_rt(tex) &&
                         tex->backing->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -2503,12 +2566,12 @@ struct NvnVulkanEngine {
                 u64 poff = 0;
                 if (b.gpu_addr && resolve_gpu_addr(b.gpu_addr, hptr, avail, &pool, &poff)) {
                     const u64 sz = (b.size > 0) ? std::min(b.size, avail) : std::min<u64>(avail, 65536ULL);
-                    if (sz <= 32ULL * 1024ULL || !pool) {
-                        vb = ring_buf;
-                        vboff = ring_upload_cached(b.gpu_addr, hptr, sz, 16ULL);
-                    } else {
-                        vb = get_or_sync_pool_vkbuf(*pool);
+                    const VkBuffer pool_buf = (sz > 32ULL * 1024ULL && pool) ? imported_pool_buffer(*pool) : VK_NULL_HANDLE;
+                    if (pool_buf != VK_NULL_HANDLE) {
+                        vb = pool_buf;
                         vboff = poff;
+                    } else {
+                        vboff = ring_upload_cached(b.gpu_addr, hptr, sz, 16ULL);
                     }
                 }
                 vkCmdBindVertexBuffers(frame_cmd, s, 1, &vb, &vboff);
@@ -2755,6 +2818,42 @@ struct NvnVulkanEngine {
                         raster_discard = (c.u0 != 0);
                         dyn_poly_dirty = true;
                         break;
+                    case CmdKind::SetDepthClamp:
+                        if (depth_clamp != (c.u0 != 0)) {
+                            depth_clamp = (c.u0 != 0);
+                            pipe_dirty = true;
+                        }
+                        break;
+                    case CmdKind::ResetCounter:
+                        if (c.u0 != kNvnCounterSamplesPassed) {
+                            warn_unsupported_counter(c.u0);
+                            break;
+                        }
+                        if (query_next + 1u >= kMaxOcclusionQueries) flush_mid_submit();
+                        end_rendering();
+                        if (counting_samples) end_sample_query();
+                        counting_samples = true;
+                        counter_base = 0;
+                        counter_first_query = query_next;
+                        begin_sample_query();
+                        break;
+                    case CmdKind::ReportCounter: {
+                        if (c.u0 != kNvnCounterSamplesPassed || !counting_samples) {
+                            warn_unsupported_counter(c.u0);
+                            break;
+                        }
+                        if (query_next + 1u >= kMaxOcclusionQueries) flush_mid_submit();
+                        end_rendering();
+                        end_sample_query();
+                        const u8* hptr = nullptr;
+                        u64 avail = 0;
+                        if (resolve_gpu_addr(c.a0, hptr, avail) && avail >= kNvnCounterReportSize) {
+                            slot.pending_counters.push_back({static_cast<u64>(hptr - g_mem_base), counter_base,
+                                                             counter_first_query, query_next - counter_first_query});
+                        }
+                        begin_sample_query();  // the counter keeps running until the next reset
+                        break;
+                    }
                     case CmdKind::ClearTexture: {
                         if (trace_this_frame) {
                             trace_out << "    ClearTexture(tex=0x" << std::hex << c.a0 << std::dec
@@ -2973,7 +3072,7 @@ struct NvnVulkanEngine {
                                               << " fs_tex=";
                                     for (u32 s = 0; s < 16; ++s) {
                                         if (fs_state.tex_handles[s]) {
-                                            NvnTexture* tx = bound_tex_slots[fs_state.tex_handles[s] & 0xFFFu];
+                                            NvnTexture* tx = bound_tex_slots[handle_tex_slot(fs_state.tex_handles[s])];
                                             if (tx) trace_out << "[" << s << ":0x" << std::hex << tx->tex_va << std::dec << "(" << tx->width << "x" << tx->height << " f" << tx->nvn_format << " t" << tx->target << ")]";
                                         }
                                     }
@@ -2995,11 +3094,12 @@ struct NvnVulkanEngine {
                             u64 ipoff = 0;
                             if (resolve_gpu_addr(c.a0, hptr, avail, &ipool, &ipoff)) {
                                 const u64 cpy = std::min(ib_bytes, avail);
-                                if (ib_bytes <= 32ULL * 1024ULL || !ipool) {
+                                const VkBuffer pool_buf = (ib_bytes > 32ULL * 1024ULL && ipool) ? imported_pool_buffer(*ipool) : VK_NULL_HANDLE;
+                                if (pool_buf != VK_NULL_HANDLE) {
+                                    vkCmdBindIndexBuffer(frame_cmd, pool_buf, ipoff, itype);
+                                } else {
                                     const u64 roff = ring_upload_cached(c.a0, hptr, cpy, 16ULL);
                                     vkCmdBindIndexBuffer(frame_cmd, ring_buf, roff, itype);
-                                } else {
-                                    vkCmdBindIndexBuffer(frame_cmd, get_or_sync_pool_vkbuf(*ipool), ipoff, itype);
                                 }
                                 vkCmdDrawIndexed(frame_cmd, c.u2, 1, 0, c.i[0], 0);
                                 draw_count.fetch_add(1, std::memory_order_relaxed);
@@ -3015,7 +3115,7 @@ struct NvnVulkanEngine {
                                                   << " af=" << (u32)cur_color.alpha_func << " fs_tex=";
                                         for (u32 s = 0; s < 16; ++s) {
                                             if (fs_state.tex_handles[s]) {
-                                                NvnTexture* tx = bound_tex_slots[fs_state.tex_handles[s] & 0xFFFu];
+                                                NvnTexture* tx = bound_tex_slots[handle_tex_slot(fs_state.tex_handles[s])];
                                                 if (tx) trace_out << "[" << s << ":0x" << std::hex << tx->tex_va << std::dec << "(" << tx->width << "x" << tx->height << "x" << tx->depth << " f" << tx->nvn_format << " t" << tx->target << ")]";
                                             }
                                         }
@@ -3031,6 +3131,7 @@ struct NvnVulkanEngine {
         }
 
         end_rendering();
+        if (counting_samples) end_sample_query();
         vkEndCommandBuffer(frame_cmd);
 
         auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
@@ -3041,6 +3142,8 @@ struct NvnVulkanEngine {
             std::fprintf(stderr, "[b2_gfx] ERROR: vkQueueSubmit failed: %d (ring_cursor=%llu, ubo_sets=%u)\n",
                          static_cast<int>(sr), static_cast<unsigned long long>(ring_cursor), ubo_sets_used);
         }
+        last_submit = {cur_slot, last_submit.serial + 1u};
+        slot.submit_serial = last_submit.serial;
         // Async GPU submit: DO NOT wait synchronously here — overlap RTX GPU with next frame's CPU!
         prof_ring_bytes += (ring_cursor > ring_slice_base) ? (ring_cursor - ring_slice_base) : 0ULL;
         prof_submit_ms += std::chrono::duration<double, std::milli>(SteadyClock::now() - t_sub_start).count();
@@ -3195,7 +3298,7 @@ struct NvnVulkanEngine {
             prof_flushes = 0;
             prof_draws_prev = cur_draws;
             prof_ring_bytes = 0;
-            prof_submit_ms = prof_wait_ms = prof_tex_ms = prof_desc_ms = prof_pool_sync_ms = prof_present_ms = prof_flush_ms = 0.0;
+            prof_submit_ms = prof_wait_ms = prof_tex_ms = prof_desc_ms = prof_present_ms = prof_flush_ms = 0.0;
         }
 
         if (cfg.max_frames != 0 && f >= cfg.max_frames) {
@@ -3288,8 +3391,11 @@ struct NvnVulkanEngine {
         const auto out_path = std::filesystem::path(dir) / fname;
         const bool swap_rb = (t.vk_format == VK_FORMAT_B8G8R8A8_UNORM || t.vk_format == VK_FORMAT_B8G8R8A8_SRGB);
 
+        // The ring is uncached for the CPU: copy it once instead of reading it byte by byte
+        const std::vector<u8> pixels(ring_mapped + roff, ring_mapped + roff + bytes);
+
         // Compute quick non-black pixel percentage for diagnostics
-        const u8* px = ring_mapped + roff;
+        const u8* px = pixels.data();
         u64 non_black = 0;
         const u64 total = static_cast<u64>(t.width) * t.height;
         for (u64 i = 0; i < total; ++i) {
@@ -3411,16 +3517,6 @@ void nvn_mp_flush_range(CpuContext& ctx) {
     const u64 pool_va = ctx.x[0];
     const u64 off = ctx.x[1];
     const u64 sz = ctx.x[2];
-    auto pit = g_eng.pools.find(pool_va);
-    if (pit != g_eng.pools.end()) {
-        auto& p = pit->second;
-        if (p.cpu_va != 0 && p.vk_mapped && off < p.size && sz > 0) {
-            const u64 cpy = std::min(sz, p.size - off);
-            std::memcpy(p.vk_mapped + off, g_mem_base + p.cpu_va + off, static_cast<std::size_t>(cpy));
-        } else {
-            p.synced_frame = 0;
-        }
-    }
     // Mark ONLY textures belonging to this flushed pool dirty (O(pool_textures) instead of O(all textures)!)
     auto ptit = g_eng.pool_textures.find(pool_va);
     if (ptit != g_eng.pool_textures.end()) {
@@ -3458,6 +3554,9 @@ void nvn_mp_invalidate_range(CpuContext& ctx) {
                 overlap = true;
                 break;
             }
+        }
+        for (const auto& pc : fs.pending_counters) {
+            if (pc.dst_cpu_va < req_end && pc.dst_cpu_va + NvnVulkanEngine::kNvnCounterReportSize > req_start) overlap = true;
         }
         if (overlap) {
             vkWaitForFences(g_eng.vk.device(), 1, &fs.cmd_fence, VK_TRUE, UINT64_MAX);
@@ -3727,7 +3826,11 @@ void nvn_smp_init(CpuContext& ctx) {
 void nvn_tex_pool_register(CpuContext& ctx) {
     std::lock_guard<std::mutex> lk(g_eng.mtx);
     if (!g_eng.ensure_init()) return;
-    const u32 slot = static_cast<u32>(ctx.x[1]) & 0xFFFu;
+    const u32 slot = static_cast<u32>(ctx.x[1]);
+    if (slot >= kMaxBindlessTextures) {
+        std::fprintf(stderr, "[b2_gfx] ERROR: texture ID %u is above the bindless limit (%u)\n", slot, kMaxBindlessTextures);
+        return;
+    }
     const u64 tex_va = ctx.x[2];
     const u64 view_va = ctx.x[3];
 
@@ -3775,7 +3878,11 @@ void nvn_tex_pool_register(CpuContext& ctx) {
 void nvn_smp_pool_register(CpuContext& ctx) {
     std::lock_guard<std::mutex> lk(g_eng.mtx);
     if (!g_eng.ensure_init()) return;
-    const u32 slot = static_cast<u32>(ctx.x[1]) & 0xFFu;
+    const u32 slot = static_cast<u32>(ctx.x[1]);
+    if (slot >= kMaxBindlessSamplers) {
+        std::fprintf(stderr, "[b2_gfx] ERROR: sampler ID %u is above the bindless limit (%u)\n", slot, kMaxBindlessSamplers);
+        return;
+    }
     const u64 smp_va = ctx.x[2];
 
     auto it = g_eng.samplers.find(smp_va);
@@ -3885,7 +3992,23 @@ void nvn_queue_finish(CpuContext&) {
     vkDeviceWaitIdle(g_eng.vk.device());
     for (auto& fs : g_eng.frame_slots) g_eng.drain_slot_readbacks(fs);
 }
-void nvn_sync_wait(CpuContext& ctx) { ctx.x[0] = 0; }  // ALREADY_SIGNALED
+void nvn_queue_fence_sync(CpuContext& ctx) {
+    std::lock_guard<std::mutex> lk(g_eng.mtx);
+    g_eng.syncs[ctx.x[1]] = g_eng.last_submit;
+}
+void nvn_sync_wait(CpuContext& ctx) {
+    std::lock_guard<std::mutex> lk(g_eng.mtx);
+    const auto it = g_eng.syncs.find(ctx.x[0]);
+    const u64 timeout_ns = ctx.x[1];
+    ctx.x[0] = 0;  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
+    if (!g_eng.initialized || it == g_eng.syncs.end()) return;
+    const auto& slot = g_eng.frame_slots[it->second.slot];
+    if (slot.submit_serial != it->second.serial) return;  // Slot reused since: submit_commands already waited for it
+    VkDevice dev = g_eng.vk.device();
+    if (vkGetFenceStatus(dev, slot.cmd_fence) == VK_SUCCESS) return;
+    const VkResult r = vkWaitForFences(dev, 1, &slot.cmd_fence, VK_TRUE, timeout_ns);
+    ctx.x[0] = (r == VK_SUCCESS) ? 1 : (r == VK_TIMEOUT) ? 2 : 3;  // CONDITION_SATISFIED : TIMEOUT_EXPIRED : FAILED
+}
 
 // ---- Inline POD State Object Builders ----
 void nvn_vas_set_defaults(CpuContext& ctx) { reinterpret_cast<PackedVertexAttrib*>(g_mem_base + ctx.x[0])->set_defaults(); }
@@ -4111,6 +4234,21 @@ void nvn_cb_set_rast_discard(CpuContext& ctx) {
     RecordedCmd c{}; c.kind = CmdKind::SetRasterizerDiscard; c.u0 = static_cast<u32>(ctx.x[1]);
     cb->list.cmds.push_back(c);
 }
+void nvn_cb_set_depth_clamp(CpuContext& ctx) {
+    auto* cb = g_eng.get_cmd_buf(ctx.x[0]);
+    RecordedCmd c{}; c.kind = CmdKind::SetDepthClamp; c.u0 = static_cast<u32>(ctx.x[1]) & 0xFFu;
+    cb->list.cmds.push_back(c);
+}
+void nvn_cb_reset_counter(CpuContext& ctx) {
+    auto* cb = g_eng.get_cmd_buf(ctx.x[0]);
+    RecordedCmd c{}; c.kind = CmdKind::ResetCounter; c.u0 = static_cast<u32>(ctx.x[1]);
+    cb->list.cmds.push_back(c);
+}
+void nvn_cb_report_counter(CpuContext& ctx) {
+    auto* cb = g_eng.get_cmd_buf(ctx.x[0]);
+    RecordedCmd c{}; c.kind = CmdKind::ReportCounter; c.u0 = static_cast<u32>(ctx.x[1]); c.a0 = ctx.x[2];
+    cb->list.cmds.push_back(c);
+}
 void nvn_cb_clear_tex(CpuContext& ctx) {
     auto* cb = g_eng.get_cmd_buf(ctx.x[0]);
     RecordedCmd c{}; c.kind = CmdKind::ClearTexture;
@@ -4278,6 +4416,7 @@ NvnHleFn nvn_resolve_proc(const std::string& name) {
         {"nvnQueueSubmitCommands", &nvn_queue_submit},
         {"nvnQueuePresentTexture", &nvn_queue_present},
         {"nvnQueueFinish", &nvn_queue_finish},
+        {"nvnQueueFenceSync", &nvn_queue_fence_sync},
         {"nvnSyncWait", &nvn_sync_wait},
 
         {"nvnVertexAttribStateSetDefaults", &nvn_vas_set_defaults},
@@ -4340,6 +4479,9 @@ NvnHleFn nvn_resolve_proc(const std::string& name) {
         {"nvnCommandBufferSetStencilValueMask", &nvn_cb_set_stencil_vmask},
         {"nvnCommandBufferSetPolygonOffsetClamp", &nvn_cb_set_poly_offset},
         {"nvnCommandBufferSetRasterizerDiscard", &nvn_cb_set_rast_discard},
+        {"nvnCommandBufferSetDepthClamp", &nvn_cb_set_depth_clamp},
+        {"nvnCommandBufferResetCounter", &nvn_cb_reset_counter},
+        {"nvnCommandBufferReportCounter", &nvn_cb_report_counter},
         {"nvnCommandBufferClearTexture", &nvn_cb_clear_tex},
         {"nvnCommandBufferClearColor", &nvn_cb_clear_color},
         {"nvnCommandBufferClearDepthStencil", &nvn_cb_clear_ds},

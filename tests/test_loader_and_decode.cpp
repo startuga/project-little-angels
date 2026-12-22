@@ -32,6 +32,25 @@ void test_lz4_literals_and_rle() {
     expect(dst.size() == 6 && std::string(dst.begin(), dst.end()) == "AAAAAA", "LZ4 RLE output should be AAAAAA");
 }
 
+// Encodings assembled with LLVM. In this group bit 23 selects the instruction: 4e21d820 is SCVTF, 4ea1d820 is FRECPE.
+void test_aarch64_simd_fp_misc_decode() {
+    static constexpr struct { b2::u32 raw; const char* mnemonic; } kCases[] = {
+        {0x4e218820u, "SIMD.FRINTN"}, {0x4e219820u, "SIMD.FRINTM"}, {0x4ea18820u, "SIMD.FRINTP"},
+        {0x4ea19820u, "SIMD.FRINTZ"}, {0x6e218820u, "SIMD.FRINTA"}, {0x6e219820u, "SIMD.FRINTX"},
+        {0x6ea19820u, "SIMD.FRINTI"}, {0x4e21a820u, "SIMD.FCVTNS"}, {0x4e21b820u, "SIMD.FCVTMS"},
+        {0x4ea1a820u, "SIMD.FCVTPS"}, {0x4ea1b820u, "SIMD.FCVTZS"}, {0x4e21c820u, "SIMD.FCVTAS"},
+        {0x6e21a820u, "SIMD.FCVTNU"}, {0x6e21b820u, "SIMD.FCVTMU"}, {0x6ea1a820u, "SIMD.FCVTPU"},
+        {0x6ea1b820u, "SIMD.FCVTZU"}, {0x6e21c820u, "SIMD.FCVTAU"}, {0x4e21d820u, "SIMD.SCVTF"},
+        {0x6e21d820u, "SIMD.UCVTF"},  {0x4ea1d820u, "SIMD.FRECPE"}, {0x6ea1d820u, "SIMD.FRSQRTE"},
+        {0x4ea1c820u, "SIMD.URECPE"}, {0x6ea1c820u, "SIMD.URSQRTE"}, {0x6ea1f820u, "SIMD.FSQRT"},
+    };
+    for (const auto& c : kCases) {
+        const auto d = b2::a64::decode_insn(c.raw, 0x1000);
+        expect(std::string(d.mnemonic) == c.mnemonic, (std::string("Decode ") + c.mnemonic + ", got " + d.mnemonic).c_str());
+        expect(d.rd == 0 && d.rn == 1 && d.elem_size == 2 && d.q, (std::string("Operands of ") + c.mnemonic).c_str());
+    }
+}
+
 void test_aarch64_core_decode() {
     // NOP: 0xD503201F
     auto d = b2::a64::decode_insn(0xD503201Fu, 0x1000);
@@ -190,12 +209,60 @@ void test_synthetic_jump_table_and_plt() {
            "Synthetic Jump Table exact targets");
 }
 
+// Number of cases recovered for one switch whose table (at 0x1000) holds 7 plausible entries, so a missed
+// bounds check gives 7 and a wrong one gives something else.
+std::size_t recovered_cases(const std::vector<b2::u32>& code) {
+    constexpr b2::u32 kCases = 0x40, kEntries = 7;
+    b2::NsoModule nso{};
+    nso.header.text = {0, 0x0, 0x100};
+    nso.header.rodata = {0, 0x1000, 0x100};
+    nso.header.data = {0, 0x2000, 0x100};
+    nso.image.assign(0x3000, 0);
+    auto put32 = [&](b2::u64 va, b2::u32 val) { std::memcpy(nso.image.data() + va, &val, 4); };
+    for (std::size_t i = 0; i < code.size(); ++i) put32(i * 4, code[i]);
+    for (b2::u32 i = 0; i < kEntries; ++i) {
+        put32(kCases + i * 4, 0xD65F03C0u);  // ret
+        put32(0x1000 + i * 4, kCases + i * 4 - 0x1000);
+    }
+    put32(0x1000 + kEntries * 4, 0x7FFFFFFFu);
+
+    b2::EhFrameInfo eh{};
+    eh.parsed = true;
+    eh.functions.push_back(b2::FunctionRange{0x0, 0x80, false, 0});
+    const auto prog = b2::analysis::analyze_program(nso, b2::Mod0Info{}, eh);
+    if (prog.functions.empty() || prog.functions[0].jump_tables.size() != 1) return 0;
+    return prog.functions[0].jump_tables[0].targets.size();
+}
+
+// A table cut short sends the missing cases to dispatch_indirect, which aborts the game (exit code 99).
+void test_jump_table_bounds() {
+    // cmp w9, #1 ; b.ls +8 ; nop ; mov w10, w9 ; cmp w9, #4 ; b.hi ; adrp x9 ; add ; ldrsw x10, [x9, x10] ; add ; br x9
+    // Same shape as 0x2a3420: the check uses the register the index was copied from, after an unrelated check.
+    expect(recovered_cases({0x7100053Fu, 0x54000049u, 0xD503201Fu, 0x2A0903EAu, 0x7100113Fu, 0x54000168u,
+                            0xB0000009u, 0x91000129u, 0xB8AA792Au, 0x8B090149u, 0xD61F0120u}) == 5,
+           "Jump table bound on the register the index was copied from");
+    // ret ; cmp w8, #3 ; b.hi -8 ; adrp x9 ; add ; ldrsw x8, [x9, x8] ; add ; br x8  (default block before the check)
+    expect(recovered_cases({0xD65F03C0u, 0x71000D1Fu, 0x54FFFFC8u, 0xB0000009u, 0x91000129u, 0xB8A87928u,
+                            0x8B090108u, 0xD61F0100u}) == 4,
+           "Jump table bound with a nearby backward default branch");
+    // cmp w9, #3 ; b.hi ; adrp x10 ; lsr x8, x9, #32 ; and x9, x9, #0xffffffff ; add ; ldrsw x9, [x10, x9] ; add ; br x9
+    expect(recovered_cases({0x71000D3Fu, 0x54000128u, 0xB000000Au, 0xD360FD28u, 0x92407D29u, 0x9100014Au,
+                            0xB8A97949u, 0x8B0A0129u, 0xD61F0120u}) == 4,
+           "Jump table bound across a 32 to 64-bit zero-extension");
+    // cmp w8, #1 ; b.hi ; ldr w8, [x0] ; adrp x9 ; add ; ldrsw x8, [x9, x8] ; add ; br x8  (index reloaded: unbounded)
+    expect(recovered_cases({0x7100051Fu, 0x54000128u, 0xB9400008u, 0xB0000009u, 0x91000129u, 0xB8A87928u,
+                            0x8B090108u, 0xD61F0100u}) == 7,
+           "Jump table ignores a check on an older value of the index");
+}
+
 }  // namespace
 
 int main() {
     test_lz4_literals_and_rle();
     test_aarch64_core_decode();
+    test_aarch64_simd_fp_misc_decode();
     test_synthetic_jump_table_and_plt();
+    test_jump_table_bounds();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All b2_tests passed.\n";

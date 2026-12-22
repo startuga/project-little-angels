@@ -5,12 +5,14 @@
 #include "runtime/memory.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 
 namespace b2::rt {
 
@@ -305,6 +307,10 @@ inline u64 cls64(u64 v) {
 // Atomic / Ordered & LL/SC Exclusives (ARMv8.0-A)
 // =============================================================================
 
+// LDAR/LDAXR and STLR/STLXR are RCsc on ARM: a load-acquire never passes an earlier store-release, not even to
+// another address. C++ acquire/release allows that, and so does x86 for a plain store, so both sides use seq_cst
+// (loads stay a plain MOV on x86; stores become XCHG).
+
 inline std::atomic_flag& pair_atomic_lock(u64 addr) {
     static std::atomic_flag locks[64] = {};
     return locks[(addr >> 4) & 63u];
@@ -313,19 +319,19 @@ inline std::atomic_flag& pair_atomic_lock(u64 addr) {
 template <typename T>
 inline T atomic_ldar(u64 addr) {
     std::atomic_ref<T> ref(*reinterpret_cast<T*>(g_mem_base + addr));
-    return ref.load(std::memory_order_acquire);
+    return ref.load(std::memory_order_seq_cst);
 }
 
 template <typename T>
 inline void atomic_stlr(u64 addr, T val) {
     std::atomic_ref<T> ref(*reinterpret_cast<T*>(g_mem_base + addr));
-    ref.store(val, std::memory_order_release);
+    ref.store(val, std::memory_order_seq_cst);
 }
 
 template <typename T>
 inline T atomic_ldxr(CpuContext& ctx, u64 addr, bool acquire) {
     std::atomic_ref<T> ref(*reinterpret_cast<T*>(g_mem_base + addr));
-    const T val = ref.load(acquire ? std::memory_order_acquire : std::memory_order_relaxed);
+    const T val = ref.load(acquire ? std::memory_order_seq_cst : std::memory_order_relaxed);
     ctx.excl_addr = addr;
     ctx.excl_val_lo = static_cast<u64>(val);
     ctx.excl_size = static_cast<u8>(sizeof(T));
@@ -342,7 +348,7 @@ inline u32 atomic_stxr(CpuContext& ctx, u64 addr, T val, bool release) {
     std::atomic_ref<T> ref(*reinterpret_cast<T*>(g_mem_base + addr));
     const bool ok = ref.compare_exchange_strong(
         expected, val,
-        release ? std::memory_order_acq_rel : std::memory_order_relaxed,
+        release ? std::memory_order_seq_cst : std::memory_order_relaxed,
         std::memory_order_relaxed);
     ctx.excl_size = 0;
     return ok ? 0u : 1u;
@@ -389,7 +395,7 @@ inline u32 atomic_stxp(CpuContext& ctx, u64 addr, bool sf64, u64 val_lo, u64 val
             ok = true;
         }
     }
-    lk.clear(std::memory_order_release);
+    lk.clear(std::memory_order_seq_cst);
     ctx.excl_size = 0;
     return ok ? 0u : 1u;
 }
@@ -444,6 +450,93 @@ inline F fmaxnm_arm(F a, F b) { return std::fmax(a, b); }
 
 template <typename F>
 inline F fminnm_arm(F a, F b) { return std::fmin(a, b); }
+
+// FRECPE / FRSQRTE return the 8-bit table estimates the architecture defines (ARM ARM: FPRecipEstimate,
+// FPRSqrtEstimate). Game code refines them with FRECPS / FRSQRTS, so the exact start value matters.
+// Input bit 8 (FRECPE) or bits 8:7 (FRSQRTE) hold the implicit leading one; the result's low 8 bits are the fraction.
+inline constexpr std::array<u8, 512> kRecipEstimate = [] {
+    std::array<u8, 512> t{};
+    for (u32 i = 256; i < 512; ++i) t[i] = static_cast<u8>(((1u << 19) / (i * 2 + 1) + 1) / 2);
+    return t;
+}();
+inline constexpr std::array<u8, 512> kRecipSqrtEstimate = [] {
+    std::array<u8, 512> t{};
+    for (u32 i = 128; i < 512; ++i) {
+        const u32 a = i < 256 ? i * 2 + 1 : ((i & ~1u) + 1) * 2;
+        u32 b = 512;
+        while (a * (b + 1) * (b + 1) < (1u << 28)) ++b;
+        t[i] = static_cast<u8>((b + 1) / 2);
+    }
+    return t;
+}();
+
+template <typename F>
+struct FpLayout {
+    using Bits = std::conditional_t<sizeof(F) == 4, u32, u64>;
+    static constexpr int kFracBits = std::numeric_limits<F>::digits - 1;
+    static constexpr int kBias = std::numeric_limits<F>::max_exponent - 1;
+    static constexpr Bits kSign = Bits(1) << (sizeof(F) * 8 - 1);
+    // Fraction left-aligned to 52 bits, as in the ARM pseudocode.
+    static u64 frac52(Bits raw) { return (u64(raw) << (52 - kFracBits)) & ((1ULL << 52) - 1); }
+    static int exponent(Bits raw) { return static_cast<int>((raw & ~kSign) >> kFracBits); }
+    static F make(Bits sign, int exp, u64 frac) {
+        return std::bit_cast<F>(static_cast<Bits>(sign | (Bits(exp) << kFracBits) | Bits(frac >> (52 - kFracBits))));
+    }
+};
+
+template <typename F>
+inline F frecpe_arm(F v) {
+    using L = FpLayout<F>;
+    if (std::isnan(v)) return v + v;
+    if (std::isinf(v)) return std::copysign(F(0), v);
+    const auto raw = std::bit_cast<typename L::Bits>(v);
+    int exp = L::exponent(raw);
+    u64 frac = L::frac52(raw);
+    if (exp == 0) {
+        if ((frac >> 50) == 0) return std::copysign(std::numeric_limits<F>::infinity(), v);  // Zero, or 1/v overflows
+        const int shift = (frac >> 51) ? 1 : 2;
+        exp = 1 - shift;
+        frac = (frac << shift) & ((1ULL << 52) - 1);
+    }
+    int rexp = 2 * L::kBias - 1 - exp;
+    u64 rfrac = u64(kRecipEstimate[256u | u32(frac >> 44)]) << 44;
+    if (rexp <= 0) {  // Subnormal result
+        rfrac = ((1ULL << 52) | rfrac) >> (1 - rexp);
+        rexp = 0;
+    }
+    return L::make(raw & L::kSign, rexp, rfrac);
+}
+
+template <typename F>
+inline F frsqrte_arm(F v) {
+    using L = FpLayout<F>;
+    if (std::isnan(v)) return v + v;
+    if (v == F(0)) return std::copysign(std::numeric_limits<F>::infinity(), v);
+    if (std::signbit(v)) return std::numeric_limits<F>::quiet_NaN();
+    if (std::isinf(v)) return F(0);
+    const auto raw = std::bit_cast<typename L::Bits>(v);
+    int exp = L::exponent(raw);
+    u64 frac = L::frac52(raw);
+    if (exp == 0) {
+        const int shift = std::countl_zero(frac) - 11;
+        exp = 1 - shift;
+        frac = (frac << shift) & ((1ULL << 52) - 1);
+    }
+    const u32 idx = (exp & 1) ? (128u | u32(frac >> 45)) : (256u | u32(frac >> 44));
+    return L::make(0, (3 * L::kBias - 1 - exp) / 2, u64(kRecipSqrtEstimate[idx]) << 44);
+}
+
+// Newton-Raphson steps: fused, and infinity * 0 counts as 0 so that an infinite estimate stays infinite.
+template <typename F>
+inline F frecps_arm(F a, F b) {
+    if ((std::isinf(a) && b == F(0)) || (a == F(0) && std::isinf(b))) return F(2);
+    return std::fma(-a, b, F(2));
+}
+template <typename F>
+inline F frsqrts_arm(F a, F b) {
+    if ((std::isinf(a) && b == F(0)) || (a == F(0) && std::isinf(b))) return F(1.5);
+    return std::fma(-a, b, F(3)) * F(0.5);
+}
 
 // Rounding modes: 0=toward zero (Z), 1=minus inf (M), 2=plus inf (P), 3=nearest even (N), 4=nearest away (A)
 inline double apply_fround(double x, u8 rmode) {
@@ -689,8 +782,8 @@ inline Vec128 simd_fp_bin(const Vec128& a, const Vec128& b, u8 esize, bool q, u8
                 case 3: o = x / y; break;
                 case 4: o = fmax_arm(x, y); break;
                 case 5: o = fmin_arm(x, y); break;
-                case 7: o = 2.0f - x * y; break;
-                case 8: o = (3.0f - x * y) * 0.5f; break;
+                case 7: o = frecps_arm(x, y); break;
+                case 8: o = frsqrts_arm(x, y); break;
             }
             r.set_f32(i, o);
         }
@@ -711,8 +804,8 @@ inline Vec128 simd_fp_bin(const Vec128& a, const Vec128& b, u8 esize, bool q, u8
                 case 3: o = x / y; break;
                 case 4: o = fmax_arm(x, y); break;
                 case 5: o = fmin_arm(x, y); break;
-                case 7: o = 2.0 - x * y; break;
-                case 8: o = (3.0 - x * y) * 0.5; break;
+                case 7: o = frecps_arm(x, y); break;
+                case 8: o = frsqrts_arm(x, y); break;
             }
             r.set_f64(i, o);
         }
@@ -764,7 +857,7 @@ inline Vec128 simd_fp_elem(const Vec128& acc, const Vec128& a, const Vec128& b, 
 }
 
 inline Vec128 simd_fp_unary(const Vec128& a, u8 esize, bool q, u8 mode) {
-    // mode: 0=FABS, 1=FNEG, 2=FSQRT, 3=SCVTF, 4=UCVTF
+    // mode: 0=FABS, 1=FNEG, 2=FSQRT, 3=SCVTF, 4=UCVTF, 5=FRECPE, 6=FRSQRTE
     Vec128 r{};
     if (esize == 2) {
         const unsigned n = q ? 4u : 2u;
@@ -775,6 +868,8 @@ inline Vec128 simd_fp_unary(const Vec128& a, u8 esize, bool q, u8 mode) {
                 case 2: r.set_f32(i, std::sqrt(a.f32_at(i))); break;
                 case 3: r.set_f32(i, static_cast<float>(a.i32_at(i))); break;
                 case 4: r.set_f32(i, static_cast<float>(a.u32_at(i))); break;
+                case 5: r.set_f32(i, frecpe_arm(a.f32_at(i))); break;
+                case 6: r.set_f32(i, frsqrte_arm(a.f32_at(i))); break;
             }
         }
     } else {
@@ -786,6 +881,8 @@ inline Vec128 simd_fp_unary(const Vec128& a, u8 esize, bool q, u8 mode) {
                 case 2: r.set_f64(i, std::sqrt(a.f64_at(i))); break;
                 case 3: r.set_f64(i, static_cast<double>(a.i64_at(i))); break;
                 case 4: r.set_f64(i, static_cast<double>(a.u64_at(i))); break;
+                case 5: r.set_f64(i, frecpe_arm(a.f64_at(i))); break;
+                case 6: r.set_f64(i, frsqrte_arm(a.f64_at(i))); break;
             }
         }
     }
