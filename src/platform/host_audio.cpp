@@ -99,4 +99,6 @@ int HostAudioOut::queued_bytes() const {
     return SDL_GetAudioStreamQueued(static_cast<SDL_AudioStream*>(stream_));
 }
 
+bool HostAudioOut::has_output() const { return stream_ != nullptr && !audio_config().muted; }
+
 }  // namespace b2::platform

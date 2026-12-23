@@ -262,18 +262,18 @@ void hle_hid_noop(CpuContext&) {}
 // =============================================================================
 
 struct GuestAudioOut {
-    std::mutex mtx;
+    std::mutex mtx;  // Guards everything here, the SDL stream included
     std::atomic<bool> started{false};
-    std::atomic<bool> pump_running{false};
+    bool pump_running = false;
     u64 event_va = 0;
     u32 sample_rate = 48000;
     u32 channels = 2;
     std::deque<u64> pending_bufs;
     std::deque<u64> released_bufs;
     b2::platform::HostAudioOut host;
-    std::atomic<u64> pcm_buffers_played{0};
-    std::atomic<u64> pcm_bytes_played{0};
-    std::atomic<u64> underruns{0};
+    u64 pcm_buffers_played = 0;
+    u64 underruns = 0;
+    std::chrono::steady_clock::time_point silent_until{};  // Without a sound output: when the last buffer would end
     u64 va = 0;
 };
 std::mutex g_aud_mtx;
@@ -297,6 +297,51 @@ void audio_out_signal_event(u64 event_va, bool signal) {
     }
 }
 
+// Plays the next guest buffer, if there is room for it, and returns how long to wait before the next try. It holds the
+// lock for the whole buffer: once CloseAudioOut returns, nothing here touches the SDL stream or the game's event.
+std::chrono::microseconds audio_out_pump(GuestAudioOut& ao) {
+    using namespace std::chrono_literals;
+    std::unique_lock<std::mutex> lk(ao.mtx);
+    if (!ao.started.load(std::memory_order_relaxed)) return 4ms;
+    const u32 bytes_per_sec = std::max(1u, ao.sample_rate * ao.channels * 2u);
+    // Keep ~45ms audio cushion in SDL3 stream for smooth, crackle-free playback
+    const int max_queued = static_cast<int>((bytes_per_sec * 45ULL) / 1000ULL);
+    const bool silent = !ao.host.has_output();
+    const int queued = silent ? 0 : ao.host.queued_bytes();
+    if (queued > max_queued || ao.pending_bufs.empty()) return 2ms;
+    // The game times its sound, and its videos, by these buffers: with nothing to play them, the clock gives the pace
+    const auto now = std::chrono::steady_clock::now();
+    if (silent && now < ao.silent_until) {
+        return std::min<std::chrono::microseconds>(std::chrono::ceil<std::chrono::microseconds>(ao.silent_until - now), 20ms);
+    }
+
+    const u64 buf_va = ao.pending_bufs.front();
+    ao.pending_bufs.pop_front();
+    const u64 data_ptr = mem_read<u64>(buf_va + 0x08);
+    const u64 data_sz = mem_read<u64>(buf_va + 0x18);
+    if (!silent && ao.pcm_buffers_played > 8 && queued == 0) ++ao.underruns;
+    bool report = false;
+    if (data_ptr >= 0x10000ULL && data_sz > 0 && data_ptr + data_sz <= g_mem_size) {
+        ao.host.submit_pcm_s16(g_mem_base + data_ptr, static_cast<std::size_t>(data_sz));
+        if (now - ao.silent_until > 50ms) ao.silent_until = now;  // A short delay is made up for, like the cushion does
+        ao.silent_until += std::chrono::microseconds(data_sz * 1000000ULL / bytes_per_sec);
+        ++ao.pcm_buffers_played;
+        report = ao.pcm_buffers_played == 1 || (ao.pcm_buffers_played % 100) == 0;
+    }
+    // The event mirrors "released_bufs is not empty", so both change under the same lock.
+    ao.released_bufs.push_back(buf_va);
+    audio_out_signal_event(ao.event_va, true);
+    if (report) {
+        const u64 va = ao.va, played = ao.pcm_buffers_played, underruns = ao.underruns;
+        const int now_queued = ao.host.queued_bytes();
+        lk.unlock();
+        hle_log("b2_audio", "out=0x%llx played=%llu sz=%llu queued=%dB underruns=%llu",
+                static_cast<unsigned long long>(va), static_cast<unsigned long long>(played),
+                static_cast<unsigned long long>(data_sz), now_queued, static_cast<unsigned long long>(underruns));
+    }
+    return 2ms;
+}
+
 void hle_aud_init_param(CpuContext& ctx) {
     if (ctx.x[0]) {
         mem_write<i32>(ctx.x[0] + 0, 48000);
@@ -305,7 +350,6 @@ void hle_aud_init_param(CpuContext& ctx) {
 }
 void hle_aud_open_default(CpuContext& ctx) {
     auto* ao = get_audio_out(ctx.x[0]);
-    ao->event_va = ctx.x[1];
     u32 rate = 48000;
     u32 ch = 2;
     if (ctx.x[2]) {
@@ -314,7 +358,9 @@ void hle_aud_open_default(CpuContext& ctx) {
         if (req_rate >= 8000 && req_rate <= 96000) rate = static_cast<u32>(req_rate);
         if (req_ch >= 1 && req_ch <= 6) ch = static_cast<u32>(req_ch);
     }
+    std::lock_guard<std::mutex> lk(ao->mtx);
     ao->va = ctx.x[0];
+    ao->event_va = ctx.x[1];
     ao->sample_rate = rate;
     ao->channels = ch;
     ao->host.open(rate, ch);
@@ -322,87 +368,45 @@ void hle_aud_open_default(CpuContext& ctx) {
                  static_cast<unsigned long long>(ctx.x[0]), static_cast<unsigned long long>(ctx.x[1]),
                  rate, ch);
     std::fflush(stderr);
-    if (!ao->pump_running.exchange(true)) {
-        std::thread([ao]() {
-            const u32 bytes_per_sec = std::max(1u, ao->sample_rate * ao->channels * 2u);
-            // Keep ~45ms audio cushion in SDL3 stream for smooth, crackle-free playback
-            const int max_queued = static_cast<int>((bytes_per_sec * 45ULL) / 1000ULL);
-            while (true) {
-                if (!ao->started.load(std::memory_order_relaxed)) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(4));
-                    continue;
-                }
-                const bool muted = b2::platform::audio_config().muted;
-                if (!muted && ao->host.queued_bytes() > max_queued) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                    continue;
-                }
-                u64 buf_va = 0;
-                {
-                    std::lock_guard<std::mutex> lk(ao->mtx);
-                    if (!ao->pending_bufs.empty()) {
-                        buf_va = ao->pending_bufs.front();
-                        ao->pending_bufs.pop_front();
-                    }
-                }
-                if (buf_va != 0) {
-                    const u64 data_ptr = mem_read<u64>(buf_va + 0x08);
-                    const u64 data_sz = mem_read<u64>(buf_va + 0x18);
-                    if (!muted && ao->pcm_buffers_played.load(std::memory_order_relaxed) > 8 && ao->host.queued_bytes() == 0) {
-                        ao->underruns.fetch_add(1, std::memory_order_relaxed);
-                    }
-                    if (data_ptr >= 0x10000ULL && data_sz > 0 && data_ptr + data_sz <= g_mem_size) {
-                        ao->host.submit_pcm_s16(g_mem_base + data_ptr, static_cast<std::size_t>(data_sz));
-                        const u64 played = ao->pcm_buffers_played.fetch_add(1, std::memory_order_relaxed) + 1;
-                        ao->pcm_bytes_played.fetch_add(data_sz, std::memory_order_relaxed);
-                        if (played == 1 || (played % 100) == 0) {
-                            std::fprintf(stderr, "[b2_audio] out=0x%llx played=%llu sz=%llu queued=%dB underruns=%llu\n",
-                                         static_cast<unsigned long long>(ao->va),
-                                         static_cast<unsigned long long>(played),
-                                         static_cast<unsigned long long>(data_sz),
-                                         ao->host.queued_bytes(),
-                                         static_cast<unsigned long long>(ao->underruns.load()));
-                        }
-                    }
-                    {
-                        // The event mirrors "released_bufs is not empty", so both change under the same lock.
-                        std::lock_guard<std::mutex> lk(ao->mtx);
-                        ao->released_bufs.push_back(buf_va);
-                        audio_out_signal_event(ao->event_va, true);
-                    }
-                    if (muted) {
-                        // Pace muted/headless mode accurately to real buffer duration (~5 ms)
-                        const u64 sleep_us = std::clamp<u64>((data_sz * 1000000ULL) / bytes_per_sec, 1000ULL, 20000ULL);
-                        std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
-                    } else {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                    }
-                } else {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                }
-            }
+    if (!ao->pump_running) {
+        ao->pump_running = true;
+        std::thread([ao] {
+            for (;;) std::this_thread::sleep_for(audio_out_pump(*ao));
         }).detach();
     }
     ctx.x[0] = 0;
 }
 void hle_aud_start(CpuContext& ctx) {
     auto* ao = get_audio_out(ctx.x[0]);
-    ao->started.store(true);
-    ao->host.set_started(true);
+    {
+        std::lock_guard<std::mutex> lk(ao->mtx);
+        ao->started.store(true);
+        ao->host.set_started(true);
+    }
     hle_log("nn::audio", "StartAudioOut(out=0x%llx)", static_cast<unsigned long long>(ctx.x[0]));
     ctx.x[0] = 0;
 }
 void hle_aud_stop(CpuContext& ctx) {
     auto* ao = get_audio_out(ctx.x[0]);
-    ao->started.store(false);
-    ao->host.set_started(false);
+    {
+        std::lock_guard<std::mutex> lk(ao->mtx);
+        ao->started.store(false);
+        ao->host.set_started(false);
+    }
     std::fprintf(stderr, "[b2_audio] StopAudioOut(out=0x%llx)\n", static_cast<unsigned long long>(ctx.x[0]));
     ctx.x[0] = 0;
 }
 void hle_aud_close(CpuContext& ctx) {
     auto* ao = get_audio_out(ctx.x[0]);
-    ao->started.store(false);
-    ao->host.close();
+    {
+        std::lock_guard<std::mutex> lk(ao->mtx);
+        ao->started.store(false);
+        ao->host.close();
+        ao->event_va = 0;  // The game may free its event and buffers now
+        ao->pending_bufs.clear();
+        ao->released_bufs.clear();
+        ao->silent_until = {};
+    }
     std::fprintf(stderr, "[b2_audio] CloseAudioOut(out=0x%llx)\n", static_cast<unsigned long long>(ctx.x[0]));
 }
 void hle_aud_get_state(CpuContext& ctx) { ctx.x[0] = get_audio_out(ctx.x[0])->started.load() ? 0 : 1; /* 0=Started,1=Stopped */ }
@@ -460,7 +464,10 @@ void hle_aud_set_vol(CpuContext& ctx) {
     const float vol = ctx.v[0].f32_at(0);
     hle_log("nn::audio", "SetAudioDeviceOutputVolume(vol=%.4f)", static_cast<double>(vol));
     std::lock_guard<std::mutex> lk(g_aud_mtx);
-    for (auto& [_, ao] : g_audio_outs) ao->host.set_volume(vol);
+    for (auto& [_, ao] : g_audio_outs) {
+        std::lock_guard<std::mutex> out_lk(ao->mtx);
+        ao->host.set_volume(vol);
+    }
 }
 
 // =============================================================================

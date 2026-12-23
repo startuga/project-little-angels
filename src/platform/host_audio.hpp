@@ -33,6 +33,9 @@ public:
     // Bytes currently queued inside SDL3 audio stream (0 if muted/unopened).
     int queued_bytes() const;
 
+    // False when muted or without a sound device: nothing takes the sound, so the caller has to keep the time.
+    bool has_output() const;
+
     u32 sample_rate() const { return sample_rate_; }
     u32 channels() const { return channels_; }
     bool is_open() const { return open_; }

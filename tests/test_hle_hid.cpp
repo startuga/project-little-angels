@@ -1,8 +1,13 @@
 #include "hle/hle_registry.hpp"
+#include "platform/host_audio.hpp"
 #include "runtime/memory.hpp"
 
+#include <SDL3/SDL.h>
+
 #include <algorithm>
+#include <chrono>
 #include <iostream>
+#include <thread>
 #include <vector>
 
 using b2::rt::CpuContext;
@@ -22,7 +27,7 @@ void expect(bool ok, const char* what) {
 
 constexpr u64 kState = 0x1000, kHandle = 0x2000;
 constexpr u8 kGarbage = 0x45;  // positive as an i32 (like the leftovers seen in the game's stack) and with bit 0 set
-std::vector<u8> g_mem(0x4000);
+std::vector<u8> g_mem(0x20000);
 
 u32 call_on_garbage(const char* symbol, u64 arg1) {
     std::fill(g_mem.begin(), g_mem.end(), kGarbage);
@@ -48,6 +53,72 @@ void test_motion_sensor_disconnected() {
     expect(g_mem[kState + 0x60] == kGarbage, "nothing is written past the sensor state");
 }
 
+u64 audio(const char* symbol, u64 arg1 = 0, u64 arg2 = 0) {
+    CpuContext ctx{};
+    ctx.x[0] = 0x3000;
+    ctx.x[1] = arg1;
+    ctx.x[2] = arg2;
+    b2::hle::find_import(symbol)(ctx);
+    return ctx.x[0];
+}
+
+constexpr const char* kOpen = "_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutEPNS_2os11SystemEventERKNS0_17AudioOutParameterE";
+constexpr const char* kStart = "_ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE";
+constexpr const char* kAppend = "_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE";
+constexpr const char* kReleased = "_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE";
+constexpr const char* kClose = "_ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE";
+
+// Once CloseAudioOut returns, the game may free its buffers: a sound opened later must not hand them back.
+void test_closed_audio_forgets_its_buffers(bool muted) {
+    b2::platform::audio_config().muted = muted;
+    std::fill(g_mem.begin(), g_mem.end(), u8{0});
+    for (int round = 0; round < 5; ++round) {
+        audio(kOpen);
+        expect(audio(kReleased) == 0, "a new sound output starts with no buffers");
+        for (u64 buf = 0x3100; buf < 0x3300; buf += 0x40) {
+            b2::rt::mem_write<u64>(buf + 0x08, 0x10000);
+            b2::rt::mem_write<u64>(buf + 0x18, 1024);
+            audio(kAppend, buf);
+        }
+        audio(kStart);
+        u64 first = 0;
+        for (int i = 0; i < 1000 && first == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            first = audio(kReleased);
+        }
+        expect(first == 0x3100, "the first buffer comes back after playing");
+        std::this_thread::sleep_for(std::chrono::milliseconds(3 * round));
+        audio(kClose);
+        expect(audio(kReleased) == 0, "a closed sound output has no buffers");
+    }
+    b2::platform::audio_config().muted = true;
+}
+
+// The game's sound and videos follow the pace of the buffers, which must stay right when nothing plays them.
+void test_silent_audio_keeps_time(bool muted, const char* what) {
+    using Clock = std::chrono::steady_clock;
+    b2::platform::audio_config().muted = muted;
+    std::fill(g_mem.begin(), g_mem.end(), u8{0});
+    audio(kOpen);
+    for (u64 buf = 0x3100; buf < 0x3200; buf += 0x40) {
+        b2::rt::mem_write<u64>(buf + 0x08, 0x10000);
+        b2::rt::mem_write<u64>(buf + 0x18, 19200);  // 100 ms at 48 kHz stereo
+        audio(kAppend, buf);
+    }
+    audio(kStart);
+    const auto start = Clock::now();
+    int released = 0;
+    while (released < 4 && Clock::now() - start < std::chrono::seconds(5)) {
+        if (audio(kReleased) != 0) ++released;
+        else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto took = Clock::now() - start;
+    audio(kClose);
+    expect(released == 4, "every buffer comes back");
+    expect(took >= std::chrono::milliseconds(290) && took < std::chrono::seconds(2), what);  // The first is taken at once
+    b2::platform::audio_config().muted = true;
+}
+
 }  // namespace
 
 int main() {
@@ -57,6 +128,12 @@ int main() {
 
     test_no_phantom_touch();
     test_motion_sensor_disconnected();
+    SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+    test_closed_audio_forgets_its_buffers(true);
+    test_closed_audio_forgets_its_buffers(false);
+    test_silent_audio_keeps_time(true, "muted sound keeps the right pace");
+    SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "no such driver");
+    test_silent_audio_keeps_time(false, "sound keeps the right pace without a sound device");
 
     if (g_failures == 0) {
         std::cout << "[PASS] All b2_hid_tests passed.\n";
