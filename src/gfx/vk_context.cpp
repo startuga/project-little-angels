@@ -1,5 +1,6 @@
 #include "gfx/vk_context.hpp"
 
+#include "gfx/gpu_caps.hpp"
 #include "platform/host_input.hpp"
 
 #include <SDL3/SDL.h>
@@ -49,7 +50,7 @@ bool has_layer(const std::vector<VkLayerProperties>& layers, const char* name) {
 VkContext::~VkContext() { shutdown(); }
 
 bool VkContext::create_window(std::string& err) {
-    // Shown only once it is in place and in the right mode, so that it does not jump around the screen
+    // Hidden until it is in place, in the right mode and with a graphics card that can draw in it
     window_ = SDL_CreateWindow(cfg_.title.c_str(), static_cast<int>(cfg_.width), static_cast<int>(cfg_.height),
                                SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN);
     if (!window_) {
@@ -66,7 +67,6 @@ bool VkContext::create_window(std::string& err) {
         SDL_free(displays);
     }
     set_window_mode(cfg_.window_mode);
-    SDL_ShowWindow(window_);
     return true;
 }
 
@@ -113,8 +113,8 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
     headless_ = cfg.headless;
     validation_enabled_ = cfg.enable_validation;
 
-    if (volkInitialize() != VK_SUCCESS) {
-        err = "volkInitialize() failed — no Vulkan ICD/loader found on host";
+    if (volkInitialize() != VK_SUCCESS) {  // There is no vulkan-1.dll, which comes with the drivers
+        err = no_gpu_message({});
         return false;
     }
 
@@ -175,8 +175,9 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
     ici.enabledExtensionCount = static_cast<u32>(inst_exts.size());
     ici.ppEnabledExtensionNames = inst_exts.data();
 
-    if (vkCreateInstance(&ici, nullptr, &instance_) != VK_SUCCESS) {
-        err = "vkCreateInstance(Vulkan 1.3) failed";
+    if (const VkResult r = vkCreateInstance(&ici, nullptr, &instance_); r != VK_SUCCESS) {
+        instance_ = VK_NULL_HANDLE;
+        err = no_vulkan_message(r);
         return false;
     }
     volkLoadInstanceOnly(instance_);
@@ -199,57 +200,7 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
         }
     }
 
-    // Pick best Vulkan 1.3 discrete GPU
-    u32 gpu_cnt = 0;
-    vkEnumeratePhysicalDevices(instance_, &gpu_cnt, nullptr);
-    if (gpu_cnt == 0) {
-        err = "No Vulkan physical devices found";
-        return false;
-    }
-    std::vector<VkPhysicalDevice> gpus(gpu_cnt);
-    vkEnumeratePhysicalDevices(instance_, &gpu_cnt, gpus.data());
-
-    int best_score = -1;
-    for (VkPhysicalDevice gpu : gpus) {
-        VkPhysicalDeviceProperties props{};
-        vkGetPhysicalDeviceProperties(gpu, &props);
-        if (props.apiVersion < VK_API_VERSION_1_3) continue;
-
-        u32 qf_cnt = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &qf_cnt, nullptr);
-        std::vector<VkQueueFamilyProperties> qfs(qf_cnt);
-        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &qf_cnt, qfs.data());
-
-        int found_qf = -1;
-        for (u32 i = 0; i < qf_cnt; ++i) {
-            if (!(qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
-            if (!headless_) {
-                VkBool32 present = VK_FALSE;
-                vkGetPhysicalDeviceSurfaceSupportKHR(gpu, i, surface_, &present);
-                if (!present) continue;
-            }
-            found_qf = static_cast<int>(i);
-            break;
-        }
-        if (found_qf < 0) continue;
-
-        int score = 10;
-        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score += 1000;
-        else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score += 100;
-        if (score > best_score) {
-            best_score = score;
-            phys_dev_ = gpu;
-            gfx_queue_family_ = static_cast<u32>(found_qf);
-            device_name_ = props.deviceName;
-        }
-    }
-
-    if (phys_dev_ == VK_NULL_HANDLE) {
-        err = "No suitable Vulkan 1.3 graphics GPU found";
-        return false;
-    }
-
-    vkGetPhysicalDeviceMemoryProperties(phys_dev_, &mem_props_);
+    if (!pick_gpu(err)) return false;
 
     u32 dev_ext_cnt = 0;
     vkEnumerateDeviceExtensionProperties(phys_dev_, nullptr, &dev_ext_cnt, nullptr);
@@ -258,18 +209,6 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
 
     std::vector<const char*> enabled_dev_exts;
     if (!headless_) enabled_dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-    if (has_extension(dev_exts, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
-        enabled_dev_exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
-        has_eds3_ = true;
-    }
-    if (has_extension(dev_exts, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME)) {
-        enabled_dev_exts.push_back(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
-        has_vids_ = true;
-    }
-    if (has_extension(dev_exts, VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME)) {
-        enabled_dev_exts.push_back(VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME);
-        has_cwe_ = true;
-    }
     if (has_extension(dev_exts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
         enabled_dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
         auto host_props = vk_init<VkPhysicalDeviceExternalMemoryHostPropertiesEXT>(
@@ -300,72 +239,16 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
     }
 
     auto feats2 = vk_init<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
-    feats2.features.independentBlend = VK_TRUE;
-    feats2.features.samplerAnisotropy = VK_TRUE;
-    feats2.features.depthClamp = VK_TRUE;
-    feats2.features.depthBounds = VK_TRUE;
-    feats2.features.fillModeNonSolid = VK_TRUE;
-    feats2.features.multiViewport = VK_TRUE;
-    feats2.features.textureCompressionBC = VK_TRUE;
-    feats2.features.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
-    feats2.features.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
-    feats2.features.shaderUniformBufferArrayDynamicIndexing = VK_TRUE;
-    feats2.features.shaderInt64 = VK_TRUE;
-    feats2.features.dualSrcBlend = VK_TRUE;
-    feats2.features.fragmentStoresAndAtomics = VK_TRUE;
-    VkPhysicalDeviceFeatures supported{};
-    vkGetPhysicalDeviceFeatures(phys_dev_, &supported);
-    has_precise_occlusion_ = (supported.occlusionQueryPrecise == VK_TRUE);
-    feats2.features.occlusionQueryPrecise = supported.occlusionQueryPrecise;
-
-    auto vk12 = vk_init<VkPhysicalDeviceVulkan12Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
-    vk12.descriptorIndexing = VK_TRUE;
-    vk12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
-    vk12.descriptorBindingPartiallyBound = VK_TRUE;
-    vk12.descriptorBindingVariableDescriptorCount = VK_TRUE;
-    vk12.runtimeDescriptorArray = VK_TRUE;
-    vk12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
-    vk12.bufferDeviceAddress = VK_TRUE;
-    vk12.timelineSemaphore = VK_TRUE;
-    vk12.scalarBlockLayout = VK_TRUE;
-    vk12.samplerMirrorClampToEdge = VK_TRUE;
-
-    auto vk13 = vk_init<VkPhysicalDeviceVulkan13Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
-    vk13.dynamicRendering = VK_TRUE;
-    vk13.synchronization2 = VK_TRUE;
-    vk13.shaderDemoteToHelperInvocation = VK_TRUE;
-    vk13.maintenance4 = VK_TRUE;
-
+    feats2.features = features_;
+    auto vk12 = enabled_features12();
+    auto vk13 = enabled_features13();
     feats2.pNext = &vk12;
     vk12.pNext = &vk13;
-    void** tail = &vk13.pNext;
-
-    auto eds3 = vk_init<VkPhysicalDeviceExtendedDynamicState3FeaturesEXT>(
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT);
-    if (has_eds3_) {
-        eds3.extendedDynamicState3PolygonMode = VK_TRUE;
-        eds3.extendedDynamicState3ColorBlendEnable = VK_TRUE;
-        eds3.extendedDynamicState3ColorBlendEquation = VK_TRUE;
-        eds3.extendedDynamicState3ColorWriteMask = VK_TRUE;
-        eds3.extendedDynamicState3DepthClampEnable = VK_TRUE;
-        *tail = &eds3;
-        tail = &eds3.pNext;
-    }
-
-    auto vids = vk_init<VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT>(
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT);
-    if (has_vids_) {
-        vids.vertexInputDynamicState = VK_TRUE;
-        *tail = &vids;
-        tail = &vids.pNext;
-    }
-
     auto pipeline_lib = vk_init<VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>(
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT);
     if (has_pipeline_library_) {
         pipeline_lib.graphicsPipelineLibrary = VK_TRUE;
-        *tail = &pipeline_lib;
-        tail = &pipeline_lib.pNext;
+        vk13.pNext = &pipeline_lib;
     }
 
     const float q_prio = 1.0f;
@@ -381,8 +264,9 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
     dci.enabledExtensionCount = static_cast<u32>(enabled_dev_exts.size());
     dci.ppEnabledExtensionNames = enabled_dev_exts.data();
 
-    if (vkCreateDevice(phys_dev_, &dci, nullptr, &device_) != VK_SUCCESS) {
-        err = "vkCreateDevice(Vulkan 1.3) failed";
+    if (const VkResult r = vkCreateDevice(phys_dev_, &dci, nullptr, &device_); r != VK_SUCCESS) {
+        device_ = VK_NULL_HANDLE;
+        err = driver_error("vkCreateDevice", r);
         return false;
     }
     volkLoadDevice(device_);
@@ -391,22 +275,65 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
     auto cpci = vk_init<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     cpci.queueFamilyIndex = gfx_queue_family_;
-    if (vkCreateCommandPool(device_, &cpci, nullptr, &cmd_pool_) != VK_SUCCESS) {
-        err = "vkCreateCommandPool failed";
+    if (const VkResult r = vkCreateCommandPool(device_, &cpci, nullptr, &cmd_pool_); r != VK_SUCCESS) {
+        err = driver_error("vkCreateCommandPool", r);
         return false;
     }
 
     if (!headless_) {
+        SDL_ShowWindow(window_);
         if (!create_swapchain(cfg.width, cfg.height, err)) return false;
     }
     b2::platform::input_init(window_);
 
-    std::fprintf(stderr,
-                 "[b2_gfx] Vulkan 1.3 ready on \"%s\" (headless=%d, EDS3=%d, VIDS=%d, swapchain=%ux%u)\n",
-                 device_name_.c_str(), headless_ ? 1 : 0, has_eds3_ ? 1 : 0, has_vids_ ? 1 : 0,
+    std::fprintf(stderr, "[b2_gfx] Vulkan ready (headless=%d, pipeline library=%d, host memory import=%d, swapchain=%ux%u)\n",
+                 headless_ ? 1 : 0, has_pipeline_library_ ? 1 : 0, host_import_align_ ? 1 : 0,
                  swapchain_extent_.width, swapchain_extent_.height);
     std::fflush(stderr);
     return true;
+}
+
+// Picks the graphics card, and tells the player what is wrong when none can run the game.
+bool VkContext::pick_gpu(std::string& err) {
+    const std::vector<GpuCaps> all = query_gpus(instance_, [&](VkPhysicalDevice gpu, u32 family) {
+        VkBool32 present = headless_ ? VK_TRUE : VK_FALSE;
+        if (!headless_) vkGetPhysicalDeviceSurfaceSupportKHR(gpu, family, surface_, &present);
+        return present == VK_TRUE;
+    });
+    int best_score = -1;
+    for (const GpuCaps& caps : all) {
+        const std::string problem = gpu_problem(caps);
+        std::fprintf(stderr, "[b2_gfx] Graphics card \"%s\", Vulkan %u.%u.%u, %s %s%s%s\n", caps.props.deviceName,
+                     VK_API_VERSION_MAJOR(caps.props.apiVersion), VK_API_VERSION_MINOR(caps.props.apiVersion),
+                     VK_API_VERSION_PATCH(caps.props.apiVersion), caps.props12.driverName, caps.props12.driverInfo,
+                     problem.empty() ? "" : ": not used, ", problem.c_str());
+        if (!problem.empty() || gpu_score(caps) <= best_score) continue;
+        best_score = gpu_score(caps);
+        phys_dev_ = caps.device;
+        gfx_queue_family_ = caps.queue_family;
+        device_name_ = caps.props.deviceName;
+        features_ = enabled_features(caps);
+        limits_ = caps.props.limits;
+    }
+    if (phys_dev_ == VK_NULL_HANDLE) {
+        err = no_gpu_message(all);
+        return false;
+    }
+    if (all.size() > 1) std::fprintf(stderr, "[b2_gfx] Using \"%s\"\n", device_name_.c_str());
+    vkGetPhysicalDeviceMemoryProperties(phys_dev_, &mem_props_);
+    return true;
+}
+
+bool VkContext::image_format_has(VkFormat format, VkFormatFeatureFlags needed) const {
+    VkFormatProperties props{};
+    vkGetPhysicalDeviceFormatProperties(phys_dev_, format, &props);
+    return (props.optimalTilingFeatures & needed) == needed;
+}
+
+void VkContext::show_error(const std::string& message) const {
+    std::fprintf(stderr, "[b2_gfx] ERROR: %s\n", message.c_str());
+    std::fflush(stderr);
+    if (!headless_) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Bayonetta 2", message.c_str(), nullptr);
 }
 
 bool VkContext::create_swapchain(u32 w, u32 h, std::string& err) {
@@ -418,14 +345,18 @@ bool VkContext::create_swapchain(u32 w, u32 h, std::string& err) {
     std::vector<VkSurfaceFormatKHR> fmts(fmt_cnt);
     vkGetPhysicalDeviceSurfaceFormatsKHR(phys_dev_, surface_, &fmt_cnt, fmts.data());
 
-    VkSurfaceFormatKHR chosen = fmts[0];
-    for (const auto& f : fmts) {
-        if (f.format == VK_FORMAT_B8G8R8A8_UNORM && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-            chosen = f;
-            break;
+    // Not an sRGB format: the image of the game is already encoded for the screen
+    const VkSurfaceFormatKHR* chosen = nullptr;
+    for (const VkFormat wanted : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM}) {
+        for (const auto& f : fmts) {
+            if (!chosen && f.format == wanted && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) chosen = &f;
         }
     }
-    swapchain_format_ = chosen.format;
+    if (!chosen) {
+        err = "The graphics card \"" + device_name_ + "\" has no way to show the image of the game in a window.";
+        return false;
+    }
+    swapchain_format_ = chosen->format;
 
     if (caps.currentExtent.width != 0xFFFFFFFFu) {
         swapchain_extent_ = caps.currentExtent;
@@ -453,19 +384,20 @@ bool VkContext::create_swapchain(u32 w, u32 h, std::string& err) {
     auto sci = vk_init<VkSwapchainCreateInfoKHR>(VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
     sci.surface = surface_;
     sci.minImageCount = img_count;
-    sci.imageFormat = chosen.format;
-    sci.imageColorSpace = chosen.colorSpace;
+    sci.imageFormat = chosen->format;
+    sci.imageColorSpace = chosen->colorSpace;
     sci.imageExtent = swapchain_extent_;
     sci.imageArrayLayers = 1;
-    sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform = caps.currentTransform;
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     sci.presentMode = chosen_present_mode;
     sci.clipped = VK_TRUE;
 
-    if (vkCreateSwapchainKHR(device_, &sci, nullptr, &swapchain_) != VK_SUCCESS) {
-        err = "vkCreateSwapchainKHR failed";
+    if (const VkResult r = vkCreateSwapchainKHR(device_, &sci, nullptr, &swapchain_); r != VK_SUCCESS) {
+        swapchain_ = VK_NULL_HANDLE;
+        err = driver_error("vkCreateSwapchainKHR", r);
         return false;
     }
 
@@ -574,13 +506,12 @@ bool VkContext::poll_events() {
     return true;
 }
 
-u32 VkContext::find_memory_type(u32 type_bits, VkMemoryPropertyFlags props) const {
+u32 VkContext::find_memory_type(u32 type_bits, VkMemoryPropertyFlags props, VkMemoryPropertyFlags without) const {
     for (u32 i = 0; i < mem_props_.memoryTypeCount; ++i) {
-        if ((type_bits & (1u << i)) && (mem_props_.memoryTypes[i].propertyFlags & props) == props) {
-            return i;
-        }
+        const VkMemoryPropertyFlags flags = mem_props_.memoryTypes[i].propertyFlags;
+        if ((type_bits & (1u << i)) && (flags & props) == props && (flags & without) == 0) return i;
     }
-    return 0;
+    return UINT32_MAX;
 }
 
 bool VkContext::import_host_buffer(void* ptr, VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer& buf, VkDeviceMemory& mem) const {
@@ -610,7 +541,6 @@ bool VkContext::import_host_buffer(void* ptr, VkDeviceSize size, VkBufferUsageFl
     constexpr VkMemoryPropertyFlags kCoherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const u32 type_bits = req.memoryTypeBits & ptr_props.memoryTypeBits;
     const u32 type = find_memory_type(type_bits, kCoherent);
-    const bool type_ok = (type_bits & (1u << type)) && (mem_props_.memoryTypes[type].propertyFlags & kCoherent) == kCoherent;
 
     auto import = vk_init<VkImportMemoryHostPointerInfoEXT>(VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
     import.handleType = kHandleType;
@@ -619,7 +549,7 @@ bool VkContext::import_host_buffer(void* ptr, VkDeviceSize size, VkBufferUsageFl
     mai.pNext = &import;
     mai.allocationSize = size;
     mai.memoryTypeIndex = type;
-    if (type_ok && req.size <= size && vkAllocateMemory(device_, &mai, nullptr, &mem) == VK_SUCCESS) {
+    if (type != UINT32_MAX && req.size <= size && vkAllocateMemory(device_, &mai, nullptr, &mem) == VK_SUCCESS) {
         if (vkBindBufferMemory(device_, buf, mem, 0) == VK_SUCCESS) return true;
         vkFreeMemory(device_, mem, nullptr);
     }

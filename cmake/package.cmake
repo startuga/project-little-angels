@@ -68,7 +68,8 @@ Afterwards the same program starts the game and changes its options. There is a
 copy of it in the folder of the game.
 
 Needed: 64-bit Windows 10 or 11, a processor with FMA3 (Intel Core since 2013,
-AMD since 2012), a graphics card with Vulkan 1.3 and 16 GB of free space.
+AMD since 2012), a graphics card with Vulkan 1.3 and its newest driver, and
+16 GB of free space.
 
 This folder can be deleted after the installation.
 ")

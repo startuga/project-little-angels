@@ -76,7 +76,11 @@ ImageMemory::Allocation ImageMemory::allocate(const VkContext& vk, const VkMemor
         }
     }
     mai.allocationSize = req.size;
-    if (vkAllocateMemory(vk.device(), &mai, nullptr, &a.memory) != VK_SUCCESS) a.memory = VK_NULL_HANDLE;
+    if (vkAllocateMemory(vk.device(), &mai, nullptr, &a.memory) == VK_SUCCESS) return a;
+    // The memory of the graphics card is full: the PC's own memory also works, only slower
+    a.memory = VK_NULL_HANDLE;
+    mai.memoryTypeIndex = vk.find_memory_type(req.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mai.memoryTypeIndex != UINT32_MAX && vkAllocateMemory(vk.device(), &mai, nullptr, &a.memory) != VK_SUCCESS) a.memory = VK_NULL_HANDLE;
     return a;
 }
 

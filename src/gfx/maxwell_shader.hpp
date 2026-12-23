@@ -35,7 +35,6 @@ struct CompiledShader {
     u32 num_insns = 0;
     u32 num_unsupported = 0;
     std::vector<u64> unsupported_insns;
-    std::string info;
 };
 
 // Parse NVN 0x98761234 control header + Maxwell 80-byte SPH + SM_50/52 SASS bytecode -> SPIR-V 1.5!

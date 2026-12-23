@@ -1,5 +1,6 @@
 #include "gfx/nvn_vulkan.hpp"
 
+#include "gfx/gpu_caps.hpp"
 #include "gfx/image_memory.hpp"
 #include "gfx/maxwell_shader.hpp"
 #include "gfx/nvn_types.hpp"
@@ -604,7 +605,7 @@ struct NvnVulkanEngine {
     u32 device_init_tid = 0;
 
     // Descriptor & pipeline layouts
-    VkDescriptorSetLayout ubo_set_layout = VK_NULL_HANDLE;      // bindings 2..16 (15 UBOs)
+    std::array<VkDescriptorSetLayout, 2> ubo_set_layouts{};     // bindings 2..16 (15 UBOs), for the VS and the FS
     VkDescriptorSetLayout bindless_set_layout = VK_NULL_HANDLE; // bindings 0/2/3/4: images, binding 1: samplers
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
     VkDescriptorPool bindless_pool = VK_NULL_HANDLE;
@@ -758,17 +759,12 @@ struct NvnVulkanEngine {
     std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> pipeline_cache;
     ShaderParts shader_parts;                 // Only used with vk.has_pipeline_library()
     std::vector<VkPipeline> interface_parts;  // Vertex input + color output of each linked pipeline
-    // Format support flags cached on RTX 4090 / host GPU
-    bool supports_d24_s8 = true;
-    bool supports_rgba4 = true;
 
     // Counters & lightweight per-50-frame profiler
     std::atomic<u64> frame_count{0};
     std::atomic<u64> draw_count{0};
     std::atomic<u64> shader_count{0};
     u32 tex_layout_log_count = 0;
-    std::map<std::string, u32> diag_view_hist;
-    std::map<std::string, u32> diag_shader_ops;
 
     using SteadyClock = std::chrono::steady_clock;
     SteadyClock::time_point prof_window_start{};
@@ -787,8 +783,14 @@ struct NvnVulkanEngine {
     // -------------------------------------------------------------------------
     // Init & Shutdown
     // -------------------------------------------------------------------------
-    bool ensure_init() {
-        if (initialized) return true;
+    // Without graphics there is no game: tells the player why and closes it.
+    [[noreturn]] void start_failed(const std::string& message) {
+        vk.show_error(message);
+        std::_Exit(1);
+    }
+
+    void ensure_init() {
+        if (initialized) return;
         const auto& cfg = nvn_config();
         VkContextConfig vcfg{};
         vcfg.width = cfg.window_width;
@@ -802,38 +804,28 @@ struct NvnVulkanEngine {
         vcfg.enable_validation = cfg.vk_validation;
 
         std::string err;
-        if (!vk.init(vcfg, err)) {
-            std::fprintf(stderr, "[b2_gfx] FATAL: VkContext::init failed: %s\n", err.c_str());
-            return false;
-        }
-
-        // Check format support
-        {
-            VkFormatProperties fp{};
-            vkGetPhysicalDeviceFormatProperties(vk.physical_device(), VK_FORMAT_D24_UNORM_S8_UINT, &fp);
-            supports_d24_s8 = (fp.optimalTilingFeatures &
-                               (VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) ==
-                              (VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
-
-            vkGetPhysicalDeviceFormatProperties(vk.physical_device(), VK_FORMAT_R4G4B4A4_UNORM_PACK16, &fp);
-            supports_rgba4 = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
-        }
+        if (!vk.init(vcfg, err)) start_failed(err);
 
         VkDevice dev = vk.device();
+        const auto need = [&](VkResult r, const char* what) {
+            if (r != VK_SUCCESS) start_failed("The graphics card \"" + vk.device_name() + "\" could not reserve the " + what +
+                                              " (error " + std::to_string(r) + ").\n\nClose other programs and try again.");
+        };
 
-        // 1. Set 0 & Set 1 layout: 15 UBO bindings (bindings 2..16)
-        {
-            std::array<VkDescriptorSetLayoutBinding, 15> binds{};
-            for (u32 i = 0; i < 15; ++i) {
+        // 1. Set 0 (VS) & Set 1 (FS) layouts: 15 UBO bindings (bindings 2..16). Each is for its own stage only, because
+        // many cards take no more than 15 per stage.
+        for (u32 set = 0; set < 2; ++set) {
+            std::array<VkDescriptorSetLayoutBinding, kUniformBuffersPerStage> binds{};
+            for (u32 i = 0; i < binds.size(); ++i) {
                 binds[i].binding = 2u + i;
                 binds[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
                 binds[i].descriptorCount = 1;
-                binds[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+                binds[i].stageFlags = (set == 0) ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
             }
             auto ci = vk_init<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
             ci.bindingCount = static_cast<u32>(binds.size());
             ci.pBindings = binds.data();
-            vkCreateDescriptorSetLayout(dev, &ci, nullptr, &ubo_set_layout);
+            need(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &ubo_set_layouts[set]), "uniform buffer layout");
         }
 
         // 2. Set 2 layout: Bindless 0=texture2D[], 1=sampler[], 2=textureCube[], 3=texture2DArray[], 4=texture3D[]
@@ -845,8 +837,10 @@ struct NvnVulkanEngine {
             binds[3] = {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessTextures, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
             binds[4] = {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessTextures, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
 
+            // The game registers new textures while the GPU still draws the previous frame with other ones
             constexpr VkDescriptorBindingFlags kBf =
-                VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+                VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
             VkDescriptorBindingFlags bflags[5] = {kBf, kBf, kBf, kBf, kBf};
             auto bfci = vk_init<VkDescriptorSetLayoutBindingFlagsCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO);
             bfci.bindingCount = 5;
@@ -857,12 +851,12 @@ struct NvnVulkanEngine {
             ci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
             ci.bindingCount = 5;
             ci.pBindings = binds;
-            vkCreateDescriptorSetLayout(dev, &ci, nullptr, &bindless_set_layout);
+            need(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &bindless_set_layout), "texture layout");
         }
 
         // 3. Shared VkPipelineLayout: [Set 0 (VS UBOs), Set 1 (FS UBOs), Set 2 (Bindless)] + 16-byte Push Constants
         {
-            VkDescriptorSetLayout sets[3] = {ubo_set_layout, ubo_set_layout, bindless_set_layout};
+            VkDescriptorSetLayout sets[3] = {ubo_set_layouts[0], ubo_set_layouts[1], bindless_set_layout};
             VkPushConstantRange pcr{};
             pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
             pcr.offset = 0;
@@ -873,7 +867,7 @@ struct NvnVulkanEngine {
             plci.pSetLayouts = sets;
             plci.pushConstantRangeCount = 1;
             plci.pPushConstantRanges = &pcr;
-            vkCreatePipelineLayout(dev, &plci, nullptr, &pipeline_layout);
+            need(vkCreatePipelineLayout(dev, &plci, nullptr, &pipeline_layout), "pipeline layout");
         }
 
         // 4. Bindless DescriptorPool & Set
@@ -887,13 +881,13 @@ struct NvnVulkanEngine {
             dpci.maxSets = 1;
             dpci.poolSizeCount = 2;
             dpci.pPoolSizes = sizes;
-            vkCreateDescriptorPool(dev, &dpci, nullptr, &bindless_pool);
+            need(vkCreateDescriptorPool(dev, &dpci, nullptr, &bindless_pool), "texture list");
 
             auto dsai = vk_init<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
             dsai.descriptorPool = bindless_pool;
             dsai.descriptorSetCount = 1;
             dsai.pSetLayouts = &bindless_set_layout;
-            vkAllocateDescriptorSets(dev, &dsai, &bindless_set);
+            need(vkAllocateDescriptorSets(dev, &dsai, &bindless_set), "texture list");
         }
 
         // 5. Per-slot UBO DescriptorPools (2 frames in flight)
@@ -904,7 +898,7 @@ struct NvnVulkanEngine {
             dpci.poolSizeCount = 1;
             dpci.pPoolSizes = &sz;
             for (u32 s = 0; s < kFramesInFlight; ++s) {
-                vkCreateDescriptorPool(dev, &dpci, nullptr, &frame_slots[s].ubo_pool);
+                need(vkCreateDescriptorPool(dev, &dpci, nullptr, &frame_slots[s].ubo_pool), "uniform buffer list");
             }
         }
 
@@ -916,7 +910,7 @@ struct NvnVulkanEngine {
                         VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                         VK_BUFFER_USAGE_TRANSFER_DST_BIT;
             bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-            vkCreateBuffer(dev, &bci, nullptr, &ring_buf);
+            need(vkCreateBuffer(dev, &bci, nullptr, &ring_buf), "buffer for the drawing data");
 
             VkMemoryRequirements req{};
             vkGetBufferMemoryRequirements(dev, ring_buf, &req);
@@ -924,9 +918,9 @@ struct NvnVulkanEngine {
             mai.allocationSize = req.size;
             mai.memoryTypeIndex = vk.find_memory_type(
                 req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            vkAllocateMemory(dev, &mai, nullptr, &ring_mem);
+            need(vkAllocateMemory(dev, &mai, nullptr, &ring_mem), "memory for the drawing data");
             vkBindBufferMemory(dev, ring_buf, ring_mem, 0);
-            vkMapMemory(dev, ring_mem, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&ring_mapped));
+            need(vkMapMemory(dev, ring_mem, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&ring_mapped)), "memory for the drawing data");
             std::memset(ring_mapped, 0, 65536u);
         }
 
@@ -1100,10 +1094,10 @@ struct NvnVulkanEngine {
                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
                 }
                 rbmai.memoryTypeIndex = mt;
-                vkAllocateMemory(dev, &rbmai, nullptr, &frame_slots[s].readback_mem);
+                need(vkAllocateMemory(dev, &rbmai, nullptr, &frame_slots[s].readback_mem), "memory for the results");
                 vkBindBufferMemory(dev, frame_slots[s].readback_buf, frame_slots[s].readback_mem, 0);
-                vkMapMemory(dev, frame_slots[s].readback_mem, 0, VK_WHOLE_SIZE, 0,
-                            reinterpret_cast<void**>(&frame_slots[s].readback_mapped));
+                need(vkMapMemory(dev, frame_slots[s].readback_mem, 0, VK_WHOLE_SIZE, 0,
+                                 reinterpret_cast<void**>(&frame_slots[s].readback_mapped)), "memory for the results");
 
                 auto qpci = vk_init<VkQueryPoolCreateInfo>(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
                 qpci.queryType = VK_QUERY_TYPE_OCCLUSION;
@@ -1125,7 +1119,6 @@ struct NvnVulkanEngine {
         }
 
         initialized = true;
-        return true;
     }
 
     void shutdown() {
@@ -1191,7 +1184,7 @@ struct NvnVulkanEngine {
         if (bindless_pool) vkDestroyDescriptorPool(dev, bindless_pool, nullptr);
         if (pipeline_layout) vkDestroyPipelineLayout(dev, pipeline_layout, nullptr);
         if (bindless_set_layout) vkDestroyDescriptorSetLayout(dev, bindless_set_layout, nullptr);
-        if (ubo_set_layout) vkDestroyDescriptorSetLayout(dev, ubo_set_layout, nullptr);
+        for (VkDescriptorSetLayout l : ubo_set_layouts) vkDestroyDescriptorSetLayout(dev, l, nullptr);
 
         vk.shutdown();
         initialized = false;
@@ -1471,31 +1464,25 @@ struct NvnVulkanEngine {
         t.unpack_rgba4 = false;
         t.decode_astc = false;
 
-        if (t.vk_format == VK_FORMAT_D24_UNORM_S8_UINT && !supports_d24_s8) {
-            t.vk_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        if (t.vk_format == VK_FORMAT_D24_UNORM_S8_UINT || t.vk_format == VK_FORMAT_X8_D24_UNORM_PACK32) {  // AMD has no 24-bit depth
+            if (!vk.image_format_has(t.vk_format, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+                t.vk_format = t.is_stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT;
+            }
         }
-        if (t.vk_format == VK_FORMAT_R4G4B4A4_UNORM_PACK16 && !supports_rgba4) {
+        if (t.vk_format == VK_FORMAT_R4G4B4A4_UNORM_PACK16 && !vk.image_format_has(t.vk_format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
             t.vk_format = VK_FORMAT_R8G8B8A8_UNORM;
             t.unpack_rgba4 = true;
         }
-        if (t.nvn_format >= 121u && t.nvn_format <= 148u) {
-            VkFormatProperties afp{};
-            vkGetPhysicalDeviceFormatProperties(vk.physical_device(), t.vk_format, &afp);
-            if ((afp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0) {
-                t.vk_format = fi.is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-                t.decode_astc = true;
-            }
+        if (t.nvn_format >= 121u && t.nvn_format <= 148u) {  // ASTC. Few PC graphics cards read it, so none is asked to.
+            t.vk_format = fi.is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+            t.decode_astc = true;
         }
         if (t.vk_format == VK_FORMAT_UNDEFINED) t.vk_format = VK_FORMAT_R8G8B8A8_UNORM;
-        else {
-            // Safety guard: never pass an unsupported VkFormat to vkCreateImage on desktop GPUs
-            VkFormatProperties sfp{};
-            vkGetPhysicalDeviceFormatProperties(vk.physical_device(), t.vk_format, &sfp);
-            if (sfp.optimalTilingFeatures == 0) {
-                std::fprintf(stderr, "[b2_gfx] WARNING: Unsupported VkFormat %d (NVN fmt=%u \"%s\"), falling back to RGBA8\n",
-                             static_cast<int>(t.vk_format), t.nvn_format, fi.name);
-                t.vk_format = fi.is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-            }
+        // Safety guard: never pass an unsupported VkFormat to vkCreateImage on desktop GPUs
+        if (!t.is_depth && !t.is_stencil && !vk.image_format_has(t.vk_format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+            std::fprintf(stderr, "[b2_gfx] WARNING: Unsupported VkFormat %d (NVN fmt=%u \"%s\"), falling back to RGBA8\n",
+                         static_cast<int>(t.vk_format), t.nvn_format, fi.name);
+            t.vk_format = fi.is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
         }
 
         t.array_layers = 1;
@@ -1543,12 +1530,8 @@ struct NvnVulkanEngine {
                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
             if (t.is_depth || t.is_stencil) {
                 usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-            } else if (!is_compressed) {
-                VkFormatProperties fp{};
-                vkGetPhysicalDeviceFormatProperties(vk.physical_device(), t.vk_format, &fp);
-                if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
-                    usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-                }
+            } else if (!is_compressed && vk.image_format_has(t.vk_format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+                usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
             }
 
             auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
@@ -1629,17 +1612,6 @@ struct NvnVulkanEngine {
         if (!view || view->flags == 0) {
             if (out_view_type) *out_view_type = t.sample_view_type;
             return for_sampling ? t.sample_view : t.attach_view;
-        }
-
-        if (!nvn_config().dump_gfx_dir.empty()) {
-            char vbuf[160];
-            std::snprintf(vbuf, sizeof(vbuf), "samp=%u fl=0x%x tfmt=%u vfmt=%u ttgt=%u vtgt=%u swz=[%u,%u,%u,%u] ds=%u lvl=%u+%u lay=%u+%u",
-                          for_sampling ? 1u : 0u, view->flags, t.nvn_format,
-                          (view->flags & 4u) ? view->format : t.nvn_format,
-                          t.target, (view->flags & 8u) ? view->target : t.target,
-                          view->swz[0], view->swz[1], view->swz[2], view->swz[3],
-                          view->ds_mode, view->min_level, view->num_levels, view->min_layer, view->num_layers);
-            diag_view_hist[vbuf]++;
         }
 
         // Deterministic cache key so SetRenderTargets never leaks VkImageViews across frames!
@@ -1900,17 +1872,6 @@ struct NvnVulkanEngine {
                 sf.write(reinterpret_cast<const char*>(local_compiled.spirv.data()),
                          static_cast<std::streamsize>(local_compiled.spirv.size() * sizeof(u32)));
             }
-            if (!local_compiled.info.empty()) {
-                std::ofstream af(std::filesystem::path(cfg.dump_gfx_dir) / "shader_audit.txt", std::ios::app);
-                if (af) {
-                    char hdr[160];
-                    std::snprintf(hdr, sizeof(hdr), "%s_%016llx (insns=%u sph18=0x%08x): ",
-                                  local_compiled.stage == MaxwellStage::Vertex ? "VS" : "FS",
-                                  static_cast<unsigned long long>(h), local_compiled.num_insns,
-                                  *reinterpret_cast<const u32*>(g_mem_base + st.gpu_data + sph_off + 72));
-                    af << hdr << local_compiled.info << "\n";
-                }
-            }
             if (local_compiled.num_unsupported > 0) {
                 std::ofstream uf(std::filesystem::path(cfg.dump_gfx_dir) / "unsupported_sass.txt", std::ios::app);
                 if (uf) {
@@ -2097,17 +2058,21 @@ struct NvnVulkanEngine {
 
         auto dss = vk_init<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
 
+        // The shaders have no second color output, so without dualSrcBlend its factors can use the first one
+        const auto blend_factor = [&](u32 f) {
+            return nvn_blend_factor_to_vk((f >= 17u && f <= 20u && !vk.features().dualSrcBlend) ? f - 14u : f);
+        };
         std::array<VkPipelineColorBlendAttachmentState, 8> cbas{};
         PackedChannelMask cm{key.color_masks};
         for (u32 i = 0; i < key.num_colors && i < 8; ++i) {
             auto& cb = cbas[i];
             const auto& b = key.blends[i];
             cb.blendEnable = ((key.blend_enables >> i) & 1u) ? VK_TRUE : VK_FALSE;
-            cb.srcColorBlendFactor = nvn_blend_factor_to_vk(b.src_c);
-            cb.dstColorBlendFactor = nvn_blend_factor_to_vk(b.dst_c);
+            cb.srcColorBlendFactor = blend_factor(b.src_c);
+            cb.dstColorBlendFactor = blend_factor(b.dst_c);
             cb.colorBlendOp = nvn_blend_op_to_vk(b.eq_c);
-            cb.srcAlphaBlendFactor = nvn_blend_factor_to_vk(b.src_a);
-            cb.dstAlphaBlendFactor = nvn_blend_factor_to_vk(b.dst_a);
+            cb.srcAlphaBlendFactor = blend_factor(b.src_a);
+            cb.dstAlphaBlendFactor = blend_factor(b.dst_a);
             cb.alphaBlendOp = nvn_blend_op_to_vk(b.eq_a);
             cb.colorWriteMask = cm.vk_mask(i);
         }
@@ -2155,7 +2120,8 @@ struct NvnVulkanEngine {
     // Execute Recorded Command Streams on Real Vulkan 1.3 Queue!
     // -------------------------------------------------------------------------
     void submit_commands(u32 num_handles, const u64* handles) {
-        if (!ensure_init() || num_handles == 0) return;
+        ensure_init();
+        if (num_handles == 0) return;
         const auto t_sub_start = SteadyClock::now();
         ++prof_submits;
         VkDevice dev = vk.device();
@@ -2337,7 +2303,7 @@ struct NvnVulkanEngine {
         u32 counter_first_query = 0;
         u64 counter_base = 0;
         bool counting_samples = false;
-        const VkQueryControlFlags query_flags = vk.has_precise_occlusion_query() ? VK_QUERY_CONTROL_PRECISE_BIT : 0u;
+        const VkQueryControlFlags query_flags = vk.features().occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0u;
         auto begin_sample_query = [&]() {
             vkCmdResetQueryPool(frame_cmd, slot.query_pool, query_next, 1);
             vkCmdBeginQuery(frame_cmd, slot.query_pool, query_next, query_flags);
@@ -2477,9 +2443,9 @@ struct NvnVulkanEngine {
                 pk.prim_class = (vk_topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) ? 0u
                               : (vk_topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || vk_topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) ? 1u
                               : 2u;
-                pk.poly_mode = cur_poly.polygon_mode;
+                pk.poly_mode = vk.features().fillModeNonSolid ? cur_poly.polygon_mode : 2u;
                 pk.blend_enables = cur_color.blend_enables;
-                pk.depth_clamp = depth_clamp ? 1u : 0u;
+                pk.depth_clamp = (depth_clamp && vk.features().depthClamp) ? 1u : 0u;
                 pk.color_masks = cur_cmask.masks;
                 pk.blends = cur_blends;
                 pk.num_attribs = cur_num_attribs;
@@ -2561,14 +2527,14 @@ struct NvnVulkanEngine {
                                                                         : VK_FRONT_FACE_COUNTER_CLOCKWISE);
                 vkCmdSetRasterizerDiscardEnable(frame_cmd, raster_discard ? VK_TRUE : VK_FALSE);
                 vkCmdSetDepthBiasEnable(frame_cmd, (cur_poly.offset_enables != 0) ? VK_TRUE : VK_FALSE);
-                vkCmdSetDepthBias(frame_cmd, poly_off_units, poly_off_clamp, poly_off_factor);
+                vkCmdSetDepthBias(frame_cmd, poly_off_units, vk.features().depthBiasClamp ? poly_off_clamp : 0.0f, poly_off_factor);
                 dyn_poly_dirty = false;
             }
             if (dyn_all_dirty || dyn_ds_dirty) {
                 vkCmdSetDepthTestEnable(frame_cmd, cur_ds.depth_test() ? VK_TRUE : VK_FALSE);
                 vkCmdSetDepthWriteEnable(frame_cmd, cur_ds.depth_write() ? VK_TRUE : VK_FALSE);
                 vkCmdSetDepthCompareOp(frame_cmd, nvn_compare_to_vk(cur_ds.depth_func()));
-                vkCmdSetDepthBoundsTestEnable(frame_cmd, depth_bounds_en ? VK_TRUE : VK_FALSE);
+                vkCmdSetDepthBoundsTestEnable(frame_cmd, (depth_bounds_en && vk.features().depthBounds) ? VK_TRUE : VK_FALSE);
                 vkCmdSetDepthBounds(frame_cmd, depth_bounds_min, depth_bounds_max);
                 vkCmdSetStencilTestEnable(frame_cmd, cur_ds.stencil_test() ? VK_TRUE : VK_FALSE);
                 vkCmdSetStencilOp(frame_cmd, VK_STENCIL_FACE_FRONT_BIT,
@@ -2614,7 +2580,7 @@ struct NvnVulkanEngine {
                 auto dsai = vk_init<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
                 dsai.descriptorPool = frame_ubo_pool;
                 dsai.descriptorSetCount = 1;
-                dsai.pSetLayouts = &ubo_set_layout;
+                dsai.pSetLayouts = &ubo_set_layouts[set_idx];
                 if (vkAllocateDescriptorSets(dev, &dsai, &ds) != VK_SUCCESS) return;
                 ++ubo_sets_used;
 
@@ -2701,17 +2667,6 @@ struct NvnVulkanEngine {
         };
 
         // Replay all submitted command handles in order
-        const u64 cur_trace_f = frame_count.load(std::memory_order_relaxed) + 1;
-        const bool trace_this_frame = !nvn_config().dump_gfx_dir.empty() &&
-                                      (cur_trace_f == 2600 || cur_trace_f == 2800 || cur_trace_f == 3300 || cur_trace_f == 3600);
-        std::ofstream trace_out;
-        if (trace_this_frame) {
-            std::error_code ec;
-            std::filesystem::create_directories(nvn_config().dump_gfx_dir, ec);
-            trace_out.open(std::filesystem::path(nvn_config().dump_gfx_dir) / "frame_trace.txt", std::ios::app);
-            trace_out << "\n================ FRAME " << cur_trace_f << " (handles=" << num_handles << ") ================\n";
-        }
-        u32 trace_pass_draws = 0;
         for (u32 hi = 0; hi < num_handles; ++hi) {
             auto hit = submitted_handles.find(handles[hi]);
             if (hit == submitted_handles.end()) continue;
@@ -2719,10 +2674,6 @@ struct NvnVulkanEngine {
             for (const auto& c : clist.cmds) {
                 switch (c.kind) {
                     case CmdKind::SetRenderTargets: {
-                        if (trace_this_frame && trace_pass_draws > 0) {
-                            trace_out << "    [pass draws=" << trace_pass_draws << "]\n";
-                            trace_pass_draws = 0;
-                        }
                         end_rendering();
                         pipe_dirty = true;
                         tex_layouts_dirty = true;
@@ -2776,20 +2727,6 @@ struct NvnVulkanEngine {
                             cur_ds_view = VK_NULL_HANDLE;
                         }
                         if (cur_fb_w == 0) { cur_fb_w = 1280; cur_fb_h = 720; }
-                        if (trace_this_frame) {
-                            trace_out << "  SetRTs(cnt=" << cur_num_rts << " " << cur_fb_w << "x" << cur_fb_h << "):";
-                            for (u32 i = 0; i < cur_num_rts; ++i) {
-                                if (cur_rts[i]) {
-                                    const auto fi = nvn_format_info(cur_rts[i]->nvn_format);
-                                    trace_out << " RT" << i << "=0x" << std::hex << cur_rts[i]->tex_va << std::dec
-                                              << "(" << cur_rts[i]->width << "x" << cur_rts[i]->height << " " << fi.name;
-                                    if (rp.rt_has_view[i]) trace_out << " vfl=0x" << std::hex << rp.rt_views[i].flags << std::dec << " mip=" << rp.rt_views[i].min_level << " vfmt=" << rp.rt_views[i].format;
-                                    trace_out << ")";
-                                }
-                            }
-                            if (cur_ds_tex) trace_out << " DS=0x" << std::hex << cur_ds_tex->tex_va << std::dec << "(" << cur_ds_tex->width << "x" << cur_ds_tex->height << ")";
-                            trace_out << "\n";
-                        }
                         break;
                     }
                     case CmdKind::BindProgram: {
@@ -2976,11 +2913,6 @@ struct NvnVulkanEngine {
                         break;
                     }
                     case CmdKind::ClearTexture: {
-                        if (trace_this_frame) {
-                            trace_out << "    ClearTexture(tex=0x" << std::hex << c.a0 << std::dec
-                                      << " rgba=[" << c.f[0] << "," << c.f[1] << "," << c.f[2] << "," << c.f[3]
-                                      << "] mask=0x" << std::hex << c.u0 << std::dec << ")\n";
-                        }
                         end_rendering();
                         tex_layouts_dirty = true;
                         auto it = textures.find(c.a0);
@@ -3007,10 +2939,6 @@ struct NvnVulkanEngine {
                         break;
                     }
                     case CmdKind::ClearColor: {
-                        if (trace_this_frame) {
-                            trace_out << "    ClearColor(rt=" << c.u0 << " rgba=[" << c.f[0] << "," << c.f[1] << "," << c.f[2] << "," << c.f[3]
-                                      << "] sc=[" << sc_x << "," << sc_y << "," << sc_w << "," << sc_h << "])\n";
-                        }
                         tex_layouts_dirty = true;
                         if (c.u0 < cur_num_rts && cur_rts[c.u0] && cur_rts[c.u0]->image) {
                             const i32 sy = window_origin_upper_left ? sc_y : (static_cast<i32>(cur_fb_h) - (sc_y + sc_h));
@@ -3045,9 +2973,6 @@ struct NvnVulkanEngine {
                         break;
                     }
                     case CmdKind::ClearDepthStencil: {
-                        if (trace_this_frame) {
-                            trace_out << "    ClearDS(d=" << c.f[0] << " dmask=" << c.u0 << " s=" << c.u1 << " smask=0x" << std::hex << c.u2 << std::dec << ")\n";
-                        }
                         end_rendering();
                         tex_layouts_dirty = true;
                         if (cur_ds_tex && cur_ds_tex->image && (cur_ds_tex->is_depth || cur_ds_tex->is_stencil)) {
@@ -3067,10 +2992,6 @@ struct NvnVulkanEngine {
                     }
                     case CmdKind::CopyTextureToTexture:
                     case CmdKind::Downsample: {
-                        if (trace_this_frame) {
-                            trace_out << "    " << (c.kind == CmdKind::Downsample ? "Downsample" : "CopyT2T")
-                                      << "(src=0x" << std::hex << c.a0 << " dst=0x" << c.a1 << std::dec << " fl=" << c.u0 << ")\n";
-                        }
                         end_rendering();
                         tex_layouts_dirty = true;
                         auto sit = textures.find(c.a0);
@@ -3181,26 +3102,6 @@ struct NvnVulkanEngine {
                         if (prepare_draw(c.u0, pipe)) {
                             vkCmdDraw(frame_cmd, c.u2, 1, c.u1, 0);
                             draw_count.fetch_add(1, std::memory_order_relaxed);
-                            if (trace_this_frame) {
-                                ++trace_pass_draws;
-                                if (trace_pass_draws <= 16) {
-                                    trace_out << "    DrawArrays(prim=" << c.u0 << " cnt=" << c.u2
-                                              << " vs=" << std::hex << (vs_state.prog_stage ? vs_state.prog_stage->shader_hash : 0ULL)
-                                              << " fs=" << (fs_state.prog_stage ? fs_state.prog_stage->shader_hash : 0ULL) << std::dec
-                                              << " vp=[" << vp_x << "," << vp_y << "," << vp_w << "," << vp_h << "]"
-                                              << " blEn=0x" << std::hex << (u32)cur_color.blend_enables
-                                              << " bl0=" << std::dec << (u32)cur_blends[0].src_c << "/" << (u32)cur_blends[0].dst_c << "/" << (u32)cur_blends[0].eq_c
-                                              << " dtest=" << cur_ds.depth_test() << " dw=" << cur_ds.depth_write() << " df=" << cur_ds.depth_func()
-                                              << " fs_tex=";
-                                    for (u32 s = 0; s < 16; ++s) {
-                                        if (fs_state.tex_handles[s]) {
-                                            NvnTexture* tx = bound_tex_slots[handle_tex_slot(fs_state.tex_handles[s])];
-                                            if (tx) trace_out << "[" << s << ":0x" << std::hex << tx->tex_va << std::dec << "(" << tx->width << "x" << tx->height << " f" << tx->nvn_format << " t" << tx->target << ")]";
-                                        }
-                                    }
-                                    trace_out << ")\n";
-                                }
-                            }
                         }
                         break;
                     }
@@ -3225,25 +3126,6 @@ struct NvnVulkanEngine {
                                 }
                                 vkCmdDrawIndexed(frame_cmd, c.u2, 1, 0, c.i[0], 0);
                                 draw_count.fetch_add(1, std::memory_order_relaxed);
-                                if (trace_this_frame) {
-                                    ++trace_pass_draws;
-                                    if (trace_pass_draws <= 6) {
-                                        trace_out << "    DrawElem(prim=" << c.u0 << " cnt=" << c.u2
-                                                  << " vs=" << std::hex << (vs_state.prog_stage ? vs_state.prog_stage->shader_hash : 0ULL)
-                                                  << " fs=" << (fs_state.prog_stage ? fs_state.prog_stage->shader_hash : 0ULL) << std::dec
-                                                  << " blEn=0x" << std::hex << (u32)cur_color.blend_enables
-                                                  << " bl0=" << std::dec << (u32)cur_blends[0].src_c << "/" << (u32)cur_blends[0].dst_c << "/" << (u32)cur_blends[0].eq_c
-                                                  << " dtest=" << cur_ds.depth_test() << " dw=" << cur_ds.depth_write() << " df=" << cur_ds.depth_func()
-                                                  << " af=" << (u32)cur_color.alpha_func << " fs_tex=";
-                                        for (u32 s = 0; s < 16; ++s) {
-                                            if (fs_state.tex_handles[s]) {
-                                                NvnTexture* tx = bound_tex_slots[handle_tex_slot(fs_state.tex_handles[s])];
-                                                if (tx) trace_out << "[" << s << ":0x" << std::hex << tx->tex_va << std::dec << "(" << tx->width << "x" << tx->height << "x" << tx->depth << " f" << tx->nvn_format << " t" << tx->target << ")]";
-                                            }
-                                        }
-                                        trace_out << ")\n";
-                                    }
-                                }
                             }
                         }
                         break;
@@ -3477,10 +3359,6 @@ struct NvnVulkanEngine {
                     for (const auto& [k, cnt] : hist) {
                         tf << "  " << cnt << "x  " << k << "\n";
                     }
-                    tf << "\nTextureViews seen:\n";
-                    for (const auto& [k, cnt] : diag_view_hist) {
-                        tf << "  " << cnt << "x  " << k << "\n";
-                    }
                     tf << "\nNon-packaged (pkg=0) textures:\n";
                     for (const auto& [tva, tex] : textures) {
                         if (!tex.has_packaged) {
@@ -3576,7 +3454,8 @@ void nvn_ret_true(CpuContext& ctx) { ctx.x[0] = 1; }
 
 void nvn_device_initialize(CpuContext& ctx) {
     std::lock_guard<std::mutex> lk(g_eng.mtx);
-    ctx.x[0] = g_eng.ensure_init() ? 1 : 0;
+    g_eng.ensure_init();
+    ctx.x[0] = 1;
 }
 
 void nvn_device_set_window_origin_mode(CpuContext& ctx) {
@@ -3798,7 +3677,7 @@ void nvn_tb_get_storage_align(CpuContext& ctx) { ctx.x[0] = 0x200ULL; }
 
 void nvn_tex_init(CpuContext& ctx) {
     std::lock_guard<std::mutex> lk(g_eng.mtx);
-    if (!g_eng.ensure_init()) { ctx.x[0] = 0; return; }
+    g_eng.ensure_init();
     const u64 tex_va = ctx.x[0];
     const auto b = g_eng.tex_builders[ctx.x[1]];
 
@@ -3953,7 +3832,7 @@ void nvn_sb_set_border(CpuContext& ctx) {
 }
 void nvn_smp_init(CpuContext& ctx) {
     std::lock_guard<std::mutex> lk(g_eng.mtx);
-    if (!g_eng.ensure_init()) { ctx.x[0] = 0; return; }
+    g_eng.ensure_init();
     const u64 smp_va = ctx.x[0];
     const auto b = g_eng.smp_builders[ctx.x[1]];
 
@@ -3965,8 +3844,8 @@ void nvn_smp_init(CpuContext& ctx) {
     sci.addressModeV = nvn_wrap_to_vk(b.wrap_t);
     sci.addressModeW = nvn_wrap_to_vk(b.wrap_r);
     sci.mipLodBias = b.lod_bias;
-    sci.anisotropyEnable = (b.max_aniso > 1.0f) ? VK_TRUE : VK_FALSE;
-    sci.maxAnisotropy = std::clamp(b.max_aniso, 1.0f, 16.0f);
+    sci.anisotropyEnable = (b.max_aniso > 1.0f && g_eng.vk.features().samplerAnisotropy) ? VK_TRUE : VK_FALSE;
+    sci.maxAnisotropy = std::clamp(b.max_aniso, 1.0f, g_eng.vk.limits().maxSamplerAnisotropy);
     sci.compareEnable = (b.cmp_mode != 0) ? VK_TRUE : VK_FALSE;
     sci.compareOp = nvn_compare_to_vk(b.cmp_func);
     sci.minLod = b.min_lod;
@@ -3981,7 +3860,7 @@ void nvn_smp_init(CpuContext& ctx) {
 
 void nvn_tex_pool_register(CpuContext& ctx) {
     std::lock_guard<std::mutex> lk(g_eng.mtx);
-    if (!g_eng.ensure_init()) return;
+    g_eng.ensure_init();
     const u32 slot = static_cast<u32>(ctx.x[1]);
     if (slot >= kMaxBindlessTextures) {
         std::fprintf(stderr, "[b2_gfx] ERROR: texture ID %u is above the bindless limit (%u)\n", slot, kMaxBindlessTextures);
@@ -4033,7 +3912,7 @@ void nvn_tex_pool_register(CpuContext& ctx) {
 
 void nvn_smp_pool_register(CpuContext& ctx) {
     std::lock_guard<std::mutex> lk(g_eng.mtx);
-    if (!g_eng.ensure_init()) return;
+    g_eng.ensure_init();
     const u32 slot = static_cast<u32>(ctx.x[1]);
     if (slot >= kMaxBindlessSamplers) {
         std::fprintf(stderr, "[b2_gfx] ERROR: sampler ID %u is above the bindless limit (%u)\n", slot, kMaxBindlessSamplers);

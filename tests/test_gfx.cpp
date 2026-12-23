@@ -1,4 +1,5 @@
 #include "gfx/astc_decoder.hpp"
+#include "gfx/gpu_caps.hpp"
 #include "gfx/image_memory.hpp"
 #include "gfx/maxwell_shader.hpp"
 #include "gfx/nvn_types.hpp"
@@ -10,14 +11,18 @@
 #include "runtime/memory.hpp"
 
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <new>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -800,6 +805,51 @@ void test_host_memory_import(b2::gfx::VkContext& vk) {
 }
 
 // A draw must get the part of its own shader whether a background thread compiled it, is compiling it or never saw it.
+// Two threads that need the same shader at once: the second waits for the first one to compile it.
+void test_shader_parts_shared_wait() {
+    static std::mutex mtx;
+    static std::condition_variable cv;
+    static bool compiling = false;
+    static int returned = 0;
+    const auto real_create = vkCreateGraphicsPipelines;
+    const auto real_destroy = vkDestroyPipeline;
+    vkCreateGraphicsPipelines = [](VkDevice, VkPipelineCache, b2::u32, const VkGraphicsPipelineCreateInfo*,
+                                   const VkAllocationCallbacks*, VkPipeline* out) {
+        { std::lock_guard<std::mutex> lk(mtx); compiling = true; }
+        cv.notify_all();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        *out = reinterpret_cast<VkPipeline>(std::uintptr_t{0x1234});
+        return VK_SUCCESS;
+    };
+    vkDestroyPipeline = [](VkDevice, VkPipeline, const VkAllocationCallbacks*) {};
+
+    auto* parts = new b2::gfx::ShaderParts;  // Left behind if a thread never comes back
+    parts->start(VK_NULL_HANDLE, VK_NULL_HANDLE, 0);
+    const auto get = [parts] {
+        parts->get({42, VK_SHADER_STAGE_VERTEX_BIT}, VK_NULL_HANDLE);
+        { std::lock_guard<std::mutex> lk(mtx); ++returned; }
+        cv.notify_all();
+    };
+    std::unique_lock<std::mutex> lk(mtx);
+    std::thread first(get);
+    cv.wait(lk, [] { return compiling; });
+    std::thread second(get);
+    const bool both = cv.wait_for(lk, std::chrono::seconds(5), [] { return returned == 2; });
+    lk.unlock();
+    CHECK(both);
+    if (both) {
+        first.join();
+        second.join();
+        parts->stop();
+        delete parts;
+    } else {
+        first.detach();
+        second.detach();
+    }
+    vkCreateGraphicsPipelines = real_create;
+    vkDestroyPipeline = real_destroy;
+}
+
 void test_shader_parts(b2::gfx::VkContext& vk) {
     if (!vk.has_pipeline_library()) {
         std::printf("  [shader parts] not supported on this device, skipped\n");
@@ -898,10 +948,12 @@ void test_vk_headless_context() {
         test_maxwell_sync_limit(vk);
         test_maxwell_fmul_scale(vk);
         test_host_memory_import(vk);
+        test_shader_parts_shared_wait();
         test_shader_parts(vk);
         test_image_memory(vk);
     }
     vk.shutdown();
+    CHECK(!ok || b2::gfx::check_this_pc().empty());  // The installer agrees with the game
 }
 
 void run_shader_dir_validation(const char* dir_path, const char* out_spv_dir) {
@@ -966,6 +1018,69 @@ void run_shader_dir_validation(const char* dir_path, const char* out_spv_dir) {
     vk.shutdown();
 }
 
+// A card with just what the game needs
+b2::gfx::GpuCaps modest_gpu() {
+    b2::gfx::GpuCaps gpu;
+    std::strcpy(gpu.props.deviceName, "Modest Card");
+    gpu.props.apiVersion = VK_API_VERSION_1_3;
+    gpu.props.deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    gpu.props.limits.maxPerStageDescriptorUniformBuffers = 15;
+    gpu.props.limits.maxUniformBufferRange = 65536;
+    gpu.props12.maxPerStageDescriptorUpdateAfterBindUniformBuffers = 15;
+    gpu.props12.maxPerStageDescriptorUpdateAfterBindSampledImages = 65536;
+    gpu.props12.maxDescriptorSetUpdateAfterBindSampledImages = 65536;
+    gpu.props12.maxPerStageDescriptorUpdateAfterBindSamplers = 4096;
+    gpu.props12.maxDescriptorSetUpdateAfterBindSamplers = 4096;
+    gpu.features = b2::gfx::enabled_features(gpu);
+    gpu.features12 = b2::gfx::enabled_features12();
+    gpu.features13 = b2::gfx::enabled_features13();
+    return gpu;
+}
+
+void test_gpu_caps() {
+    using namespace b2::gfx;
+    const GpuCaps modest = modest_gpu();
+    CHECK(gpu_problem(modest).empty());
+    CHECK(modest.features.textureCompressionBC && !modest.features.depthBounds);
+
+    // What a card lacks and the game can do without is not turned on, and the rest is
+    GpuCaps gpu = modest;
+    gpu.features.depthBounds = VK_TRUE;
+    gpu.features.shaderFloat64 = VK_TRUE;
+    CHECK(enabled_features(gpu).depthBounds && !enabled_features(gpu).samplerAnisotropy && !enabled_features(gpu).shaderFloat64);
+
+    gpu = modest;
+    gpu.features.textureCompressionBC = VK_FALSE;
+    gpu.features13.dynamicRendering = VK_FALSE;
+    CHECK(gpu_problem(gpu).find("textureCompressionBC, dynamicRendering") != std::string::npos);
+
+    gpu = modest;
+    gpu.props.limits.maxPerStageDescriptorUniformBuffers = 12;
+    CHECK(gpu_problem(gpu).find("maxPerStageDescriptorUniformBuffers 15") != std::string::npos);
+
+    gpu = modest;
+    gpu.shows_window = false;
+    CHECK(gpu_problem(gpu).find("window") != std::string::npos);
+
+    GpuCaps old_card;
+    std::strcpy(old_card.props.deviceName, "Old Card");
+    old_card.props.apiVersion = VK_MAKE_API_VERSION(0, 1, 2, 175);
+    CHECK(gpu_problem(old_card).find("Vulkan 1.2") != std::string::npos);
+
+    GpuCaps discrete = modest, over_d3d12 = modest, processor = modest;
+    discrete.props.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    over_d3d12.props.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    over_d3d12.props12.driverID = VK_DRIVER_ID_MESA_DOZEN;
+    processor.props.deviceType = VK_PHYSICAL_DEVICE_TYPE_CPU;
+    CHECK(gpu_score(discrete) > gpu_score(modest) && gpu_score(modest) > gpu_score(over_d3d12) &&
+          gpu_score(over_d3d12) > gpu_score(processor) && gpu_score(processor) >= 0);
+
+    const std::string message = no_gpu_message({old_card, gpu});
+    CHECK(message.find("Old Card: its driver has Vulkan 1.2") != std::string::npos);
+    CHECK(message.find("Modest Card: it cannot draw") != std::string::npos);
+    CHECK(no_gpu_message({}).find("no Vulkan driver") != std::string::npos);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -975,6 +1090,7 @@ int main(int argc, char** argv) {
         test_tegra_swizzle_roundtrip();
         test_astc_decoder();
         test_texture_convert();
+        test_gpu_caps();
         test_sync_wait_delivers_counters();
         test_vk_headless_context();
     }

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <map>
 #include <set>
@@ -120,13 +119,11 @@ constexpr u32 OpSwitch = 251;
 constexpr u32 OpKill = 252;
 constexpr u32 OpReturn = 253;
 constexpr u32 OpIsNan = 156;
-constexpr u32 OpExtension = 10;
 
 // Capabilities
 constexpr u32 CapShader = 1;
 [[maybe_unused]] constexpr u32 CapImageQuery = 50;
-constexpr u32 CapShaderNonUniform = 5301;
-constexpr u32 CapSampledImageArrayNonUniformIndexing = 5307;
+constexpr u32 CapSampledImageArrayDynamicIndexing = 29;
 
 // Execution Models
 constexpr u32 ExecModelVertex = 0;
@@ -153,7 +150,6 @@ constexpr u32 DecLocation = 30;
 constexpr u32 DecBinding = 33;
 constexpr u32 DecDescriptorSet = 34;
 constexpr u32 DecOffset = 35;
-constexpr u32 DecNonUniform = 5300;
 
 // BuiltIns
 constexpr u32 BuiltInPosition = 0;
@@ -218,13 +214,6 @@ public:
 
     void add_capability(u32 cap) {
         if (caps_set_.insert(cap).second) emit_op(caps_, spv::OpCapability, {cap});
-    }
-    void add_extension(const char* ext) {
-        if (exts_set_.insert(ext).second) {
-            std::vector<u32> a;
-            append_string(a, ext);
-            emit_op_vec(exts_, spv::OpExtension, a);
-        }
     }
 
     void decorate(u32 id, u32 dec, std::initializer_list<u32> extra = {}) {
@@ -357,9 +346,8 @@ public:
 
     void ensure_bindless_samplers() {
         if (sampler_arr_var_) return;
-        add_capability(spv::CapShaderNonUniform);
-        add_capability(spv::CapSampledImageArrayNonUniformIndexing);
-        add_extension("SPV_EXT_descriptor_indexing");
+        // Not the NonUniform variant: the handles come from fixed places in c[2], so a whole draw uses the same ones
+        add_capability(spv::CapSampledImageArrayDynamicIndexing);
 
         // sampler[kMaxBindlessSamplers] at set=2, binding=1
         t_sampler_ = alloc_id();
@@ -496,7 +484,6 @@ public:
         out.push_back(0);
 
         out.insert(out.end(), caps_.begin(), caps_.end());
-        out.insert(out.end(), exts_.begin(), exts_.end());
         out.insert(out.end(), ext_imports_.begin(), ext_imports_.end());
         emit_op(out, spv::OpMemoryModel, {0 /* Logical */, 1 /* GLSL450 */});
 
@@ -565,9 +552,7 @@ public:
 private:
     u32 next_id_ = 1;
     std::set<u32> caps_set_;
-    std::set<std::string> exts_set_;
     std::vector<u32> caps_;
-    std::vector<u32> exts_;
     std::vector<u32> ext_imports_;
     std::vector<u32> annots_;
     std::vector<u32> types_;
@@ -712,8 +697,6 @@ struct ShaderState {
     u32 tex_used = 0;
     u32 num_unsupported = 0;
     std::vector<u64> unsupported_insns;
-    std::map<std::string, u32> diag_hist;
-    std::vector<u64> diag_special_tex;
 
     u32 read_r(u32 reg) {
         if (reg == 255 || reg >= r_vars.size()) return sb.c_u0_;
@@ -1105,11 +1088,6 @@ struct ShaderState {
 
         // NOP (0x50B0) / DEPBAR (0xF0F0) / SSY (0xE290, resolved ahead of time by resolve_sync_targets)
         if (top12 == 0x50Bu || top12 == 0xF0Fu || top12 == 0xE29u) {
-            if (top16 != 0x50B0u && top16 != 0xF0F0u && top16 != 0xE290u) {
-                char buf[64];
-                std::snprintf(buf, sizeof(buf), "SKIP_top16=0x%04x", top16);
-                diag_hist[buf]++;
-            }
             return true;
         }
 
@@ -1491,13 +1469,6 @@ struct ShaderState {
 
         // ---- F2F (reg 0x5CA8, cbuf 0x4CA8, imm20f 0x38A8/0x39A8) ----
         if ((top16 & 0xFFF8u) == 0x5CA8u || (top16 & 0xFFF8u) == 0x4CA8u || (top16 & 0xFEF8u) == 0x38A8u) {
-            {
-                char buf[80];
-                std::snprintf(buf, sizeof(buf), "F2F_fmts=0x%02x_b42=%u_rm=%u_b44=%u_sat=%u",
-                              bits(insn, 13, 8), bit(insn, 42) ? 1u : 0u, bits(insn, 40, 39),
-                              bit(insn, 44) ? 1u : 0u, bit(insn, 50) ? 1u : 0u);
-                diag_hist[buf]++;
-            }
             u32 f = 0;
             if ((top16 & 0xFFF8u) == 0x5CA8u) f = read_rf(rb);
             else if ((top16 & 0xFFF8u) == 0x4CA8u) f = load_cbuf_f32(bits(insn, 38, 34), bits(insn, 33, 20));
@@ -1858,13 +1829,6 @@ struct ShaderState {
 
         // ---- IPA (0xE00..0xE07 — Fragment Input Interpolation) ----
         if ((top12 & 0xFF8u) == 0xE00u) {
-            const u32 ipa_flags = bits(insn, 55, 51);
-            if (ipa_flags != 0u && ipa_flags != 8u) {
-                char buf[80];
-                std::snprintf(buf, sizeof(buf), "IPA_top12=0x%03x_fl=0x%02x_off=0x%x", top12, ipa_flags, bits(insn, 37, 28));
-                diag_hist[buf]++;
-                if (diag_special_tex.size() < 16) diag_special_tex.push_back(insn);
-            }
             const u32 attr_off = bits(insn, 37, 28);
             const bool is_multiply = bit(insn, 54);
             u32 fval = sb.c_f0_;
@@ -1931,15 +1895,6 @@ struct ShaderState {
             const u32 cbuf_off = bits(insn, 48, 36);  // dword offset in c[2]
             const u32 swz = bits(insn, 52, 50);
             const u32 tex_type = bits(insn, 56, 53);
-            {
-                char buf[64];
-                std::snprintf(buf, sizeof(buf), "TEXOP_top12=0x%03x_t=%u_swz=%u_b57=%u",
-                              top12, tex_type, swz, bit(insn, 57) ? 1u : 0u);
-                diag_hist[buf]++;
-                if (tex_type != 1u && tex_type != 2u && tex_type != 12u) {
-                    if (diag_special_tex.size() < 24) diag_special_tex.push_back(insn);
-                }
-            }
 
             // Select matching bindless image array & coordinate/LOD/depth-ref semantics for Maxwell TEXS tex_type!
             u32 t_img = 0, t_sampled = 0, t_ptr_img = 0, arr_var = 0;
@@ -2049,13 +2004,11 @@ struct ShaderState {
 
             const u32 p_img = sb.alloc_id();
             SpirvBuilder::emit_op(sb.body_, spv::OpAccessChain, {t_ptr_img, p_img, arr_var, tex_id_raw});
-            sb.decorate(p_img, spv::DecNonUniform);
             const u32 img = sb.alloc_id();
             SpirvBuilder::emit_op(sb.body_, spv::OpLoad, {t_img, img, p_img});
 
             const u32 p_smp = sb.alloc_id();
             SpirvBuilder::emit_op(sb.body_, spv::OpAccessChain, {sb.t_ptr_sampler_, p_smp, sb.sampler_arr_var_, smp_id_raw});
-            sb.decorate(p_smp, spv::DecNonUniform);
             const u32 smp = sb.alloc_id();
             SpirvBuilder::emit_op(sb.body_, spv::OpLoad, {sb.t_sampler_, smp, p_smp});
 
@@ -2375,23 +2328,6 @@ bool compile_maxwell_to_spirv(
     out.num_insns = static_cast<u32>(insns.size());
     out.num_unsupported = st.num_unsupported;
     out.unsupported_insns = std::move(st.unsupported_insns);
-    if (!st.diag_hist.empty() || !st.diag_special_tex.empty()) {
-        std::string s;
-        for (const auto& [k, cnt] : st.diag_hist) {
-            char b[96];
-            std::snprintf(b, sizeof(b), "%s:%u ", k.c_str(), cnt);
-            s += b;
-        }
-        if (!st.diag_special_tex.empty()) {
-            s += "| raw:";
-            for (u64 r : st.diag_special_tex) {
-                char b[32];
-                std::snprintf(b, sizeof(b), " 0x%016llx", static_cast<unsigned long long>(r));
-                s += b;
-            }
-        }
-        out.info = std::move(s);
-    }
 
     const u32 exec_model = (st.stage == MaxwellStage::Vertex) ? spv::ExecModelVertex : spv::ExecModelFragment;
     out.spirv = st.sb.finish(exec_model, main_fn, st.iface_vars);

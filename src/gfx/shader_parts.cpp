@@ -79,6 +79,7 @@ VkPipeline ShaderParts::get(const Key& key, VkShaderModule module) {
         part.pipeline = pipeline;
         part.state = State::Done;
         ++num_on_draw_;
+        done_cv_.notify_all();
     } else if (part.state == State::Compiling) {
         ++num_waited_;
         done_cv_.wait(lk, [&] { return part.state == State::Done; });

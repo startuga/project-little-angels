@@ -1,5 +1,7 @@
 #include "launcher.hpp"
 
+#include "gfx/gpu_caps.hpp"
+
 #include <SDL3/SDL.h>
 #include <windows.h>
 
@@ -93,6 +95,16 @@ struct Launcher::Installation {
     }
 };
 
+// Starting the driver of the graphics card can take a moment, so this has its own thread too
+struct Launcher::GpuCheck {
+    std::atomic<bool> ended = false;
+    std::string problem;  // For after `ended`
+    std::jthread thread{[this] {
+        problem = gfx::check_this_pc();
+        ended = true;
+    }};
+};
+
 Launcher::Launcher(SDL_Window* window, fs::path program)
     : window_(window), program_(std::move(program)), folder_(program_.parent_path()), can_install_(install::has_engine(folder_)) {
     std::error_code ec;
@@ -157,11 +169,7 @@ void Launcher::press(Action action) {
             switch (entries_[static_cast<usize>(selected_)]) {
                 case Entry::Play: play(); break;
                 case Entry::Options: open_options(); break;
-                case Entry::Install:
-                    screen_ = Screen::Install;
-                    selected_ = 0;
-                    while (selected_ < kSlots && !slots_[static_cast<usize>(selected_)].empty()) ++selected_;
-                    break;
+                case Entry::Install: open_install(); break;
                 case Entry::Quit: finished_ = true; break;
             }
             break;
@@ -169,7 +177,7 @@ void Launcher::press(Action action) {
             if (action == Action::Back) show_menu(Entry::Install);
             if (action != Action::Ok) break;
             if (selected_ < kSlots) choose_file(static_cast<Slot>(selected_));
-            else if (can_start()) start_installation();
+            else if (can_start() && !warn_about_gpu()) start_installation();
             break;
         case Screen::Options:
             if (action == Action::Left) change_option(-1);
@@ -226,6 +234,26 @@ void Launcher::close() {
 
 // ---- Installing ----
 
+void Launcher::open_install() {
+    screen_ = Screen::Install;
+    for (selected_ = 0; selected_ < kSlots && !slots_[static_cast<usize>(selected_)].empty();) ++selected_;  // On to what is missing
+    if (!gpu_check_ && !gpu_problem_) gpu_check_ = std::make_unique<GpuCheck>();
+}
+
+// Says once, before the long work, that the game would not start on this PC. It does not forbid to install: a newer driver
+// may be all that is needed. Returns whether there is a message now.
+bool Launcher::warn_about_gpu() {
+    if (gpu_check_) {
+        gpu_check_->thread.join();
+        gpu_problem_ = std::move(gpu_check_->problem);
+        gpu_check_.reset();
+    }
+    if (gpu_warned_ || !gpu_problem_ || gpu_problem_->empty()) return false;
+    gpu_warned_ = true;
+    tell("Before you install", *gpu_problem_ + "\n\nYou can install the game now, but it will not start until this is solved.");
+    return true;
+}
+
 void Launcher::choose_file(Slot slot) {
     struct Request {
         Launcher* launcher;
@@ -267,8 +295,7 @@ void Launcher::set_slot(Slot slot, const fs::path& path) {
         const u64 size = fs::file_size(path, ec);
         sizes_[index] = ec ? "" : size_text(size);
     }
-    if (screen_ != Screen::Install) return;
-    for (selected_ = 0; selected_ < kSlots && !slots_[static_cast<usize>(selected_)].empty();) ++selected_;  // On to what is missing
+    if (screen_ == Screen::Install) open_install();
 }
 
 void Launcher::add_file(const fs::path& path) {
@@ -281,7 +308,7 @@ void Launcher::add_file(const fs::path& path) {
     else if (extension == ".NSP") slot = kUpdate;
     else if (extension == ".KEYS") slot = kKeys;
     if (screen_ == Screen::Options && !save_options()) return;
-    screen_ = Screen::Install;
+    open_install();
     if (slot) set_slot(*slot, fs::absolute(path));
     else tell("This file is not needed", path.filename().string() + " is not an .xci, an .nsp or a .keys file.");
 }
@@ -420,6 +447,7 @@ void Launcher::update(double seconds) {
     seconds_ = seconds;
     if (screen_ == Screen::Progress && installation_->ended) installation_ended();
     if (screen_ == Screen::Starting) watch_game();
+    if (screen_ == Screen::Install && !message_ && gpu_check_ && gpu_check_->ended) warn_about_gpu();
     if (screen_ == Screen::Menu) {
         const float way = shorter_way(static_cast<float>(selected_) - turn_, rows());
         turn_ += way * (1 - std::exp(-elapsed * 14));

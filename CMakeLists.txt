@@ -110,6 +110,7 @@ target_include_directories(b2_platform PUBLIC src)
 target_link_libraries(b2_platform PUBLIC b2_common SDL3::SDL3-static b2_warnings)
 
 add_library(b2_gfx STATIC
+    src/gfx/gpu_caps.cpp
     src/gfx/vk_context.cpp
     src/gfx/tegra_swizzle.cpp
     src/gfx/astc_decoder.cpp
@@ -170,7 +171,7 @@ add_executable(b2_launcher WIN32
     src/tools/b2_launcher/canvas.cpp
     src/tools/b2_launcher/launcher.rc
 )
-target_link_libraries(b2_launcher PRIVATE b2_install b2_platform b2_common b2_warnings d2d1 d3d11 dxgi dwrite dxguid)
+target_link_libraries(b2_launcher PRIVATE b2_install b2_gfx b2_platform b2_common b2_warnings d2d1 d3d11 dxgi dwrite dxguid)
 if(MINGW)
     target_link_options(b2_launcher PRIVATE -Wl,-Xlink=/pdbaltpath:b2_launcher.pdb)  # Without the folders of who builds it
 endif()

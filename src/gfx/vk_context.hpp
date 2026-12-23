@@ -44,6 +44,7 @@ public:
     VkContext(const VkContext&) = delete;
     VkContext& operator=(const VkContext&) = delete;
 
+    // `err` is a text for the player.
     bool init(const VkContextConfig& cfg, std::string& err);
     void shutdown();
 
@@ -66,19 +67,23 @@ public:
     const std::vector<VkImage>& swapchain_images() const { return swapchain_images_; }
     const std::vector<VkImageView>& swapchain_views() const { return swapchain_views_; }
 
-    bool has_extended_dynamic_state3() const { return has_eds3_; }
-    bool has_vertex_input_dynamic_state() const { return has_vids_; }
-    bool has_color_write_enable() const { return has_cwe_; }
-    bool has_precise_occlusion_query() const { return has_precise_occlusion_; }
+    // What was turned on. See gpu_caps.hpp for the ones that may be missing.
+    const VkPhysicalDeviceFeatures& features() const { return features_; }
+    const VkPhysicalDeviceLimits& limits() const { return limits_; }
+    bool image_format_has(VkFormat format, VkFormatFeatureFlags needed) const;
     // Shaders can be compiled on their own and linked into a pipeline at once
     bool has_pipeline_library() const { return has_pipeline_library_; }
     const std::string& device_name() const { return device_name_; }
 
-    u32 find_memory_type(u32 type_bits, VkMemoryPropertyFlags props) const;
+    // The first memory type in `type_bits` that has all of `props` and none of `without`, or UINT32_MAX.
+    u32 find_memory_type(u32 type_bits, VkMemoryPropertyFlags props, VkMemoryPropertyFlags without = 0) const;
 
     // Creates a buffer whose storage is `ptr` itself, so later CPU writes reach the GPU without a copy.
     // Fails when VK_EXT_external_memory_host is missing or ptr / size are not aligned (4 KiB on most GPUs).
     bool import_host_buffer(void* ptr, VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer& buf, VkDeviceMemory& mem) const;
+
+    // Prints why the game cannot go on and, when it has a window, also shows it in a dialog.
+    void show_error(const std::string& message) const;
 
     // Makes the swapchain match the window, recreating it if a resize made it stale. False while minimized.
     bool ensure_swapchain();
@@ -90,6 +95,7 @@ public:
 
 private:
     bool create_window(std::string& err);
+    bool pick_gpu(std::string& err);
     void set_window_mode(b2::platform::WindowMode mode);
     bool create_swapchain(u32 w, u32 h, std::string& err);
     void destroy_swapchain();
@@ -122,10 +128,8 @@ private:
     std::vector<VkImage> swapchain_images_;
     std::vector<VkImageView> swapchain_views_;
 
-    bool has_eds3_ = false;
-    bool has_vids_ = false;
-    bool has_cwe_ = false;
-    bool has_precise_occlusion_ = false;
+    VkPhysicalDeviceFeatures features_{};
+    VkPhysicalDeviceLimits limits_{};
     bool has_pipeline_library_ = false;
     VkDeviceSize host_import_align_ = 0;  // 0 = VK_EXT_external_memory_host not available
 };

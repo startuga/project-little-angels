@@ -44,6 +44,7 @@ private:
     enum class Entry { Play, Install, Options, Quit };
     enum Slot { kXci, kUpdate, kKeys, kFolder, kSlots };
     struct Installation;
+    struct GpuCheck;
     struct Message {
         std::string title, text;
         bool question = false;
@@ -58,6 +59,8 @@ private:
 
     void select(const Spot& spot);
     void show_menu(Entry selected);
+    void open_install();
+    bool warn_about_gpu();
     void open_options();
     void change_option(int direction);
     bool save_options();
@@ -97,6 +100,9 @@ private:
     std::array<std::filesystem::path, kSlots> slots_;
     std::array<std::string, kSlots> sizes_;
     std::unique_ptr<Installation> installation_;
+    std::unique_ptr<GpuCheck> gpu_check_;  // Only while it runs
+    std::optional<std::string> gpu_problem_;  // Empty text when a card of this PC can run the game
+    bool gpu_warned_ = false;
 
     std::unique_ptr<platform::SettingsFile> settings_;
     std::vector<platform::Option> options_;
