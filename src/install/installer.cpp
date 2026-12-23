@@ -119,7 +119,7 @@ fs::path destination_in(const fs::path& folder, const fs::path& launcher_folder)
     return destination;
 }
 
-void install_game(const InstallRequest& request, const fs::path& launcher, const InstallEvents& events) {
+void install_game(const InstallRequest& request, const fs::path& launcher, const InstallEvents& events) try {
     const fs::path launcher_folder = launcher.parent_path();
     if (!cpu_has_fma3()) throw InstallError(kNeedsFma3);
     if (!has_engine(launcher_folder)) throw InstallError("The \"engine\" folder is missing. Extract the whole installer first.");
@@ -160,6 +160,10 @@ void install_game(const InstallRequest& request, const fs::path& launcher, const
     settings.set("game", "romfs", "game\\romfs");
     if (settings.values().save_dir.empty()) settings.set("game", "save", "savedata");
     if (!settings.save()) throw InstallError("Could not write " + settings.path().string() + ".");
+} catch (const fs::filesystem_error& e) {
+    const fs::path& path = e.path2().empty() ? e.path1() : e.path2();  // The second one is where a copy goes
+    throw InstallError("Could not write " + path.string() + ".\nAnother program may be using it, or the folder may be protected: try another folder.\n\n" +
+                       e.code().message());
 }
 
 }  // namespace b2::install

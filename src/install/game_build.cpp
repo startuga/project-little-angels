@@ -87,21 +87,24 @@ void run(const Job& job, const std::function<bool()>& cancelled, const std::wstr
     if (code != 0) throw InstallError("Compiling the game failed (code " + std::to_string(code) + "):\n" + last_lines(log));
 }
 
-// Calls work(i) for 0 <= i < count on several threads and passes on the first failure.
+// Calls work(i, failed) for 0 <= i < count on several threads and passes on the first failure. `failed` tells the others
+// to stop what they are doing.
 template <typename Fn>
 void for_each_parallel(usize count, unsigned threads, Fn work) {
     std::atomic<usize> next = 0;
+    std::atomic<bool> failed = false;
     std::mutex failure_mutex;
     std::exception_ptr failure;
     std::vector<std::thread> workers;
     for (unsigned t = 0; t < std::max(threads, 1u); ++t) {
         workers.emplace_back([&] {
             try {
-                for (usize i; (i = next++) < count;) work(i);
+                for (usize i; (i = next++) < count;) work(i, failed);
             } catch (...) {
                 next = count;
                 const std::lock_guard lock(failure_mutex);
                 if (!failure) failure = std::current_exception();
+                failed = true;  // Only now: the others end with an error too, which must not take the place of this one
             }
         });
     }
@@ -155,9 +158,9 @@ void build_game(const NsoModule& game, const BuildOptions& options, const std::f
     const Job job;
     std::mutex progress_mutex;
     usize done = 0;
-    for_each_parallel(sources.size(), options.jobs ? options.jobs : default_jobs(), [&](usize i) {
+    for_each_parallel(sources.size(), options.jobs ? options.jobs : default_jobs(), [&](usize i, const std::atomic<bool>& failed) {
         const fs::path name = sources[i].path().filename();
-        run(job, options.cancelled, compile + L" -c " + name.wstring() + L" -o " + name.stem().wstring() + L".o", options.work, options.work / name.stem().concat(".log"));
+        run(job, [&] { return failed || options.cancelled(); }, compile + L" -c " + name.wstring() + L" -o " + name.stem().wstring() + L".o", options.work, options.work / name.stem().concat(".log"));
         const std::lock_guard lock(progress_mutex);
         progress(++done, total);
     });

@@ -149,6 +149,7 @@ int Launcher::rows() const {
 // ---- Input ----
 
 void Launcher::press(Action action) {
+    if (*dialog_open_) return;  // Windows takes a moment to block this window
     if (message_) {
         if (message_->question && (action == Action::Left || action == Action::Right)) message_->yes = action == Action::Left;
         if (action != Action::Ok && action != Action::Back) return;
@@ -186,7 +187,10 @@ void Launcher::press(Action action) {
             break;
         case Screen::Progress:
             if (action == Action::Back && !installation_->cancel) {
-                message_ = {.title = "Stop the installation?", .text = "What was already extracted from the game stays for the next time.",
+                const bool extracting = installation_->step == install::InstallStep::Extract;
+                message_ = {.title = "Stop the installation?",
+                            .text = extracting ? "What was extracted from the game until now will be deleted."
+                                               : "What was already extracted from the game stays for the next time.",
                             .question = true, .accepted = &Launcher::stop_installation};
             }
             break;
@@ -257,6 +261,7 @@ bool Launcher::warn_about_gpu() {
 void Launcher::choose_file(Slot slot) {
     struct Request {
         Launcher* launcher;
+        std::weak_ptr<bool> open;  // Gone together with the launcher
         Slot slot;
         std::string path;
         std::string error;
@@ -268,12 +273,16 @@ void Launcher::choose_file(Slot slot) {
         else if (*files) request->path = *files;
         SDL_RunOnMainThread([](void* d) {
             const std::unique_ptr<Request> r(static_cast<Request*>(d));
+            const std::shared_ptr<bool> open = r->open.lock();
+            if (!open) return;
+            *open = false;
             if (!r->error.empty()) r->launcher->tell("The dialog did not open", r->error);
             else if (!r->path.empty()) r->launcher->set_slot(r->slot, r->path);
         }, request, false);
     };
     static constexpr SDL_DialogFileFilter kFilters[] = {{"Cartridge dump (*.xci)", "xci"}, {"Update dump (*.nsp)", "nsp"}, {"Console keys (*.keys)", "keys"}};
-    auto* request = new Request{this, slot, {}, {}};
+    auto* request = new Request{this, dialog_open_, slot, {}, {}};
+    *dialog_open_ = true;
     if (slot == kFolder) SDL_ShowOpenFolderDialog(chosen, request, window_, nullptr, false);
     else SDL_ShowOpenFileDialog(chosen, request, window_, &kFilters[slot], 1, nullptr, false);
 }
@@ -299,7 +308,7 @@ void Launcher::set_slot(Slot slot, const fs::path& path) {
 }
 
 void Launcher::add_file(const fs::path& path) {
-    if (!can_install_ || installation_ || message_) return;
+    if (!can_install_ || installation_ || message_ || screen_ == Screen::Starting) return;
     std::error_code ec;
     const std::string extension = upper_extension(path);
     std::optional<Slot> slot;

@@ -48,8 +48,18 @@ ImageMemory::ImageMemory() = default;
 ImageMemory::~ImageMemory() = default;
 
 ImageMemory::Allocation ImageMemory::allocate(const VkContext& vk, const VkMemoryRequirements& req, bool can_share) {
-    const u32 type = vk.find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     const bool share = can_share && req.size <= kMaxSharedSize;
+    // When the memory of the graphics card is full, the PC's own memory also works, only slower
+    for (const u32 type : {vk.find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                           vk.find_memory_type(req.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)}) {
+        if (type == UINT32_MAX) continue;
+        const Allocation a = allocate_from(vk.device(), type, req, share);
+        if (a.memory != VK_NULL_HANDLE) return a;
+    }
+    return {};
+}
+
+ImageMemory::Allocation ImageMemory::allocate_from(VkDevice device, u32 type, const VkMemoryRequirements& req, bool share) {
     Allocation a{};
     a.size = req.size;
     if (share) {
@@ -65,7 +75,7 @@ ImageMemory::Allocation ImageMemory::allocate(const VkContext& vk, const VkMemor
     if (share) {
         mai.allocationSize = kBlockSize;
         auto block = std::make_unique<Block>();
-        if (vkAllocateMemory(vk.device(), &mai, nullptr, &block->memory) == VK_SUCCESS) {
+        if (vkAllocateMemory(device, &mai, nullptr, &block->memory) == VK_SUCCESS) {
             block->memory_type = type;
             block->free_ranges[0] = kBlockSize;
             block->take(req.size, req.alignment, a.offset);
@@ -76,11 +86,7 @@ ImageMemory::Allocation ImageMemory::allocate(const VkContext& vk, const VkMemor
         }
     }
     mai.allocationSize = req.size;
-    if (vkAllocateMemory(vk.device(), &mai, nullptr, &a.memory) == VK_SUCCESS) return a;
-    // The memory of the graphics card is full: the PC's own memory also works, only slower
-    a.memory = VK_NULL_HANDLE;
-    mai.memoryTypeIndex = vk.find_memory_type(req.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (mai.memoryTypeIndex != UINT32_MAX && vkAllocateMemory(vk.device(), &mai, nullptr, &a.memory) != VK_SUCCESS) a.memory = VK_NULL_HANDLE;
+    if (vkAllocateMemory(device, &mai, nullptr, &a.memory) != VK_SUCCESS) a.memory = VK_NULL_HANDLE;
     return a;
 }
 

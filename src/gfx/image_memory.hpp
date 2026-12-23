@@ -9,7 +9,7 @@
 
 namespace b2::gfx {
 
-// Device memory for images. Small images share 64 MiB blocks: one vkAllocateMemory per texture takes about 0.1 ms, a
+// Memory for images, on the graphics card while it has room. Small images share 64 MiB blocks: one vkAllocateMemory per texture takes about 0.1 ms, a
 // scene change creates hundreds of them, and many drivers allow only 4096 allocations in total.
 class ImageMemory {
 public:
@@ -34,6 +34,8 @@ public:
     void shutdown(VkDevice device);
 
 private:
+    Allocation allocate_from(VkDevice device, u32 type, const VkMemoryRequirements& req, bool share);
+
     static constexpr VkDeviceSize kBlockSize = 64ULL * 1024ULL * 1024ULL;
     static constexpr VkDeviceSize kMaxSharedSize = 16ULL * 1024ULL * 1024ULL;
     static constexpr u32 kMaxEmptyBlocks = 4;  // Kept for the next scene

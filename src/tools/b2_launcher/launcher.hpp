@@ -99,6 +99,7 @@ private:
 
     std::array<std::filesystem::path, kSlots> slots_;
     std::array<std::string, kSlots> sizes_;
+    std::shared_ptr<bool> dialog_open_ = std::make_shared<bool>(false);
     std::unique_ptr<Installation> installation_;
     std::unique_ptr<GpuCheck> gpu_check_;  // Only while it runs
     std::optional<std::string> gpu_problem_;  // Empty text when a card of this PC can run the game

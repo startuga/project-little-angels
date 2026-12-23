@@ -345,6 +345,36 @@ void test_image_memory(b2::gfx::VkContext& vk) {
     memory.shutdown(vk.device());
 }
 
+// Small images share blocks in the memory of the PC too, where they go when the graphics card is full.
+void test_image_memory_of_a_full_card(b2::gfx::VkContext& vk) {
+    static const auto real_allocate = vkAllocateMemory;
+    static b2::u32 pc_type, granted = 0;
+    pc_type = vk.find_memory_type(~0u, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (pc_type == UINT32_MAX) {
+        std::printf("  [image memory] the card has no memory of its own, skipped\n");
+        return;
+    }
+    vkAllocateMemory = [](VkDevice dev, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* callbacks, VkDeviceMemory* out) {
+        if (info->memoryTypeIndex != pc_type) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        ++granted;
+        return real_allocate(dev, info, callbacks, out);
+    };
+    b2::gfx::ImageMemory memory;
+    std::vector<b2::gfx::ImageMemory::Allocation> live;
+    const VkMemoryRequirements req{1ULL << 20, 1024, ~0u};
+    for (int i = 0; i < 200; ++i) live.push_back(memory.allocate(vk, req, true));
+    for (const auto& a : live) CHECK(a.memory != VK_NULL_HANDLE);
+    CHECK(granted == 4);  // Of 64 MiB each
+    live.push_back(memory.allocate(vk, req, false));
+    CHECK(live.back().memory != VK_NULL_HANDLE && live.back().block == nullptr);
+    for (const auto& a : live) memory.release(vk.device(), a);
+    memory.shutdown(vk.device());
+
+    vkAllocateMemory = [](VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory*) { return VK_ERROR_OUT_OF_DEVICE_MEMORY; };
+    CHECK(memory.allocate(vk, req, true).memory == VK_NULL_HANDLE);
+    vkAllocateMemory = real_allocate;
+}
+
 void test_maxwell_shader_compiler(b2::gfx::VkContext& vk) {
     // 1. Synthetic minimal Maxwell Vertex Shader (clean-room unit test):
     //    ALD R0..R3 from attr 0 (0x80..0x8C), AST R0..R3 to gl_Position (0x70..0x7C), EXIT
@@ -951,6 +981,7 @@ void test_vk_headless_context() {
         test_shader_parts_shared_wait();
         test_shader_parts(vk);
         test_image_memory(vk);
+        test_image_memory_of_a_full_card(vk);
     }
     vk.shutdown();
     CHECK(!ok || b2::gfx::check_this_pc().empty());  // The installer agrees with the game
