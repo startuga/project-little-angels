@@ -1,6 +1,7 @@
 #include "recomp/lifter.hpp"
 
 #include "aarch64/decode.hpp"
+#include "recomp/game_patches.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1320,7 +1321,12 @@ void emit_function_cpp(const NsoModule& nso,
         if (opts.emit_pc_comments) {
             os << "    // 0x" << std::hex << d.pc << std::dec << ": " << a64::format_insn(d) << "\n";
         }
-        emit_insn(d, prog, fn, jt_map, os, stats);
+        const GamePatch* patch = find_game_patch(d.pc, d.raw);
+        if (!patch || !patch->replaces) emit_insn(d, prog, fn, jt_map, os, stats);
+        if (patch) {
+            os << "    " << patch->code << "  // Change to the game\n";
+            ++stats.game_patches;
+        }
     }
     os << "}\n\n";
     ++stats.functions_emitted;

@@ -13,6 +13,7 @@
 #include <random>
 #include <sstream>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -292,16 +293,16 @@ void test_reciprocal_estimates() {
            "Double-precision estimates");
 }
 
-std::string lift_one(b2::u32 raw) {
+std::string lift_one(b2::u32 raw, b2::u64 pc = 0) {
     b2::NsoModule nso{};
     nso.header.text = {0, 0, 16};
-    nso.image.assign(0x100, 0);
+    nso.image.assign(pc + 0x100, 0);
     const b2::u32 insns[2] = {raw, 0xD65F03C0u};
-    std::memcpy(nso.image.data(), insns, sizeof(insns));
+    std::memcpy(nso.image.data() + pc, insns, sizeof(insns));
     b2::analysis::ProgramAnalysis prog{};
     b2::analysis::Function fn{};
-    fn.start = 0;
-    fn.end = 8;
+    fn.start = pc;
+    fn.end = pc + 8;
     std::ostringstream oss;
     b2::recomp::RecompStats stats{};
     b2::recomp::emit_function_cpp(nso, prog, fn, b2::recomp::RecompOptions{}, oss, stats);
@@ -326,6 +327,44 @@ void test_reciprocal_estimate_lifting() {
     expect(std::fabs(r.f32_at(0) * 0.75f - 1.0f) < 1e-6f && std::fabs(r.f32_at(1) - 1.0f) < 1e-6f &&
            std::fabs(r.f32_at(2) * 1234.5f - 1.0f) < 1e-6f, "FRECPE + 2x FRECPS converges to 1/x");
     expect(std::isinf(r.f32_at(3)), "FRECPE + 2x FRECPS of zero stays infinite");
+}
+
+// The changes to the game only go where the expected instruction is
+void test_game_patches() {
+    const std::string loop = lift_one(0xb7280168u, 0x99146c);  // TBNZ x8, #37
+    expect(loop.find("!scenes_at_60()) goto L_991498;") != std::string::npos && loop.find("dispatch_indirect") == std::string::npos,
+           "A change takes the place of the instruction");
+    const std::string step = lift_one(0x11000500u, 0x7b47d0);  // ADD w0, w8, #1
+    const auto add = step.find("0x1u"), patch = step.find("scene_base_step");
+    expect(add != std::string::npos && patch != std::string::npos && add < patch, "A change goes after the instruction");
+    expect(lift_one(0x11000900u, 0x7b47d0).find("scene_") == std::string::npos, "Another instruction there stays as it is");
+    expect(lift_one(0x11000500u, 0x7b47d4).find("scene_") == std::string::npos, "The same instruction elsewhere stays as it is");
+}
+
+// The flag for "a scene is running" is also on during recorded movies, which stay at 30
+void test_scenes_at_60() {
+    expect(mem_reserve_arena(0x2000000) && mem_commit_range(0x1866000, 0xb000), "Memory for the variables of the game");
+    const u64 old_base = std::exchange(g_image_base, 0);
+    constexpr u64 kFlags = 0x1870000, kMovie = 0x1870100, kClock = 0x1870200;
+    mem_write<u64>(0x18668e0, kFlags);
+    mem_write<u64>(0x18694b0, kMovie);
+    mem_write<u64>(0x1867708, kClock);
+    mem_write<float>(kClock + 0xc8, 1.0f);
+    const auto state = [](bool chosen, bool scene, bool movie) {
+        g_game_options.scenes_60fps = chosen;
+        mem_write<u64>(kFlags, scene ? u64{1} << 37 : ~(u64{1} << 37));
+        mem_write<u32>(kMovie, movie ? 1 : 0);
+        return scenes_at_60();
+    };
+    expect(!state(false, true, false) && scene_base_step(2) == 2 && scene_step(2.0f) == 2.0f, "Original: scenes at 30");
+    expect(!state(true, false, false) && scene_base_step(1) == 1, "Outside of the scenes nothing changes");
+    expect(!state(true, true, true) && scene_base_step(2) == 2, "Recorded movies stay at 30");
+    expect(state(true, true, false) && scene_base_step(2) == 1 && scene_step(2.0f) == 1.0f, "Scenes at 60");
+    mem_write<float>(kClock + 0xc8, 2.0f);
+    expect(scene_base_step(2) == 2 && scene_step(2.0f) == 2.0f, "A computer that only reaches 30 gets the original steps");
+    g_game_options = {};
+    g_image_base = old_base;
+    mem_release_arena();
 }
 
 void test_lifter_smoke() {
@@ -470,6 +509,8 @@ int main() {
     test_reciprocal_estimates();
     test_reciprocal_estimate_lifting();
     test_lifter_smoke();
+    test_game_patches();
+    test_scenes_at_60();
     test_hle_rand_range();
     test_hle_static_guard();
     test_range_heap();

@@ -31,6 +31,7 @@ struct Settings {
     u32 internal_height = kInternalHeights[0];
     u32 shadow_scale = 1;  // Times the original
     u32 anisotropy = kAnisotropies[0];
+    bool cutscenes_60fps = false;  // The original draws them at 30
     u32 monitor = 1;  // 1 = main monitor
     bool vsync = true;
 

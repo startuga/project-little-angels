@@ -7,6 +7,7 @@
 #include "platform/settings.hpp"
 #include "runtime/cpu_context.hpp"
 #include "runtime/dispatch.hpp"
+#include "runtime/game_options.hpp"
 #include "runtime/image_loader.hpp"
 #include "runtime/memory.hpp"
 
@@ -112,6 +113,7 @@ static void apply_settings(const b2::platform::Settings& s) {
     gfx.anisotropy = s.anisotropy;
     gfx.monitor = s.monitor;
     gfx.vsync = s.vsync;
+    b2::rt::g_game_options.scenes_60fps = s.cutscenes_60fps;
     auto& audio = b2::platform::audio_config();
     audio.master_volume = static_cast<float>(s.volume) / 100.0f;
     audio.muted = s.mute;

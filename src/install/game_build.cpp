@@ -5,6 +5,7 @@
 #include "install/source.hpp"
 #include "loader/eh_frame.hpp"
 #include "loader/mod0.hpp"
+#include "recomp/game_patches.hpp"
 #include "recomp/lifter.hpp"
 
 #include <windows.h>
@@ -124,6 +125,7 @@ void translate(const NsoModule& game, const fs::path& folder) {
         throw InstallError("Could not translate the program of the game: " + error);
     }
     if (stats.insns_unsupported != 0) throw InstallError("The program of the game has instructions that are not supported.");
+    if (stats.game_patches != recomp::game_patch_count()) throw InstallError("The program of the game is not the expected version.");
 }
 
 }  // namespace

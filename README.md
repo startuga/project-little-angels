@@ -17,6 +17,14 @@ cmake --build --preset clang-release
 ctest --test-dir build/clang-release --output-on-failure
 ```
 
+## Alterações ao jogo
+O jogo é traduzido instrução a instrução, tal como é. As poucas alterações estão em `src/recomp/game_patches.cpp`, cada uma
+presa ao endereço e à instrução que o jogo lá tem, e só fazem alguma coisa quando o jogador escolhe a opção respetiva
+(`src/runtime/game_options.hpp`). Depois de mudar essa lista é preciso traduzir outra vez:
+```powershell
+build/mingw-release/b2_recomp.exe <main da v1.2.0> generated --shards 96
+```
+
 ## Instalador e launcher
 ```powershell
 cmake --build --preset mingw-release --target b2_package

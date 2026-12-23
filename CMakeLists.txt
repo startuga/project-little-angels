@@ -92,6 +92,7 @@ target_link_libraries(b2_analysis PUBLIC b2_loader b2_aarch64 b2_common b2_warni
 add_library(b2_runtime STATIC
     src/runtime/memory.cpp
     src/runtime/dispatch.cpp
+    src/runtime/game_options.cpp
     src/runtime/image_loader.cpp
 )
 target_include_directories(b2_runtime PUBLIC src)
@@ -137,6 +138,7 @@ target_include_directories(b2_hle PUBLIC src)
 target_link_libraries(b2_hle PUBLIC b2_gfx b2_platform b2_runtime b2_common b2_warnings)
 
 add_library(b2_recomp_lib STATIC
+    src/recomp/game_patches.cpp
     src/recomp/lifter.cpp
 )
 target_include_directories(b2_recomp_lib PUBLIC src)

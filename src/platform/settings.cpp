@@ -130,6 +130,12 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         s.anisotropy = times;
         return true;
     }
+    if (is("video", "cutscene_fps")) {
+        const bool original = value == "30" || same_text(value, "original");
+        if (!original && value != "60") return false;
+        s.cutscenes_60fps = !original;
+        return true;
+    }
     if (is("video", "monitor")) return parse_number<u32>(value, 1, 16, s.monitor);
     if (is("video", "vsync")) return parse_switch(value, s.vsync);
     if (is("audio", "volume")) return parse_number<u32>(value, 0, 100, s.volume);
@@ -184,6 +190,9 @@ shadow_resolution = original
 ; Anisotropic filtering, which keeps floors and walls sharp when seen from the side: original, 2x, 4x, 8x or 16x.
 ; If something looks wrong, go back to original.
 anisotropic_filtering = original
+; Pictures per second of the cutscenes: original (30) or 60. The few that are recorded movies stay at 30.
+; If something looks wrong, go back to original.
+cutscene_fps = original
 ; 1 is the main monitor
 monitor = 1
 ; off lowers the delay a little, but the picture may tear

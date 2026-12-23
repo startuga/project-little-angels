@@ -22,6 +22,7 @@ struct RecompStats {
     u64 plt_thunks_emitted = 0;
     u64 insns_lifted = 0;
     u64 insns_unsupported = 0;
+    u64 game_patches = 0;  // See recomp/game_patches.hpp
     std::map<std::string, u64> unsupported_mnemonics;
 };
 

@@ -2,6 +2,7 @@
 
 #include "runtime/cpu_context.hpp"
 #include "runtime/dispatch.hpp"
+#include "runtime/game_options.hpp"
 #include "runtime/memory.hpp"
 
 #include <algorithm>

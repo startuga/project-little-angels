@@ -2,6 +2,7 @@
 #include "loader/eh_frame.hpp"
 #include "loader/mod0.hpp"
 #include "loader/nso.hpp"
+#include "recomp/game_patches.hpp"
 #include "recomp/lifter.hpp"
 
 #include <chrono>
@@ -72,6 +73,7 @@ int main(int argc, char** argv) {
               << " (" << opts.num_shards << " shards) in " << secs << "s\n";
     std::cout << "[b2_recomp] Instructions lifted: " << stats.insns_lifted
               << ", unsupported: " << stats.insns_unsupported << "\n";
+    std::cout << "[b2_recomp] Changes to the game: " << stats.game_patches << " of " << b2::recomp::game_patch_count() << "\n";
 
     if (!stats.unsupported_mnemonics.empty()) {
         std::cout << "[b2_recomp] Unsupported mnemonics:\n";

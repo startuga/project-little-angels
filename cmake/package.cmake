@@ -21,8 +21,8 @@ foreach(file IN LISTS compiled)
 endforeach()
 
 # The headers that the translated game includes
-foreach(header common/types.hpp runtime/recomp_helpers.hpp runtime/cpu_context.hpp runtime/dispatch.hpp runtime/memory.hpp
-               hle/hle_registry.hpp)
+foreach(header common/types.hpp runtime/recomp_helpers.hpp runtime/cpu_context.hpp runtime/dispatch.hpp runtime/game_options.hpp
+               runtime/memory.hpp hle/hle_registry.hpp)
     get_filename_component(folder "${header}" DIRECTORY)
     file(COPY "${SOURCE}/src/${header}" DESTINATION "${engine}/include/${folder}")
 endforeach()
