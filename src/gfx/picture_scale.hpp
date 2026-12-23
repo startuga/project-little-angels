@@ -8,8 +8,10 @@
 namespace b2::gfx {
 
 inline constexpr u32 kGameWidth = 1280, kGameHeight = 720;  // The size the game draws at
+// The one picture with all its shadows: up to 10 m away in the upper half, up to 40 m in the lower one
+inline constexpr u32 kShadowWidth = 1024, kShadowHeight = 2048;
 
-// How much larger than in the game a picture is, given by its height because 1080p is not a whole number of times 720p.
+// How much larger than in the game a picture is: `height` lines for each 720, because 1080p is not a whole number of times 720p.
 struct PictureScale {
     u32 height = kGameHeight;
 

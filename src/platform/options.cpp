@@ -73,6 +73,14 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     add("video", "internal_resolution", "Internal Resolution", "Size the game draws at. If something looks wrong, go back to Original.",
         std::move(internal), s.internal_height == kInternalHeights[0] ? "original" : written({s.internal_height * 16 / 9, s.internal_height}));
 
+    std::vector<Choice> shadows = {{"original", "Original (" + std::to_string(kShadowSize) + ")"}};
+    for (u32 i = 2; i <= kMaxShadowScale; ++i) {
+        const std::string times = std::to_string(i) + "x";
+        shadows.push_back({times, times + " (" + std::to_string(kShadowSize * i) + ")"});
+    }
+    add("video", "shadow_resolution", "Shadow Resolution", "More detail and less flicker in the shadows. If something looks wrong, go back to Original.",
+        std::move(shadows), s.shadow_scale == 1 ? "original" : std::to_string(s.shadow_scale) + "x");
+
     std::vector<Choice> monitor_choices;
     for (u32 i = 1; i <= std::max(monitors, s.monitor); ++i) monitor_choices.push_back({std::to_string(i), i == 1 ? "1 (main)" : std::to_string(i)});
     add("video", "monitor", "Monitor", "Where the game appears.", std::move(monitor_choices), std::to_string(s.monitor));

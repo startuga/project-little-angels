@@ -603,6 +603,7 @@ struct NvnVulkanEngine {
     std::mutex mtx;
     VkContext vk;
     ImageMemory image_memory;  // Outlives the textures
+    PictureScale shadow_scale;
     std::unique_ptr<VkImageBacking> half_picture;  // See halve_picture
     bool initialized = false;
     bool window_origin_upper_left = false;  // NVN default 0 = LOWER_LEFT
@@ -812,6 +813,13 @@ struct NvnVulkanEngine {
         std::string err;
         if (!vk.init(vcfg, err)) start_failed(err);
         if (cfg.internal_height != kGameHeight) std::fprintf(stderr, "[b2_gfx] Internal resolution: %ux%u\n", cfg.internal_height * 16 / 9, cfg.internal_height);
+        if (cfg.shadow_scale > 1) {
+            const VkPhysicalDeviceLimits& l = vk.limits();
+            const u32 tallest = std::min({l.maxImageDimension2D, l.maxFramebufferHeight, l.maxViewportDimensions[1]});
+            const u32 times = std::clamp(tallest / kShadowHeight, 1u, cfg.shadow_scale);
+            shadow_scale.height = kGameHeight * times;
+            std::fprintf(stderr, "[b2_gfx] Shadow resolution: %ux%s\n", times, times < cfg.shadow_scale ? ", the most this graphics card can do" : "");
+        }
 
         VkDevice dev = vk.device();
         const auto need = [&](VkResult r, const char* what) {
@@ -1473,6 +1481,11 @@ struct NvnVulkanEngine {
                vk.image_format_has(t.vk_format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT);
     }
 
+    static bool is_shadow_map(const NvnTexture& t) {
+        return t.is_depth && t.width == kShadowWidth && t.height == kShadowHeight && t.target == 1 && t.levels == 1 && !t.has_packaged &&
+               !is_linear_tex(t.flags, t.stride, t.has_packaged);
+    }
+
     static VkRect2D scaled_rect(PictureScale s, i64 x, i64 y, i64 w, i64 h) {
         const i32 left = s.edge(x), top = s.edge(y);
         return {{left, top}, {static_cast<u32>(s.edge(x + w) - left), static_cast<u32>(s.edge(y + h) - top)}};
@@ -1557,12 +1570,13 @@ struct NvnVulkanEngine {
                 usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
             }
 
+            PictureScale scale = is_screen_picture(t) ? PictureScale{nvn_config().internal_height}
+                                 : is_shadow_map(t)   ? shadow_scale
+                                                      : PictureScale{};
             auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
             ici.flags = create_flags;
             ici.imageType = img_type;
             ici.format = t.vk_format;
-            const PictureScale scale = is_screen_picture(t) ? PictureScale{nvn_config().internal_height} : PictureScale{};
-            ici.extent = {static_cast<u32>(scale.edge(std::max(1u, t.width))), static_cast<u32>(scale.edge(std::max(1u, t.height))), img_depth};
             ici.mipLevels = std::max(1u, t.levels);
             ici.arrayLayers = t.array_layers;
             ici.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1570,23 +1584,22 @@ struct NvnVulkanEngine {
             ici.usage = usage;
             ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-            VkImage img = VK_NULL_HANDLE;
-            if (vkCreateImage(dev, &ici, nullptr, &img) != VK_SUCCESS) {
-                std::fprintf(stderr, "[b2_gfx] WARNING: vkCreateImage failed for fmt=%u (%ux%u)\n",
-                             t.nvn_format, t.width, t.height);
-                return;
-            }
-
-            VkMemoryRequirements req{};
-            vkGetImageMemoryRequirements(dev, img, &req);
             // Only a block-linear texture from CPU memory is sure to be written whole before the game reads it.
             const bool filled_by_upload = t.dirty_cpu_upload && !is_linear_tex(t.flags, t.stride, t.has_packaged) &&
                                           !t.is_depth && !t.is_stencil;
-            const ImageMemory::Allocation mem = image_memory.allocate(vk, req, filled_by_upload);
-            if (mem.memory == VK_NULL_HANDLE) {
-                std::fprintf(stderr, "[b2_gfx] ERROR: no graphics memory for a %ux%u texture\n", t.width, t.height);
-                vkDestroyImage(dev, img, nullptr);
-                return;
+            VkImage img = VK_NULL_HANDLE;
+            ImageMemory::Allocation mem{};
+            for (;; scale = {}) {  // A picture too large for the memory is made again at the size of the game
+                ici.extent = {static_cast<u32>(scale.edge(std::max(1u, t.width))), static_cast<u32>(scale.edge(std::max(1u, t.height))), img_depth};
+                if (vkCreateImage(dev, &ici, nullptr, &img) == VK_SUCCESS) {
+                    VkMemoryRequirements req{};
+                    vkGetImageMemoryRequirements(dev, img, &req);
+                    mem = image_memory.allocate(vk, req, filled_by_upload);
+                    if (mem.memory != VK_NULL_HANDLE) break;
+                    vkDestroyImage(dev, img, nullptr);
+                }
+                std::fprintf(stderr, "[b2_gfx] ERROR: could not reserve a %ux%u texture (fmt=%u)\n", ici.extent.width, ici.extent.height, t.nvn_format);
+                if (scale == PictureScale{}) return;
             }
             vkBindImageMemory(dev, img, mem.memory, mem.offset);
 
@@ -1734,7 +1747,7 @@ struct NvnVulkanEngine {
 
     // Records the copy, and leaves the pixels to convert_texture_rows(pending_rows) before the submission.
     void upload_texture_from_cpu(VkCommandBuffer cmd, NvnTexture& t) {
-        // The CPU never fills the pictures that is_screen_picture() finds: their memory only changes because of its neighbours
+        // The CPU never fills the pictures that are drawn larger: their memory only changes because of its neighbours
         if (t.image == VK_NULL_HANDLE || t.cpu_va == 0 || t.is_depth || t.is_stencil || t.backing->scale != PictureScale{}) {
             t.dirty_cpu_upload = false;
             return;

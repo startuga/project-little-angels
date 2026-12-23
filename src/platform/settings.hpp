@@ -13,6 +13,7 @@ enum class WindowMode { Window, Borderless, Fullscreen };
 
 // Heights the game can draw at, always 16:9. The first one is the original.
 inline constexpr u32 kInternalHeights[] = {720, 1080, 1440, 2160};
+inline constexpr u32 kShadowSize = 1024, kMaxShadowScale = 8;  // From the original size of the shadows to 8K
 
 // What the user can change in the settings file. The defaults keep the game as it is on the console.
 struct Settings {
@@ -27,6 +28,7 @@ struct Settings {
     u32 fullscreen_width = 0;  // 0 = the monitor's own resolution
     u32 fullscreen_height = 0;
     u32 internal_height = kInternalHeights[0];
+    u32 shadow_scale = 1;  // Times the original
     u32 monitor = 1;  // 1 = main monitor
     bool vsync = true;
 

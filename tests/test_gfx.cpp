@@ -1091,6 +1091,12 @@ void test_picture_scale() {
         CHECK(s.game_samples(0) == 0 && s.game_samples(1) == 1);
         CHECK(s.game_samples(static_cast<b2::u64>(s.edge(1280)) * s.edge(720)) == 1280u * 720u);
     }
+    // The shadows only grow by whole numbers, so that every point of the game becomes a square of equal ones
+    for (b2::i32 times = 2; times <= 8; ++times) {
+        const PictureScale s{b2::gfx::kGameHeight * static_cast<b2::u32>(times)};
+        for (const b2::i32 at : {0, 1, 1023, 1024, 2047, 2048}) CHECK(s.edge(at) == at * times);
+        CHECK(s.factor() == static_cast<float>(times));
+    }
 }
 
 void test_gpu_caps() {

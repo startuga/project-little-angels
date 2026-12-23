@@ -112,6 +112,12 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         s.internal_height = h;
         return true;
     }
+    if (is("video", "shadow_resolution")) {
+        if (same_text(value, "original")) value = "1x";
+        if (value.empty() || (value.back() != 'x' && value.back() != 'X')) return false;
+        value.remove_suffix(1);
+        return parse_number<u32>(value, 1, kMaxShadowScale, s.shadow_scale);
+    }
     if (is("video", "monitor")) return parse_number<u32>(value, 1, 16, s.monitor);
     if (is("video", "vsync")) return parse_switch(value, s.vsync);
     if (is("audio", "volume")) return parse_number<u32>(value, 0, 100, s.volume);
@@ -159,6 +165,9 @@ fullscreen_size = auto
 ; Size the game draws at: original (1280x720), 1920x1080, 2560x1440 or 3840x2160. The larger ones are sharper,
 ; but need a better graphics card. If something looks wrong, go back to original.
 internal_resolution = original
+; Detail of the shadows: original, 2x, 3x, 4x, 5x, 6x, 7x or 8x. From 2x on, thin shadows far away flicker less.
+; 8x takes 512 MB of the memory of the graphics card. If something looks wrong, go back to original.
+shadow_resolution = original
 ; 1 is the main monitor
 monitor = 1
 ; off lowers the delay a little, but the picture may tear

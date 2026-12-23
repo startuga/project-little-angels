@@ -17,6 +17,7 @@ struct NvnBackendConfig {
     u32 monitor = 1;            // 1 = main monitor
     bool vsync = true;
     u32 internal_height = 720;  // The game draws at 1280x720; more is sharper
+    u32 shadow_scale = 1;       // Times the size of the shadows of the game
     bool headless = false;
     bool uncapped = false;      // disable 60.000 Hz frame pacer (benchmarks)
     bool vk_validation = false;

@@ -190,7 +190,7 @@ void test_settings_text() {
 
     Settings s = parse_settings("\xEF\xBB\xBF[game]\r\nmain = C:\\Jogos\\Ação; #1 = (En,Ja)\\main\r\nlanguage=ZH-hant\r\n"
                                 "[Video]\n  Mode =  Fullscreen \nwindow_size = 1920 x 1080\nfullscreen_size=2560x1440\n"
-                                "internal_resolution = 3840x2160\n"
+                                "internal_resolution = 3840x2160\nshadow_resolution = 4X\n"
                                 "monitor = 2\nvsync = no\n[audio]\n; volume = 5\nvolume = 35\nmute = on\n"
                                 "[mouse]\nsensitivity = 2.5\ninvert_y = TRUE", problems);
     CHECK(problems.empty());
@@ -198,7 +198,7 @@ void test_settings_text() {
     CHECK(s.language == "zh-Hant");
     CHECK(s.window_mode == WindowMode::Fullscreen && s.monitor == 2 && !s.vsync);
     CHECK(s.window_width == 1920 && s.window_height == 1080 && s.fullscreen_width == 2560 && s.fullscreen_height == 1440);
-    CHECK(s.internal_height == 2160);
+    CHECK(s.internal_height == 2160 && s.shadow_scale == 4);
     CHECK(s.volume == 35 && s.mute && s.mouse_sensitivity == 2.5f && s.invert_mouse_y);
 
     // Nonsense keeps the default and is reported
@@ -215,6 +215,15 @@ void test_settings_text() {
         CHECK(parse_settings(std::string("[video]\ninternal_resolution = ") + size, problems) == Settings{});
     }
     CHECK(problems.size() == 4);
+
+    problems.clear();
+    CHECK(parse_settings("[video]\nshadow_resolution = Original", problems) == Settings{});
+    CHECK(parse_settings("[video]\nshadow_resolution = 8x", problems).shadow_scale == 8);
+    CHECK(problems.empty());
+    for (const char* times : {"0x", "9x", "2", "x", "", "-2x", "2.5x", "4096"}) {
+        CHECK(parse_settings(std::string("[video]\nshadow_resolution = ") + times, problems) == Settings{});
+    }
+    CHECK(problems.size() == 8);
 }
 
 void test_changing_one_setting() {
@@ -272,7 +281,7 @@ void test_options() {
     const std::vector<ScreenSize> modes = {{640, 480}, {1920, 1080}, {1280, 1024}, {1920, 1080}, {3840, 2160}, {1366, 768}};
     const auto list = [&](const Settings& s) { return list_options(s, 2, {2560, 1440}, modes); };
     const std::vector<Option> options = list(Settings{});
-    CHECK(options.size() == 11);
+    CHECK(options.size() == 12);
     for (std::size_t i = 0; i < options.size(); ++i) {
         CHECK(options[i].choices.size() >= 2);
         for (std::size_t c = 0; c < options[i].choices.size(); ++c) {
@@ -289,7 +298,8 @@ void test_options() {
     CHECK(options[1].choices.back().value == "2560x1440");
     CHECK(options[2].choices.size() == 4);
     CHECK(options[2].choices[1].value == "1366x768");
-    CHECK(options[3].current == 0 && options[3].choices[0].value == "original");  // What the game has on the console
+    for (const int i : {3, 4}) CHECK(options[i].current == 0 && options[i].choices[0].value == "original");  // What the game has on the console
+    CHECK(options[4].choices.back().label == "8x (8192)");
 
     // Values written by hand stay selected
     Settings odd;
@@ -300,10 +310,10 @@ void test_options() {
     odd.mouse_sensitivity = 1.1f;
     const std::vector<Option> custom = list(odd);
     CHECK(custom[1].choices[custom[1].current].value == "1500x850");
-    CHECK(custom[4].choices[custom[4].current].value == "3");
-    CHECK(custom[7].choices[custom[7].current].value == "37");
-    CHECK(custom[9].choices[custom[9].current].value == "1.1");
-    CHECK(custom[7].choices[custom[7].current - 1].value == "35");
+    CHECK(custom[5].choices[custom[5].current].value == "3");
+    CHECK(custom[8].choices[custom[8].current].value == "37");
+    CHECK(custom[10].choices[custom[10].current].value == "1.1");
+    CHECK(custom[8].choices[custom[8].current - 1].value == "35");
 }
 
 int main() {
