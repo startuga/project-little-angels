@@ -136,6 +136,13 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         s.cutscenes_60fps = !original;
         return true;
     }
+    if (is("video", "field_of_view")) {
+        u32 degrees = kFieldsOfView[0];
+        if (!same_text(value, "original") && !parse_number<u32>(value, 1, 180, degrees)) return false;
+        if (std::ranges::find(kFieldsOfView, degrees) == std::end(kFieldsOfView)) return false;
+        s.field_of_view = degrees;
+        return true;
+    }
     if (is("video", "monitor")) return parse_number<u32>(value, 1, 16, s.monitor);
     if (is("video", "vsync")) return parse_switch(value, s.vsync);
     if (is("audio", "volume")) return parse_number<u32>(value, 0, 100, s.volume);
@@ -193,6 +200,9 @@ anisotropic_filtering = original
 ; Pictures per second of the cutscenes: original (30) or 60. The few that are recorded movies stay at 30.
 ; If something looks wrong, go back to original.
 cutscene_fps = original
+; Field of view while playing, in degrees from top to bottom: original (50), 55, 60, 65 or 70. The larger ones show
+; more around the character. Cutscenes and menus keep their own. If something looks wrong, go back to original.
+field_of_view = original
 ; 1 is the main monitor
 monitor = 1
 ; off lowers the delay a little, but the picture may tear

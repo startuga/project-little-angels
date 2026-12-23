@@ -337,6 +337,9 @@ void test_game_patches() {
     const std::string step = lift_one(0x11000500u, 0x7b47d0);  // ADD w0, w8, #1
     const auto add = step.find("0x1u"), patch = step.find("scene_base_step");
     expect(add != std::string::npos && patch != std::string::npos && add < patch, "A change goes after the instruction");
+    expect(lift_one(0x4ea41c85u, 0xdb6310).find("camera_angle(ctx.x[19]") != std::string::npos &&
+           lift_one(0x1e2c1001u, 0xdb61f8).find("seen_angle") != std::string::npos &&
+           lift_one(0xbd405a60u, 0xe47ef0).find("seen_angle") != std::string::npos, "The field of view reaches its three places");
     expect(lift_one(0x11000900u, 0x7b47d0).find("scene_") == std::string::npos, "Another instruction there stays as it is");
     expect(lift_one(0x11000500u, 0x7b47d4).find("scene_") == std::string::npos, "The same instruction elsewhere stays as it is");
 }
@@ -363,6 +366,51 @@ void test_scenes_at_60() {
     mem_write<float>(kClock + 0xc8, 2.0f);
     expect(scene_base_step(2) == 2 && scene_step(2.0f) == 2.0f, "A computer that only reaches 30 gets the original steps");
     g_game_options = {};
+    g_image_base = old_base;
+    mem_release_arena();
+}
+
+// A larger field of view only while playing. It changes at once with a cut and little by little without one.
+void test_field_of_view() {
+    expect(mem_reserve_arena(0x2000000) && mem_commit_range(0x1866000, 0xb000), "Memory for the variables of the game");
+    const u64 old_base = std::exchange(g_image_base, 0);
+    constexpr u64 kFlags = 0x1870000, kCamera = 0x1870100, kOther = 0x1870400;
+    constexpr u64 kScripted = u64{1} << 24, kScene = u64{1} << 37, kMenu = u64{1} << 58;
+    constexpr float kDegree = 3.14159265f / 180.0f, kAngle = 50.0f * kDegree;
+    mem_write<u64>(0x18668e0, kFlags);
+    mem_write<u64>(0x18668f0, kCamera);
+    const auto picture = [](u64 flags, float place, float angle = kAngle) {  // Degrees shown
+        mem_write<u64>(kFlags, flags);
+        for (const u64 camera : {kCamera, kOther}) {
+            mem_write<float>(camera + 0x170, place);
+            mem_write<float>(camera + 0x180, place);
+            mem_write<float>(camera + 0x188, 5.0f);
+        }
+        return camera_angle(kCamera, angle) / kDegree;
+    };
+    const auto near = [](float a, float b) { return std::fabs(a - b) < 0.01f; };
+
+    picture(0, 0);
+    expect(camera_angle(kCamera, kAngle) == kAngle && seen_angle(kAngle) == kAngle, "Original: the same angle, bit by bit");
+    g_game_options.field_of_view = 65.0f;
+    expect(near(picture(0, 100), 65), "Playing after a cut");
+    expect(near(seen_angle(kAngle) / kDegree, 65) && near(camera_angle(kOther, kAngle) / kDegree, 65), "Everything agrees with the main camera");
+    const float zoomed = picture(0, 200, 30 * kDegree);
+    expect(zoomed > 39 && zoomed < 41, "Other cameras also see 1.37 times more");
+    expect(near(picture(kScene, 300), 50) && seen_angle(kAngle) == kAngle, "Scenes keep the original");
+    expect(near(picture(0, 400), 65) && near(picture(kScripted, 500), 50), "Shots without control of the character too");
+    expect(near(picture(0, 600), 65) && near(picture(kMenu, 700), 50), "And menus");
+
+    float last = 50, largest_step = 0;
+    for (int i = 0; i < 30; ++i) {
+        const float now = picture(0, 700.0f + 0.1f * static_cast<float>(i));
+        largest_step = std::max(largest_step, now - last);
+        last = now;
+    }
+    expect(near(last, 65) && largest_step < 0.6f, "Without a cut it takes half a second");
+    expect(picture(kScene, 703) > 64 && near(picture(kScene, 800), 50), "And a cut ends it");
+    g_game_options = {};
+    expect(camera_angle(kCamera, kAngle) == kAngle, "Original again");
     g_image_base = old_base;
     mem_release_arena();
 }
@@ -510,6 +558,7 @@ int main() {
     test_reciprocal_estimate_lifting();
     test_lifter_smoke();
     test_game_patches();
+    test_field_of_view();
     test_scenes_at_60();
     test_hle_rand_range();
     test_hle_static_guard();

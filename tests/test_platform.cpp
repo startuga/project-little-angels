@@ -190,7 +190,7 @@ void test_settings_text() {
 
     Settings s = parse_settings("\xEF\xBB\xBF[game]\r\nmain = C:\\Jogos\\Ação; #1 = (En,Ja)\\main\r\nlanguage=ZH-hant\r\n"
                                 "[Video]\n  Mode =  Fullscreen \nwindow_size = 1920 x 1080\nfullscreen_size=2560x1440\n"
-                                "internal_resolution = 3840x2160\nshadow_resolution = 4X\nanisotropic_filtering = 16x\ncutscene_fps = 60\n"
+                                "internal_resolution = 3840x2160\nshadow_resolution = 4X\nanisotropic_filtering = 16x\ncutscene_fps = 60\nfield_of_view = 65\n"
                                 "monitor = 2\nvsync = no\n[audio]\n; volume = 5\nvolume = 35\nmute = on\n"
                                 "[mouse]\nsensitivity = 2.5\ninvert_y = TRUE", problems);
     CHECK(problems.empty());
@@ -198,7 +198,7 @@ void test_settings_text() {
     CHECK(s.language == "zh-Hant");
     CHECK(s.window_mode == WindowMode::Fullscreen && s.monitor == 2 && !s.vsync);
     CHECK(s.window_width == 1920 && s.window_height == 1080 && s.fullscreen_width == 2560 && s.fullscreen_height == 1440);
-    CHECK(s.internal_height == 2160 && s.shadow_scale == 4 && s.anisotropy == 16 && s.cutscenes_60fps);
+    CHECK(s.internal_height == 2160 && s.shadow_scale == 4 && s.anisotropy == 16 && s.cutscenes_60fps && s.field_of_view == 65);
     CHECK(s.volume == 35 && s.mute && s.mouse_sensitivity == 2.5f && s.invert_mouse_y);
 
     // Nonsense keeps the default and is reported
@@ -244,6 +244,16 @@ void test_settings_text() {
         CHECK(parse_settings(std::string("[video]\ncutscene_fps = ") + fps, problems) == Settings{});
     }
     CHECK(problems.size() == 5);
+
+    problems.clear();
+    CHECK(parse_settings("[video]\nfield_of_view = Original", problems) == Settings{});
+    CHECK(parse_settings("[video]\nfield_of_view = 50", problems) == Settings{});
+    CHECK(parse_settings("[video]\nfield_of_view = 70", problems).field_of_view == 70);
+    CHECK(problems.empty());
+    for (const char* degrees : {"0", "62", "90", "55.5", "-55", "wide", ""}) {
+        CHECK(parse_settings(std::string("[video]\nfield_of_view = ") + degrees, problems) == Settings{});
+    }
+    CHECK(problems.size() == 7);
 }
 
 void test_changing_one_setting() {
@@ -301,7 +311,7 @@ void test_options() {
     const std::vector<ScreenSize> modes = {{640, 480}, {1920, 1080}, {1280, 1024}, {1920, 1080}, {3840, 2160}, {1366, 768}};
     const auto list = [&](const Settings& s) { return list_options(s, 2, {2560, 1440}, modes); };
     const std::vector<Option> options = list(Settings{});
-    CHECK(options.size() == 14);
+    CHECK(options.size() == 15);
     for (std::size_t i = 0; i < options.size(); ++i) {
         CHECK(options[i].choices.size() >= 2);
         for (std::size_t c = 0; c < options[i].choices.size(); ++c) {
@@ -318,11 +328,12 @@ void test_options() {
     CHECK(options[1].choices.back().value == "2560x1440");
     CHECK(options[2].choices.size() == 4);
     CHECK(options[2].choices[1].value == "1366x768");
-    for (const int i : {3, 4, 5, 6}) CHECK(options[i].current == 0 && options[i].choices[0].value == "original");  // What the game has on the console
+    for (const int i : {3, 4, 5, 6, 7}) CHECK(options[i].current == 0 && options[i].choices[0].value == "original");  // What the game has on the console
     CHECK(options[3].choices.size() == 8 && options[3].choices.back().value == "7680x4320");
     CHECK(options[4].choices[0].label == "Original (1024)" && options[4].choices.back().label == "8x (8192)");
     CHECK(options[5].choices.size() == 5 && options[5].choices.back().value == "16x");
     CHECK(options[6].choices.size() == 2 && options[6].choices.back().value == "60");
+    CHECK(options[7].choices.size() == 5 && options[7].choices[0].label == "Original (50°)" && options[7].choices.back().value == "70");
 
     // The driver can offer sizes above the one of the monitor (DSR), some of them not exactly 16:9
     const std::vector<Option> dsr = list_options(Settings{}, 1, {3840, 2160}, {{3840, 2160}, {4096, 2160}, {5431, 3055}, {7680, 4320}});
@@ -337,10 +348,10 @@ void test_options() {
     odd.mouse_sensitivity = 1.1f;
     const std::vector<Option> custom = list(odd);
     CHECK(custom[1].choices[custom[1].current].value == "1500x850");
-    CHECK(custom[7].choices[custom[7].current].value == "3");
-    CHECK(custom[10].choices[custom[10].current].value == "37");
-    CHECK(custom[12].choices[custom[12].current].value == "1.1");
-    CHECK(custom[10].choices[custom[10].current - 1].value == "35");
+    CHECK(custom[8].choices[custom[8].current].value == "3");
+    CHECK(custom[11].choices[custom[11].current].value == "37");
+    CHECK(custom[13].choices[custom[13].current].value == "1.1");
+    CHECK(custom[11].choices[custom[11].current - 1].value == "35");
 }
 
 int main() {

@@ -4,9 +4,12 @@
 
 namespace b2::rt {
 
+inline constexpr float kGameFieldOfView = 50.0f;  // Degrees from top to bottom, of most cameras while playing
+
 // What the user can choose that changes the code of the game. Set before the game starts.
 struct GameOptions {
     bool scenes_60fps = false;
+    float field_of_view = kGameFieldOfView;  // Only while playing
 };
 extern GameOptions g_game_options;
 
@@ -15,5 +18,9 @@ bool scene_running_now();  // Drawn by the game, not a recorded movie: those alw
 inline bool scenes_at_60() { return g_game_options.scenes_60fps && scene_running_now(); }
 u32 scene_base_step(u32 original);  // Sixtieths a picture lasts: 2 too when the computer only reaches 30 fps
 float scene_step(float original);  // Sixtieths the game moves in this picture. More than 1 when the computer is too slow.
+
+// Angles in radians, from the one the game wants to the one that is shown
+float camera_angle(u64 camera, float original);  // For each camera in each picture. The main one goes first.
+float seen_angle(float original);  // For what has to agree with the main camera
 
 }  // namespace b2::rt

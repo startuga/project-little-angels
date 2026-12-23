@@ -12,6 +12,8 @@ namespace {
 // Scenes at 60 fps. The game draws its scenes at 30 fps and everything else at 60, and tells them apart by the flag for
 // "a scene is running". Many functions test that flag for other reasons, so it stays, and only those that take it as a
 // pace are changed. The scene library itself knows both paces.
+//
+// Field of view. What chooses the detail of the objects and the size of the effects keeps the original angle.
 constexpr GamePatch kPatches[] = {
     // How many sixtieths a picture lasts. A shot ends that long before its length is over.
     {0x7b47d0, 0x11000500, false, "ctx.x[0] = scene_base_step(u32(ctx.x[0]));"},
@@ -23,6 +25,12 @@ constexpr GamePatch kPatches[] = {
     {0xb55970, 0x7100091f, false, "if (scene_base_step(2) == 1) fz = true;"},
     {0xb55ae4, 0x7100091f, false, "if (scene_base_step(2) == 1) fz = true;"},
     {0xb55b58, 0x7100091f, false, "if (scene_base_step(2) == 1) fz = true;"},
+    // The cone that tells what is in sight, also that of the shadows of the sun
+    {0xdb61f8, 0x1e2c1001, false, "ctx.v[0].set_scalar_zero<float>(seen_angle(ctx.v[0].f32_at(0)));"},
+    // The angle of every camera, just before its projection is made
+    {0xdb6310, 0x4ea41c85, false, "ctx.v[0].set_scalar_zero<float>(camera_angle(ctx.x[19], ctx.v[0].f32_at(0)));"},
+    // How large a light should look, to know how much of it is hidden
+    {0xe47ef0, 0xbd405a60, false, "ctx.v[0].set_scalar_zero<float>(seen_angle(ctx.v[0].f32_at(0)));"},
     // Blur in the distance: the first picture of a shot must not be mixed with the one before it
     {0xeb1118, 0x1e201000, false, "ctx.v[0].set_scalar_zero<float>(scene_step(ctx.v[0].f32_at(0)));"},
 };

@@ -114,6 +114,8 @@ static void apply_settings(const b2::platform::Settings& s) {
     gfx.monitor = s.monitor;
     gfx.vsync = s.vsync;
     b2::rt::g_game_options.scenes_60fps = s.cutscenes_60fps;
+    static_assert(b2::platform::kFieldsOfView[0] == b2::rt::kGameFieldOfView);
+    b2::rt::g_game_options.field_of_view = static_cast<float>(s.field_of_view);
     auto& audio = b2::platform::audio_config();
     audio.master_volume = static_cast<float>(s.volume) / 100.0f;
     audio.muted = s.mute;
