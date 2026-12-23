@@ -12,7 +12,7 @@ namespace b2::platform {
 enum class WindowMode { Window, Borderless, Fullscreen };
 
 // Heights the game can draw at, always 16:9. The first one is the original.
-inline constexpr u32 kInternalHeights[] = {720, 1080, 1440, 2160};
+inline constexpr u32 kInternalHeights[] = {720, 1080, 1440, 1620, 2160, 2880, 3240, 4320};
 inline constexpr u32 kShadowSize = 1024, kMaxShadowScale = 8;  // From the original size of the shadows to 8K
 inline constexpr u32 kAnisotropies[] = {1, 2, 4, 8, 16};
 

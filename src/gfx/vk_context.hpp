@@ -76,6 +76,7 @@ public:
     const std::string& device_name() const { return device_name_; }
 
     // The first memory type in `type_bits` that has all of `props` and none of `without`, or UINT32_MAX.
+    VkDeviceSize card_memory() const;  // The largest part that belongs to the graphics card
     u32 find_memory_type(u32 type_bits, VkMemoryPropertyFlags props, VkMemoryPropertyFlags without = 0) const;
 
     // Creates a buffer whose storage is `ptr` itself, so later CPU writes reach the GPU without a copy.

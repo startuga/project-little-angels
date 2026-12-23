@@ -30,4 +30,13 @@ struct PictureScale {
     }
 };
 
+// The internal resolution, up to `wanted` lines, for a card with pictures up to `widest` and this much memory. The game has 15
+// pictures of the whole screen, of 4 bytes per pixel, and they get at most half of the memory: when one of them does not fit it
+// is smaller than the others, and what the game draws in both comes out wrong.
+inline u32 largest_internal_height(u32 wanted, u32 widest, u64 card_memory) {
+    u32 height = std::min(wanted, widest * 9 / 16);
+    while (height > kGameHeight && u64{15} * 4 * (height * 16 / 9) * height > card_memory / 2) height -= 9;  // Still 16:9
+    return std::max(height, kGameHeight);
+}
+
 }  // namespace b2::gfx

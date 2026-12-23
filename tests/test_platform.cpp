@@ -210,11 +210,12 @@ void test_settings_text() {
 
     problems.clear();
     CHECK(parse_settings("[video]\ninternal_resolution = 1280x720", problems) == Settings{});
+    CHECK(parse_settings("[video]\ninternal_resolution = 7680x4320", problems).internal_height == 4320);
     CHECK(problems.empty());
-    for (const char* size : {"1920x1200", "1440x1080", "1600x900", "2x"}) {
+    for (const char* size : {"1920x1200", "1440x1080", "1600x900", "5431x3055", "15360x8640", "2x"}) {
         CHECK(parse_settings(std::string("[video]\ninternal_resolution = ") + size, problems) == Settings{});
     }
-    CHECK(problems.size() == 4);
+    CHECK(problems.size() == 6);
 
     problems.clear();
     CHECK(parse_settings("[video]\nshadow_resolution = Original", problems) == Settings{});
@@ -308,8 +309,13 @@ void test_options() {
     CHECK(options[2].choices.size() == 4);
     CHECK(options[2].choices[1].value == "1366x768");
     for (const int i : {3, 4, 5}) CHECK(options[i].current == 0 && options[i].choices[0].value == "original");  // What the game has on the console
+    CHECK(options[3].choices.size() == 8 && options[3].choices.back().value == "7680x4320");
     CHECK(options[4].choices[0].label == "Original (1024)" && options[4].choices.back().label == "8x (8192)");
     CHECK(options[5].choices.size() == 5 && options[5].choices.back().value == "16x");
+
+    // The driver can offer sizes above the one of the monitor (DSR), some of them not exactly 16:9
+    const std::vector<Option> dsr = list_options(Settings{}, 1, {3840, 2160}, {{3840, 2160}, {4096, 2160}, {5431, 3055}, {7680, 4320}});
+    CHECK(dsr[2].choices.size() == 4 && dsr[2].choices[2].value == "5431x3055" && dsr[2].choices[3].value == "7680x4320");
 
     // Values written by hand stay selected
     Settings odd;

@@ -608,8 +608,8 @@ struct NvnVulkanEngine {
     std::mutex mtx;
     VkContext vk;
     ImageMemory image_memory;  // Outlives the textures
-    PictureScale shadow_scale;
-    std::unique_ptr<VkImageBacking> half_picture;  // See halve_picture
+    PictureScale screen_scale, shadow_scale;
+    std::vector<std::unique_ptr<VkImageBacking>> half_pictures;  // See halve_picture
     bool initialized = false;
     bool window_origin_upper_left = false;  // NVN default 0 = LOWER_LEFT
     bool depth_zero_to_one = false;         // NVN default 0 = NEAR_MINUS_ONE_TO_ONE
@@ -843,7 +843,13 @@ struct NvnVulkanEngine {
 
         std::string err;
         if (!vk.init(vcfg, err)) start_failed(err);
-        if (cfg.internal_height != kGameHeight) std::fprintf(stderr, "[b2_gfx] Internal resolution: %ux%u\n", cfg.internal_height * 16 / 9, cfg.internal_height);
+        if (cfg.internal_height != kGameHeight) {
+            const VkPhysicalDeviceLimits& l = vk.limits();
+            const u32 widest = std::min({l.maxImageDimension2D, l.maxFramebufferWidth, l.maxViewportDimensions[0]});
+            screen_scale.height = largest_internal_height(cfg.internal_height, widest, vk.card_memory());
+            std::fprintf(stderr, "[b2_gfx] Internal resolution: %ux%u%s\n", screen_scale.height * 16 / 9, screen_scale.height,
+                         screen_scale.height < cfg.internal_height ? ", the most this graphics card can do" : "");
+        }
         if (cfg.shadow_scale > 1) {
             const VkPhysicalDeviceLimits& l = vk.limits();
             const u32 tallest = std::min({l.maxImageDimension2D, l.maxFramebufferHeight, l.maxViewportDimensions[1]});
@@ -1192,7 +1198,7 @@ struct NvnVulkanEngine {
         for (auto& [_, t] : textures) destroy_texture_vk(t);
         textures.clear();
         backing_cache.clear();
-        half_picture.reset();
+        half_pictures.clear();
         image_memory.shutdown(dev);
         pool_textures.clear();
         dirty_tex_queue.clear();
@@ -1606,7 +1612,7 @@ struct NvnVulkanEngine {
                 usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
             }
 
-            PictureScale scale = is_screen_picture(t) ? PictureScale{nvn_config().internal_height}
+            PictureScale scale = is_screen_picture(t) ? screen_scale
                                  : is_shadow_map(t)   ? shadow_scale
                                                       : PictureScale{};
             auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
@@ -3262,14 +3268,15 @@ struct NvnVulkanEngine {
     }
 
     // Copies the finished frame to a picture of half its size, ready to be read. A blit reads only 4 pixels for each one it
-    // writes, so in a window less than half as large as the internal resolution it would leave most of them out.
-    VkImage halve_picture(VkCommandBuffer cmd, const NvnTexture& src, VkExtent2D size) {
+    // writes, so in a window less than half as large as the internal resolution it would leave most of them out. `step` is how
+    // many times the frame was halved before.
+    VkImage halve_picture(VkCommandBuffer cmd, VkImage src, VkFormat format, VkExtent2D size, usize step) {
         const VkExtent2D half{size.width / 2, size.height / 2};
-        if (!half_picture) {
+        if (step == half_pictures.size()) {
             auto bk = std::make_unique<VkImageBacking>();
             auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
             ici.imageType = VK_IMAGE_TYPE_2D;
-            ici.format = src.vk_format;
+            ici.format = format;
             ici.extent = {half.width, half.height, 1};
             ici.mipLevels = ici.arrayLayers = 1;
             ici.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -3282,15 +3289,15 @@ struct NvnVulkanEngine {
             bk->memory = image_memory.allocate(vk, req, false);
             if (bk->memory.memory == VK_NULL_HANDLE) return VK_NULL_HANDLE;
             vkBindImageMemory(bk->dev, bk->image, bk->memory.memory, bk->memory.offset);
-            half_picture = std::move(bk);
+            half_pictures.push_back(std::move(bk));
         }
-        const VkImage image = half_picture->image;
+        const VkImage image = half_pictures[step]->image;
         transition_raw(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkImageBlit bl{};
         bl.srcSubresource = bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         bl.srcOffsets[1] = {static_cast<i32>(size.width), static_cast<i32>(size.height), 1};
         bl.dstOffsets[1] = {static_cast<i32>(half.width), static_cast<i32>(half.height), 1};
-        vkCmdBlitImage(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+        vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
         transition_raw(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         return image;
     }
@@ -3339,11 +3346,11 @@ struct NvnVulkanEngine {
         transition_tex(slot.present_cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkImage picture = src.image;
         VkExtent2D size = scaled_rect(src.backing->scale, 0, 0, src.width, src.height).extent;
-        if (src.backing->scale != PictureScale{} && size.width > 2u * static_cast<u32>(out_w)) {
-            if (const VkImage half = halve_picture(slot.present_cmd, src, size)) {
-                picture = half;
-                size = {size.width / 2, size.height / 2};
-            }
+        for (usize step = 0; src.backing->scale != PictureScale{} && size.width > 2u * static_cast<u32>(out_w); ++step) {
+            const VkImage half = halve_picture(slot.present_cmd, picture, src.vk_format, size, step);
+            if (half == VK_NULL_HANDLE) break;
+            picture = half;
+            size = {size.width / 2, size.height / 2};
         }
         VkImageLayout sw_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         if (out_w < static_cast<i32>(ext.width) || out_h < static_cast<i32>(ext.height)) {  // Black bars, even if only 1 pixel wide
@@ -3555,9 +3562,9 @@ struct NvnVulkanEngine {
     void capture_screenshot(NvnTexture& t, u64 frame_num, const std::string& dir) {
         const VkExtent2D size = scaled_rect(t.backing->scale, 0, 0, t.width, t.height).extent;
         const u64 bytes = static_cast<u64>(size.width) * size.height * 4ULL;
-        if (bytes == 0 || bytes > 64ULL * 1024ULL * 1024ULL) return;
-        vkDeviceWaitIdle(vk.device());
         const u64 roff = 65536ULL;  // safe after device idle
+        if (bytes == 0 || bytes > kRingSize - roff) return;
+        vkDeviceWaitIdle(vk.device());
 
         VkCommandBuffer cmd = vk.begin_immediate();
         transition_tex(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);

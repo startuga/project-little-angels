@@ -1084,7 +1084,7 @@ void test_picture_scale() {
     const PictureScale original;
     CHECK(original.factor() == 1.0f && original.edge(1279) == 1279 && original.game_samples(12345) == 12345);
     CHECK(original.edge(1LL << 40) == 0x7FFFFFFF);
-    for (const b2::u32 height : {1080u, 1440u, 2160u}) {
+    for (const b2::u32 height : {1080u, 1440u, 1620u, 2160u, 2880u, 3240u, 4320u}) {
         const PictureScale s{height};
         CHECK(s.edge(0) == 0 && s.edge(1280) == static_cast<b2::i32>(height * 16 / 9) && s.edge(720) == static_cast<b2::i32>(height));
         for (int x = 0; x < 1280; ++x) CHECK(s.edge(x + 1) > s.edge(x));  // No pixel of the game disappears
@@ -1097,6 +1097,15 @@ void test_picture_scale() {
         for (const b2::i32 at : {0, 1, 1023, 1024, 2047, 2048}) CHECK(s.edge(at) == at * times);
         CHECK(s.factor() == static_cast<float>(times));
     }
+
+    using b2::gfx::largest_internal_height;
+    constexpr b2::u64 kGiB = 1ULL << 30;
+    CHECK(largest_internal_height(4320, 32768, 24 * kGiB) == 4320 && largest_internal_height(4320, 16384, 4 * kGiB) == 4320);
+    CHECK(largest_internal_height(1080, 16384, 24 * kGiB) == 1080);
+    CHECK(largest_internal_height(4320, 4096, 24 * kGiB) == 2304);  // The least that Vulkan asks for: 4096 points
+    const b2::u32 small = largest_internal_height(4320, 16384, 2 * kGiB);
+    CHECK(small > 2880 && small < 3240 && small % 9 == 0);
+    CHECK(largest_internal_height(4320, 16384, 0) == 720);
 }
 
 void test_gpu_caps() {

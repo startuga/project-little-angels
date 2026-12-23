@@ -543,6 +543,15 @@ bool VkContext::poll_events() {
     return true;
 }
 
+VkDeviceSize VkContext::card_memory() const {
+    VkDeviceSize most = 0;
+    for (u32 i = 0; i < mem_props_.memoryHeapCount; ++i) {
+        const VkMemoryHeap& heap = mem_props_.memoryHeaps[i];
+        if (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) most = std::max(most, heap.size);
+    }
+    return most;
+}
+
 u32 VkContext::find_memory_type(u32 type_bits, VkMemoryPropertyFlags props, VkMemoryPropertyFlags without) const {
     for (u32 i = 0; i < mem_props_.memoryTypeCount; ++i) {
         const VkMemoryPropertyFlags flags = mem_props_.memoryTypes[i].propertyFlags;
