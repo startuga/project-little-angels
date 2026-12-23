@@ -105,6 +105,13 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         s.fullscreen_width = s.fullscreen_height = 0;
         return true;
     }
+    if (is("video", "internal_resolution")) {
+        u32 w = 1280, h = 720;
+        if (!same_text(value, "original") && !parse_size(value, w, h)) return false;
+        if (std::ranges::find(kInternalHeights, h) == std::end(kInternalHeights) || w * 9 != h * 16) return false;
+        s.internal_height = h;
+        return true;
+    }
     if (is("video", "monitor")) return parse_number<u32>(value, 1, 16, s.monitor);
     if (is("video", "vsync")) return parse_switch(value, s.vsync);
     if (is("audio", "volume")) return parse_number<u32>(value, 0, 100, s.volume);
@@ -149,6 +156,9 @@ mode = window
 window_size = 1280x720
 ; Resolution of the monitor in fullscreen mode: auto keeps the one it has, or for example 1920x1080
 fullscreen_size = auto
+; Size the game draws at: original (1280x720), 1920x1080, 2560x1440 or 3840x2160. The larger ones are sharper,
+; but need a better graphics card. If something looks wrong, go back to original.
+internal_resolution = original
 ; 1 is the main monitor
 monitor = 1
 ; off lowers the delay a little, but the picture may tear

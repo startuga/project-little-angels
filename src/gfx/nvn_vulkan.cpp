@@ -4,6 +4,7 @@
 #include "gfx/image_memory.hpp"
 #include "gfx/maxwell_shader.hpp"
 #include "gfx/nvn_types.hpp"
+#include "gfx/picture_scale.hpp"
 #include "gfx/shader_parts.hpp"
 #include "gfx/tegra_swizzle.hpp"
 #include "gfx/texture_convert.hpp"
@@ -23,8 +24,10 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -342,6 +345,7 @@ struct VkImageBacking {
     ImageMemory* pool = nullptr;
     ImageMemory::Allocation memory;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    PictureScale scale;  // Every size elsewhere is the one of the game
     bool is_gpu_written = false;
     ~VkImageBacking() {
         if (dev != VK_NULL_HANDLE) {
@@ -443,7 +447,7 @@ struct NvnProgramStage {
     CompiledShader compiled;
     VkShaderModule module = VK_NULL_HANDLE;
     u64 shader_hash = 0;
-    std::unordered_map<u64, VkShaderModule> variants;  // (uint_mask << 32 | sint_mask) -> module
+    std::unordered_map<u64, VkShaderModule> variants;  // See compile_and_cache_shader
     u64 gpu_data = 0;
     u64 ctrl_va = 0;
 };
@@ -599,6 +603,7 @@ struct NvnVulkanEngine {
     std::mutex mtx;
     VkContext vk;
     ImageMemory image_memory;  // Outlives the textures
+    std::unique_ptr<VkImageBacking> half_picture;  // See halve_picture
     bool initialized = false;
     bool window_origin_upper_left = false;  // NVN default 0 = LOWER_LEFT
     bool depth_zero_to_one = false;         // NVN default 0 = NEAR_MINUS_ONE_TO_ONE
@@ -671,6 +676,7 @@ struct NvnVulkanEngine {
         u64 readback_cursor = 0;
         std::vector<PendingReadback> pending_readbacks;
         VkQueryPool query_pool = VK_NULL_HANDLE;
+        std::array<PictureScale, kMaxOcclusionQueries> query_scales{};  // Of the pictures drawn during each query
         std::vector<PendingCounter> pending_counters;
         u64 ring_base = 65536ULL;
         u64 ring_end = kRingSliceSize;
@@ -805,6 +811,7 @@ struct NvnVulkanEngine {
 
         std::string err;
         if (!vk.init(vcfg, err)) start_failed(err);
+        if (cfg.internal_height != kGameHeight) std::fprintf(stderr, "[b2_gfx] Internal resolution: %ux%u\n", cfg.internal_height * 16 / 9, cfg.internal_height);
 
         VkDevice dev = vk.device();
         const auto need = [&](VkResult r, const char* what) {
@@ -1142,6 +1149,7 @@ struct NvnVulkanEngine {
         for (auto& [_, t] : textures) destroy_texture_vk(t);
         textures.clear();
         backing_cache.clear();
+        half_picture.reset();
         image_memory.shutdown(dev);
         pool_textures.clear();
         dirty_tex_queue.clear();
@@ -1249,7 +1257,7 @@ struct NvnVulkanEngine {
             u64 samples = 0;
             if (vkGetQueryPoolResults(vk.device(), slot.query_pool, q, 1, sizeof(samples), &samples, sizeof(samples),
                                       VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-                total += samples;
+                total += slot.query_scales[q].game_samples(samples);
             }
         }
         return total;
@@ -1455,6 +1463,21 @@ struct NvnVulkanEngine {
         return p;
     }
 
+    // The pictures of the whole screen that the game draws, which are the ones that follow the internal resolution. The
+    // linear ones are read by the CPU, and the small ones for effects like blur depend on their size.
+    bool is_screen_picture(const NvnTexture& t) const {
+        if (t.width != kGameWidth || t.height != kGameHeight || t.target != 1 || t.levels != 1 || t.has_packaged) return false;
+        if (is_linear_tex(t.flags, t.stride, t.has_packaged)) return false;
+        if (t.is_depth || t.is_stencil) return true;
+        return !vk_format_is_uint(t.vk_format) && !vk_format_is_sint(t.vk_format) &&
+               vk.image_format_has(t.vk_format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT);
+    }
+
+    static VkRect2D scaled_rect(PictureScale s, i64 x, i64 y, i64 w, i64 h) {
+        const i32 left = s.edge(x), top = s.edge(y);
+        return {{left, top}, {static_cast<u32>(s.edge(x + w) - left), static_cast<u32>(s.edge(y + h) - top)}};
+    }
+
     void create_texture_vk(NvnTexture& t) {
         VkDevice dev = vk.device();
         const auto fi = nvn_format_info(t.nvn_format);
@@ -1538,7 +1561,8 @@ struct NvnVulkanEngine {
             ici.flags = create_flags;
             ici.imageType = img_type;
             ici.format = t.vk_format;
-            ici.extent = {std::max(1u, t.width), std::max(1u, t.height), img_depth};
+            const PictureScale scale = is_screen_picture(t) ? PictureScale{nvn_config().internal_height} : PictureScale{};
+            ici.extent = {static_cast<u32>(scale.edge(std::max(1u, t.width))), static_cast<u32>(scale.edge(std::max(1u, t.height))), img_depth};
             ici.mipLevels = std::max(1u, t.levels);
             ici.arrayLayers = t.array_layers;
             ici.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1572,6 +1596,7 @@ struct NvnVulkanEngine {
             bk->pool = &image_memory;
             bk->memory = mem;
             bk->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            bk->scale = scale;
             t.backing = bk;
             t.image = img;
             if (t.pool_va != 0 && !t.has_packaged) {
@@ -1709,7 +1734,8 @@ struct NvnVulkanEngine {
 
     // Records the copy, and leaves the pixels to convert_texture_rows(pending_rows) before the submission.
     void upload_texture_from_cpu(VkCommandBuffer cmd, NvnTexture& t) {
-        if (t.image == VK_NULL_HANDLE || t.cpu_va == 0 || t.is_depth || t.is_stencil) {
+        // The CPU never fills the pictures that is_screen_picture() finds: their memory only changes because of its neighbours
+        if (t.image == VK_NULL_HANDLE || t.cpu_va == 0 || t.is_depth || t.is_stencil || t.backing->scale != PictureScale{}) {
             t.dirty_cpu_upload = false;
             return;
         }
@@ -1793,26 +1819,33 @@ struct NvnVulkanEngine {
     }
 
     static bool translate_shader(const NvnProgramStage& st, CompiledShader& out, std::string& err, u32 uint_attr_mask,
-                                 u32 sint_attr_mask, u32 fs_rt_mask, u32& code_sz, u32& sph_off, std::size_t& gpu_sz) {
+                                 u32 sint_attr_mask, u32 fs_rt_mask, u32 extra_outputs, u32& code_sz, u32& sph_off,
+                                 std::size_t& gpu_sz) {
         std::memcpy(&code_sz, g_mem_base + st.ctrl_va + 0x6F8, 4);
         std::memcpy(&sph_off, g_mem_base + st.ctrl_va + 0x708, 4);
         gpu_sz = std::clamp<std::size_t>(sph_off + 0x50 + code_sz + 0x400, 0x400, 0x40000);
         return compile_maxwell_to_spirv(g_mem_base + st.ctrl_va, 0x1000, g_mem_base + st.gpu_data, gpu_sz,
-                                        out, err, uint_attr_mask, sint_attr_mask, fs_rt_mask);
+                                        out, err, uint_attr_mask, sint_attr_mask, fs_rt_mask, extra_outputs);
     }
 
     // Starts compiling a shader the game has just loaded. The SPIR-V depends a little on how it is drawn, so this takes
     // the usual case first and then the other one the game uses. A wrong guess only means compiling at the first draw.
-    void compile_ahead(const NvnProgramStage& st) {
-        if (!initialized || !vk.has_pipeline_library() || st.stage == MaxwellStage::Unknown) return;
+    // `next_reads` are the inputs of the fragment shader that goes with a vertex shader. Returns the inputs of this one.
+    u32 compile_ahead(const NvnProgramStage& st, u32 next_reads) {
+        if (!initialized || !vk.has_pipeline_library() || st.stage == MaxwellStage::Unknown) return 0;
         const bool is_vs = (st.stage == MaxwellStage::Vertex);
+        u32 extra_outputs = 0;
         auto enqueue = [&](u32 uint_attr_mask, u32 fs_rt_mask, bool likely) {
             CompiledShader cs;
             std::string err;
             u32 code_sz = 0, sph_off = 0;
             std::size_t gpu_sz = 0;
             // The first draw reports the error
-            if (!translate_shader(st, cs, err, uint_attr_mask, 0u, fs_rt_mask, code_sz, sph_off, gpu_sz)) return CompiledShader{};
+            if (!translate_shader(st, cs, err, uint_attr_mask, 0u, fs_rt_mask, extra_outputs, code_sz, sph_off, gpu_sz)) return CompiledShader{};
+            if (is_vs && (next_reads & ~cs.output_attr_mask)) {
+                extra_outputs = next_reads & ~cs.output_attr_mask;
+                if (!translate_shader(st, cs, err, uint_attr_mask, 0u, fs_rt_mask, extra_outputs, code_sz, sph_off, gpu_sz)) return CompiledShader{};
+            }
             ShaderParts::Key key{hash_spirv(cs.spirv), is_vs ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT};
             shader_parts.enqueue(key, std::move(cs.spirv), likely);
             return cs;
@@ -1821,12 +1854,14 @@ struct NvnVulkanEngine {
         constexpr u32 kBoneIndices = 1u << 2;  // Integer attribute of the animated models
         if (is_vs && (usual.input_attr_mask & kBoneIndices)) enqueue(kBoneIndices, 0xFFu, false);
         if (!is_vs && usual.output_attr_mask != 0) enqueue(0u, 0u, false);  // Depth only, for shadows
+        return usual.input_attr_mask;
     }
 
-    VkShaderModule compile_and_cache_shader(NvnProgramStage& st, u32 uint_attr_mask = 0, u32 sint_attr_mask = 0, u32 fs_rt_mask = 0xFFu) {
+    // The masks of the attributes have 16 bits, one for each that a draw can have.
+    VkShaderModule compile_and_cache_shader(NvnProgramStage& st, u32 uint_attr_mask, u32 sint_attr_mask, u32 fs_rt_mask, u32 extra_outputs = 0) {
         const u64 var_key = (st.stage == MaxwellStage::Fragment)
                                 ? static_cast<u64>(fs_rt_mask)
-                                : ((static_cast<u64>(uint_attr_mask) << 32) | static_cast<u64>(sint_attr_mask));
+                                : ((static_cast<u64>(extra_outputs) << 32) | (static_cast<u64>(uint_attr_mask) << 16) | sint_attr_mask);
         auto vit = st.variants.find(var_key);
         if (vit != st.variants.end()) return vit->second;
         if (st.ctrl_va < 0x10000ULL || st.gpu_data < 0x10000ULL) return VK_NULL_HANDLE;
@@ -1836,7 +1871,7 @@ struct NvnVulkanEngine {
         std::size_t gpu_sz = 0;
         CompiledShader local_compiled;
         std::string err;
-        if (!translate_shader(st, local_compiled, err, uint_attr_mask, sint_attr_mask, fs_rt_mask, code_sz, sph_off, gpu_sz)) {
+        if (!translate_shader(st, local_compiled, err, uint_attr_mask, sint_attr_mask, fs_rt_mask, extra_outputs, code_sz, sph_off, gpu_sz)) {
             std::fprintf(stderr, "[b2_gfx] Shader compile error (ctrl=0x%llx, gpu=0x%llx): %s\n",
                          static_cast<unsigned long long>(st.ctrl_va),
                          static_cast<unsigned long long>(st.gpu_data), err.c_str());
@@ -2286,7 +2321,8 @@ struct NvnVulkanEngine {
         std::array<u32, 8> cur_rt_layer{};
         NvnTexture* cur_ds_tex = nullptr;
         VkImageView cur_ds_view = VK_NULL_HANDLE;
-        u32 cur_fb_w = 1280, cur_fb_h = 720;
+        u32 cur_fb_w = kGameWidth, cur_fb_h = kGameHeight;
+        PictureScale cur_scale;
         bool rendering_active = false;
         bool tex_layouts_dirty = true;
 
@@ -2305,6 +2341,7 @@ struct NvnVulkanEngine {
         bool counting_samples = false;
         const VkQueryControlFlags query_flags = vk.features().occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0u;
         auto begin_sample_query = [&]() {
+            slot.query_scales[query_next] = cur_scale;
             vkCmdResetQueryPool(frame_cmd, slot.query_pool, query_next, 1);
             vkCmdBeginQuery(frame_cmd, slot.query_pool, query_next, query_flags);
         };
@@ -2392,7 +2429,7 @@ struct NvnVulkanEngine {
             if (valid_rts == 0 && !has_d && !has_s) return false;
 
             auto ri = vk_init<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
-            ri.renderArea = {{0, 0}, {std::max(1u, cur_fb_w), std::max(1u, cur_fb_h)}};
+            ri.renderArea = scaled_rect(cur_scale, 0, 0, std::max(1u, cur_fb_w), std::max(1u, cur_fb_h));
             ri.layerCount = 1;
             ri.colorAttachmentCount = valid_rts;
             ri.pColorAttachments = color_atts.data();
@@ -2425,6 +2462,12 @@ struct NvnVulkanEngine {
                 VkShaderModule vs_mod = compile_and_cache_shader(*vs_state.prog_stage, uint_mask, sint_mask, 0xFFu);
                 VkShaderModule fs_mod = compile_and_cache_shader(*fs_state.prog_stage, 0u, 0u, active_rt_mask);
                 if (!vs_mod || !fs_mod) return false;
+                // `compiled` is of the first variant, which never has extra outputs
+                const u32 not_written = fs_state.prog_stage->compiled.input_attr_mask & ~vs_state.prog_stage->compiled.output_attr_mask;
+                if (not_written) {
+                    vs_mod = compile_and_cache_shader(*vs_state.prog_stage, uint_mask, sint_mask, 0xFFu, not_written);
+                    if (!vs_mod) return false;
+                }
 
                 // Build PipelineKey & fetch/compile pipeline
                 PipelineKey pk{};
@@ -2489,23 +2532,22 @@ struct NvnVulkanEngine {
 
             // Set Vulkan 1.3 dynamic states ONLY when modified!
             if (dyn_all_dirty || dyn_vp_dirty) {
+                const float scale = cur_scale.factor();
                 VkViewport vkp{};
-                vkp.x = vp_x;
-                vkp.y = window_origin_upper_left ? (vp_y + vp_h) : (static_cast<float>(cur_fb_h) - vp_y);
-                vkp.width = std::max(1.0f, vp_w);
-                vkp.height = -std::max(1.0f, vp_h);
+                vkp.x = vp_x * scale;
+                vkp.y = (window_origin_upper_left ? (vp_y + vp_h) : (static_cast<float>(cur_fb_h) - vp_y)) * scale;
+                vkp.width = std::max(1.0f, vp_w) * scale;
+                vkp.height = -std::max(1.0f, vp_h) * scale;
                 vkp.minDepth = std::clamp(depth_near, 0.0f, 1.0f);
                 vkp.maxDepth = std::clamp(depth_far, 0.0f, 1.0f);
                 vkCmdSetViewport(frame_cmd, 0, 1, &vkp);
+                vkCmdSetLineWidth(frame_cmd, vk.features().wideLines ? std::clamp(scale, 1.0f, vk.limits().lineWidthRange[1]) : 1.0f);
                 dyn_vp_dirty = false;
             }
             if (dyn_all_dirty || dyn_sc_dirty) {
-                VkRect2D scr{};
                 const i32 sy = window_origin_upper_left ? sc_y : (static_cast<i32>(cur_fb_h) - (sc_y + sc_h));
-                scr.offset.x = std::max(0, sc_x);
-                scr.offset.y = std::max(0, sy);
-                scr.extent.width = static_cast<u32>(std::max(0, sc_w - std::max(0, -sc_x)));
-                scr.extent.height = static_cast<u32>(std::max(0, sc_h - std::max(0, -sy)));
+                const VkRect2D scr = scaled_rect(cur_scale, std::max(0, sc_x), std::max(0, sy), std::max(0, sc_w - std::max(0, -sc_x)),
+                                                 std::max(0, sc_h - std::max(0, -sy)));
                 vkCmdSetScissor(frame_cmd, 0, 1, &scr);
                 dyn_sc_dirty = false;
             }
@@ -2556,9 +2598,9 @@ struct NvnVulkanEngine {
                 dyn_ds_dirty = false;
             }
             if (dyn_all_dirty || dyn_pc_dirty) {
-                struct PushData { float y_flip; float alpha_ref; u32 alpha_func; u32 flags; };
+                struct PushData { float point_scale; float alpha_ref; u32 alpha_func; u32 flags; };
                 PushData pc{};
-                pc.y_flip = 1.0f;
+                pc.point_scale = cur_scale.factor();
                 pc.alpha_ref = alpha_ref;
                 pc.alpha_func = cur_color.alpha_func;
                 pc.flags = depth_zero_to_one ? 0u : 1u;
@@ -2726,7 +2768,23 @@ struct NvnVulkanEngine {
                             cur_ds_tex = nullptr;
                             cur_ds_view = VK_NULL_HANDLE;
                         }
-                        if (cur_fb_w == 0) { cur_fb_w = 1280; cur_fb_h = 720; }
+                        if (cur_fb_w == 0) { cur_fb_w = kGameWidth; cur_fb_h = kGameHeight; }
+                        // The effects draw small pictures with the depth picture of the screen, so the smallest scale counts
+                        const PictureScale last_scale = cur_scale;
+                        cur_scale.height = std::numeric_limits<u32>::max();
+                        for (u32 i = 0; i < cur_num_rts; ++i) {
+                            if (cur_rts[i]) cur_scale.height = std::min(cur_scale.height, cur_rts[i]->backing->scale.height);
+                        }
+                        if (cur_ds_tex) cur_scale.height = std::min(cur_scale.height, cur_ds_tex->backing->scale.height);
+                        if (cur_scale.height == std::numeric_limits<u32>::max()) cur_scale = {};
+                        if (cur_scale != last_scale) {
+                            dyn_pc_dirty = true;
+                            if (counting_samples) {
+                                if (query_next + 1u >= kMaxOcclusionQueries) flush_mid_submit();
+                                end_sample_query();
+                                begin_sample_query();
+                            }
+                        }
                         break;
                     }
                     case CmdKind::BindProgram: {
@@ -2963,7 +3021,7 @@ struct NvnVulkanEngine {
                                     ca.colorAttachment = c.u0;
                                     std::memcpy(ca.clearValue.color.float32, c.f, 16);
                                     VkClearRect cr{};
-                                    cr.rect = {{cx, cy}, {static_cast<u32>(cw), static_cast<u32>(ch)}};
+                                    cr.rect = scaled_rect(cur_scale, cx, cy, cw, ch);
                                     cr.baseArrayLayer = 0;
                                     cr.layerCount = 1;
                                     vkCmdClearAttachments(frame_cmd, 1, &ca, 1, &cr);
@@ -3021,25 +3079,31 @@ struct NvnVulkanEngine {
                             transition_tex(frame_cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
                             dst.backing->is_gpu_written = true;
 
-                            const bool exact_copy = (src.vk_format == dst.vk_format && sw == dw && sh == dh && sw > 0 && sh > 0);
-                            if (exact_copy) {
+                            const VkRect2D from = scaled_rect(src.backing->scale, cp.r0.x, cp.r0.y, sw, sh);
+                            const VkRect2D to = scaled_rect(dst.backing->scale, cp.r1.x, cp.r1.y, dw, dh);
+                            const bool same_scale = src.backing->scale == dst.backing->scale;
+                            const bool has_depth = src.is_depth || dst.is_depth || src.is_stencil || dst.is_stencil;
+                            const auto copy = [&](VkExtent2D size) {
                                 VkImageCopy cp_img{};
                                 cp_img.srcSubresource = {tex_aspect(src), smip, slay, 1};
-                                cp_img.srcOffset = {cp.r0.x, cp.r0.y, 0};
+                                cp_img.srcOffset = {from.offset.x, from.offset.y, 0};
                                 cp_img.dstSubresource = {tex_aspect(dst), dmip, dlay, 1};
-                                cp_img.dstOffset = {cp.r1.x, cp.r1.y, 0};
-                                cp_img.extent = {static_cast<u32>(sw), static_cast<u32>(sh), 1};
+                                cp_img.dstOffset = {to.offset.x, to.offset.y, 0};
+                                cp_img.extent = {size.width, size.height, 1};
                                 vkCmdCopyImage(frame_cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                                dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp_img);
-                            } else if (!src.is_depth && !dst.is_depth && !src.is_stencil && !dst.is_stencil) {
+                            };
+                            if (src.vk_format == dst.vk_format && sw == dw && sh == dh && sw > 0 && sh > 0 && same_scale) {
+                                copy(from.extent);
+                            } else if (!has_depth || (src.vk_format == dst.vk_format && !same_scale)) {
                                 VkImageBlit bl{};
-                                bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, smip, slay, 1};
-                                bl.srcOffsets[0] = {cp.r0.x, cp.r0.y, 0};
-                                bl.srcOffsets[1] = {cp.r0.x + sw, cp.r0.y + sh, 1};
-                                bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, dmip, dlay, 1};
-                                bl.dstOffsets[0] = {cp.r1.x, cp.r1.y, 0};
-                                bl.dstOffsets[1] = {cp.r1.x + dw, cp.r1.y + dh, 1};
-                                const VkFilter filt = ((c.u0 & 1u) && src.vk_format != VK_FORMAT_R32_SFLOAT &&
+                                bl.srcSubresource = {tex_aspect(src), smip, slay, 1};
+                                bl.srcOffsets[0] = {from.offset.x, from.offset.y, 0};
+                                bl.srcOffsets[1] = {from.offset.x + static_cast<i32>(from.extent.width), from.offset.y + static_cast<i32>(from.extent.height), 1};
+                                bl.dstSubresource = {tex_aspect(dst), dmip, dlay, 1};
+                                bl.dstOffsets[0] = {to.offset.x, to.offset.y, 0};
+                                bl.dstOffsets[1] = {to.offset.x + static_cast<i32>(to.extent.width), to.offset.y + static_cast<i32>(to.extent.height), 1};
+                                const VkFilter filt = (((c.u0 & 1u) || !same_scale) && !has_depth && src.vk_format != VK_FORMAT_R32_SFLOAT &&
                                                        dst.vk_format != VK_FORMAT_R32_SFLOAT)
                                                           ? VK_FILTER_LINEAR
                                                           : VK_FILTER_NEAREST;
@@ -3047,14 +3111,7 @@ struct NvnVulkanEngine {
                                                dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                                1, &bl, filt);
                             } else if (src.vk_format == dst.vk_format) {
-                                VkImageCopy cp_img{};
-                                cp_img.srcSubresource = {tex_aspect(src), smip, slay, 1};
-                                cp_img.srcOffset = {cp.r0.x, cp.r0.y, 0};
-                                cp_img.dstSubresource = {tex_aspect(dst), dmip, dlay, 1};
-                                cp_img.dstOffset = {cp.r1.x, cp.r1.y, 0};
-                                cp_img.extent = {static_cast<u32>(std::min(sw, dw)), static_cast<u32>(std::min(sh, dh)), 1};
-                                vkCmdCopyImage(frame_cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                               dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp_img);
+                                copy({std::min(from.extent.width, to.extent.width), std::min(from.extent.height, to.extent.height)});
                             }
 
                             // Zero-stall async GPU->CPU readback for linear CPU-mapped targets (exposure 32x32, depth R32F)!
@@ -3153,6 +3210,40 @@ struct NvnVulkanEngine {
         prof_submit_ms += std::chrono::duration<double, std::milli>(SteadyClock::now() - t_sub_start).count();
     }
 
+    // Copies the finished frame to a picture of half its size, ready to be read. A blit reads only 4 pixels for each one it
+    // writes, so in a window less than half as large as the internal resolution it would leave most of them out.
+    VkImage halve_picture(VkCommandBuffer cmd, const NvnTexture& src, VkExtent2D size) {
+        const VkExtent2D half{size.width / 2, size.height / 2};
+        if (!half_picture) {
+            auto bk = std::make_unique<VkImageBacking>();
+            auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+            ici.imageType = VK_IMAGE_TYPE_2D;
+            ici.format = src.vk_format;
+            ici.extent = {half.width, half.height, 1};
+            ici.mipLevels = ici.arrayLayers = 1;
+            ici.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            if (vkCreateImage(vk.device(), &ici, nullptr, &bk->image) != VK_SUCCESS) return VK_NULL_HANDLE;
+            bk->dev = vk.device();
+            bk->pool = &image_memory;
+            VkMemoryRequirements req{};
+            vkGetImageMemoryRequirements(bk->dev, bk->image, &req);
+            bk->memory = image_memory.allocate(vk, req, false);
+            if (bk->memory.memory == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+            vkBindImageMemory(bk->dev, bk->image, bk->memory.memory, bk->memory.offset);
+            half_picture = std::move(bk);
+        }
+        const VkImage image = half_picture->image;
+        transition_raw(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageBlit bl{};
+        bl.srcSubresource = bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        bl.srcOffsets[1] = {static_cast<i32>(size.width), static_cast<i32>(size.height), 1};
+        bl.dstOffsets[1] = {static_cast<i32>(half.width), static_cast<i32>(half.height), 1};
+        vkCmdBlitImage(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+        transition_raw(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        return image;
+    }
+
     // Blits the finished frame to the window, keeping its aspect ratio. Skips the frame while minimized.
     void present_to_window(NvnTexture& src) {
         if (!vk.ensure_swapchain()) return;
@@ -3195,6 +3286,14 @@ struct NvnVulkanEngine {
         const i32 out_y = (static_cast<i32>(ext.height) - out_h) / 2;
 
         transition_tex(slot.present_cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkImage picture = src.image;
+        VkExtent2D size = scaled_rect(src.backing->scale, 0, 0, src.width, src.height).extent;
+        if (src.backing->scale != PictureScale{} && size.width > 2u * static_cast<u32>(out_w)) {
+            if (const VkImage half = halve_picture(slot.present_cmd, src, size)) {
+                picture = half;
+                size = {size.width / 2, size.height / 2};
+            }
+        }
         VkImageLayout sw_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         if (out_w < static_cast<i32>(ext.width) || out_h < static_cast<i32>(ext.height)) {  // Black bars, even if only 1 pixel wide
             transition_raw(slot.present_cmd, sw_img, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, sw_layout, VK_IMAGE_LAYOUT_GENERAL);
@@ -3207,11 +3306,11 @@ struct NvnVulkanEngine {
 
         VkImageBlit bl{};
         bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        bl.srcOffsets[1] = {static_cast<i32>(src.width), static_cast<i32>(src.height), 1};
+        bl.srcOffsets[1] = {static_cast<i32>(size.width), static_cast<i32>(size.height), 1};
         bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         bl.dstOffsets[0] = {out_x, out_y, 0};
         bl.dstOffsets[1] = {out_x + out_w, out_y + out_h, 1};
-        vkCmdBlitImage(slot.present_cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        vkCmdBlitImage(slot.present_cmd, picture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        sw_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
 
         transition_raw(slot.present_cmd, sw_img, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
@@ -3403,8 +3502,9 @@ struct NvnVulkanEngine {
     }
 
     void capture_screenshot(NvnTexture& t, u64 frame_num, const std::string& dir) {
-        const u64 bytes = static_cast<u64>(t.width) * t.height * 4ULL;
-        if (bytes == 0 || bytes > 32ULL * 1024ULL * 1024ULL) return;
+        const VkExtent2D size = scaled_rect(t.backing->scale, 0, 0, t.width, t.height).extent;
+        const u64 bytes = static_cast<u64>(size.width) * size.height * 4ULL;
+        if (bytes == 0 || bytes > 64ULL * 1024ULL * 1024ULL) return;
         vkDeviceWaitIdle(vk.device());
         const u64 roff = 65536ULL;  // safe after device idle
 
@@ -3413,7 +3513,7 @@ struct NvnVulkanEngine {
         VkBufferImageCopy bic{};
         bic.bufferOffset = roff;
         bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        bic.imageExtent = {t.width, t.height, 1};
+        bic.imageExtent = {size.width, size.height, 1};
         vkCmdCopyImageToBuffer(cmd, t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ring_buf, 1, &bic);
         make_copies_host_visible(cmd);
         vk.end_immediate(cmd);
@@ -3431,13 +3531,13 @@ struct NvnVulkanEngine {
         // Compute quick non-black pixel percentage for diagnostics
         const u8* px = pixels.data();
         u64 non_black = 0;
-        const u64 total = static_cast<u64>(t.width) * t.height;
+        const u64 total = static_cast<u64>(size.width) * size.height;
         for (u64 i = 0; i < total; ++i) {
             if ((px[i * 4 + 0] | px[i * 4 + 1] | px[i * 4 + 2]) != 0) ++non_black;
         }
-        write_rgba8_png(out_path, t.width, t.height, px, swap_rb);
+        write_rgba8_png(out_path, size.width, size.height, px, swap_rb);
         std::fprintf(stderr, "[b2_gfx] Saved screenshot %s (%ux%u, %.1f%% non-black)\n",
-                     out_path.string().c_str(), t.width, t.height,
+                     out_path.string().c_str(), size.width, size.height,
                      total ? (100.0 * static_cast<double>(non_black) / static_cast<double>(total)) : 0.0);
         std::fflush(stderr);
     }
@@ -3960,9 +4060,10 @@ void nvn_prog_set_shaders(CpuContext& ctx) {
             if (sc == 1) st.stage = MaxwellStage::Vertex;
             else if (sc == 5) st.stage = MaxwellStage::Fragment;
         }
-        g_eng.compile_ahead(st);
         prog.stages.push_back(std::move(st));
     }
+    u32 next_reads = 0;
+    for (const NvnProgramStage& st : std::views::reverse(prog.stages)) next_reads = g_eng.compile_ahead(st, next_reads);  // The fragment shader comes last
     g_eng.programs[prog_va] = std::move(prog);
     ctx.x[0] = 1;
 }

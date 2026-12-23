@@ -25,8 +25,10 @@ constexpr Feature<VkPhysicalDeviceFeatures> kOptional[] = {
     B2_FEATURE(VkPhysicalDeviceFeatures, depthClamp),
     B2_FEATURE(VkPhysicalDeviceFeatures, dualSrcBlend),
     B2_FEATURE(VkPhysicalDeviceFeatures, fillModeNonSolid),
+    B2_FEATURE(VkPhysicalDeviceFeatures, largePoints),
     B2_FEATURE(VkPhysicalDeviceFeatures, occlusionQueryPrecise),
     B2_FEATURE(VkPhysicalDeviceFeatures, samplerAnisotropy),
+    B2_FEATURE(VkPhysicalDeviceFeatures, wideLines),
 };
 constexpr Feature<VkPhysicalDeviceVulkan12Features> kNeeded12[] = {
     B2_FEATURE(VkPhysicalDeviceVulkan12Features, descriptorBindingPartiallyBound),

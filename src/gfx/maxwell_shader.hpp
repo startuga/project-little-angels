@@ -41,6 +41,7 @@ struct CompiledShader {
 // Optional uint_attr_mask / sint_attr_mask declare matching Vertex Input locations as uvec4 / ivec4
 // (required by Vulkan when binding VK_FORMAT_*_UINT / VK_FORMAT_*_SINT vertex attributes).
 // Optional fs_rt_mask masks Fragment Shader color attachment outputs (e.g., 0 for depth-only shadow passes).
+// Optional extra_outputs adds Vertex outputs that the code does not write, for a Fragment Shader that reads them.
 bool compile_maxwell_to_spirv(
     const u8* ctrl_data,
     std::size_t ctrl_size,
@@ -50,6 +51,7 @@ bool compile_maxwell_to_spirv(
     std::string& err,
     u32 uint_attr_mask = 0,
     u32 sint_attr_mask = 0,
-    u32 fs_rt_mask = 0xFFu);
+    u32 fs_rt_mask = 0xFFu,
+    u32 extra_outputs = 0);
 
 }  // namespace b2::gfx

@@ -308,7 +308,7 @@ public:
 
     u32 ensure_push_constants() {
         if (pc_var_) return pc_var_;
-        // struct Push { float y_flip; float alpha_ref; uint alpha_func; uint flags; }
+        // struct Push { float point_scale; float alpha_ref; uint alpha_func; uint flags; }
         const u32 st = alloc_id();
         emit_op(types_, spv::OpTypeStruct, {st, t_f32_, t_f32_, t_u32_, t_u32_});
         decorate(st, spv::DecBlock);
@@ -787,10 +787,10 @@ struct ShaderState {
         out_attr_vars[loc] = v;
         iface_vars.push_back(v);
         if (stage == MaxwellStage::Vertex) {
-            for (u32 c = 0; c < 4; ++c) {
+            for (u32 c = 0; c < 4; ++c) {  // What the shader does not write is (0, 0, 0, 1) on the console
                 const u32 fv = sb.alloc_id();
                 SpirvBuilder::emit_op(sb.func_entry_, spv::OpVariable, {sb.t_ptr_fn_u32_, fv, spv::SCFunction});
-                SpirvBuilder::emit_op(sb.func_init_, spv::OpStore, {fv, sb.c_u0_});
+                SpirvBuilder::emit_op(sb.func_init_, spv::OpStore, {fv, c == 3 ? sb.const_u32(0x3F800000u) : sb.c_u0_});
                 out_attr_fn_vars[c][loc] = fv;
             }
         }
@@ -919,13 +919,8 @@ struct ShaderState {
 
     void emit_stage_epilogue() {
         if (stage == MaxwellStage::Vertex) {
-            // Write gl_Position with push-constant y_flip and optional GL [-w..w] -> Vulkan [0..w] depth remap!
+            // Write gl_Position with optional GL [-w..w] -> Vulkan [0..w] depth remap!
             const u32 pc = sb.ensure_push_constants();
-            const u32 p_yf = sb.alloc_id();
-            SpirvBuilder::emit_op(sb.body_, spv::OpAccessChain, {sb.t_ptr_pc_f32_, p_yf, pc, sb.c_u0_});
-            const u32 yf = sb.alloc_id();
-            SpirvBuilder::emit_op(sb.body_, spv::OpLoad, {sb.t_f32_, yf, p_yf});
-
             const u32 p_fl = sb.alloc_id();
             SpirvBuilder::emit_op(sb.body_, spv::OpAccessChain, {sb.t_ptr_pc_u32_, p_fl, pc, sb.const_u32(3)});
             const u32 fl = sb.alloc_id();
@@ -941,9 +936,6 @@ struct ShaderState {
                 SpirvBuilder::emit_op(sb.body_, spv::OpLoad, {sb.t_u32_, u, pos_fn_vars[c]});
                 pc_vals[c] = sb.u32_to_f32(u);
             }
-            const u32 fy = sb.alloc_id();
-            SpirvBuilder::emit_op(sb.body_, spv::OpFMul, {sb.t_f32_, fy, pc_vals[1], yf});
-            pc_vals[1] = fy;
 
             // If flags & 1 (NVN_DEPTH_MODE_NEAR_IS_MINUS_ONE): z_vk = (z + w) * 0.5
             const u32 z_plus_w = sb.alloc_id();
@@ -959,10 +951,16 @@ struct ShaderState {
                                   {sb.t_v4f_, pos_vec, pc_vals[0], pc_vals[1], pc_vals[2], pc_vals[3]});
             SpirvBuilder::emit_op(sb.body_, spv::OpStore, {pos_var, pos_vec});
 
-            // Always write gl_PointSize (defaults to 1.0f unless VS wrote attr 0x6C)
+            // Always write gl_PointSize (defaults to 1.0f unless VS wrote attr 0x6C), which is in pixels
             const u32 ps_u = sb.alloc_id();
             SpirvBuilder::emit_op(sb.body_, spv::OpLoad, {sb.t_u32_, ps_u, pointsize_fn_var});
-            SpirvBuilder::emit_op(sb.body_, spv::OpStore, {pointsize_var, sb.u32_to_f32(ps_u)});
+            const u32 p_scale = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpAccessChain, {sb.t_ptr_pc_f32_, p_scale, pc, sb.c_u0_});
+            const u32 point_scale = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpLoad, {sb.t_f32_, point_scale, p_scale});
+            const u32 point_size = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpFMul, {sb.t_f32_, point_size, sb.u32_to_f32(ps_u), point_scale});
+            SpirvBuilder::emit_op(sb.body_, spv::OpStore, {pointsize_var, point_size});
 
             // Write all generic VS outputs
             for (const auto& [loc, out_var] : out_attr_vars) {
@@ -2079,7 +2077,8 @@ bool compile_maxwell_to_spirv(
     std::string& err,
     u32 uint_attr_mask,
     u32 sint_attr_mask,
-    u32 fs_rt_mask) {
+    u32 fs_rt_mask,
+    u32 extra_outputs) {
     out = CompiledShader{};
     if (!ctrl_data || ctrl_size < 0x720 || !gpu_data || gpu_size < 0x90) {
         err = "Invalid NVN shader control/code buffer";
@@ -2218,6 +2217,9 @@ bool compile_maxwell_to_spirv(
         SpirvBuilder::emit_op(st.sb.body_, spv::OpStore, {st.pos_fn_vars[2], st.sb.c_u0_});
         SpirvBuilder::emit_op(st.sb.body_, spv::OpStore, {st.pos_fn_vars[3], st.sb.const_u32(0x3F800000u)});
         SpirvBuilder::emit_op(st.sb.body_, spv::OpStore, {st.pointsize_fn_var, st.sb.const_u32(0x3F800000u)});
+        for (u32 loc = 0; loc < 32; ++loc) {
+            if (extra_outputs & (1u << loc)) st.ensure_out_attr(loc);
+        }
     }
 
     if (!st.use_loop) {

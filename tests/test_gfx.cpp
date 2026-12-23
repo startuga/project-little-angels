@@ -4,6 +4,7 @@
 #include "gfx/maxwell_shader.hpp"
 #include "gfx/nvn_types.hpp"
 #include "gfx/nvn_vulkan.hpp"
+#include "gfx/picture_scale.hpp"
 #include "gfx/shader_parts.hpp"
 #include "gfx/tegra_swizzle.hpp"
 #include "gfx/texture_convert.hpp"
@@ -424,6 +425,16 @@ void test_maxwell_shader_compiler(b2::gfx::VkContext& vk) {
     CHECK(cs_u.num_unsupported == 0);
     smci.codeSize = cs_u.spirv.size() * sizeof(b2::u32);
     smci.pCode = cs_u.spirv.data();
+    mod = VK_NULL_HANDLE;
+    CHECK(vkCreateShaderModule(vk.device(), &smci, nullptr, &mod) == VK_SUCCESS);
+    if (mod != VK_NULL_HANDLE) vkDestroyShaderModule(vk.device(), mod, nullptr);
+
+    // An output that only the next stage knows about
+    b2::gfx::CompiledShader cs_extra;
+    CHECK(b2::gfx::compile_maxwell_to_spirv(ctrl.data(), ctrl.size(), gpu.data(), gpu.size(), cs_extra, err, 0u, 0u, 0xFFu, 1u << 9));
+    CHECK(cs.output_attr_mask == 0u && cs_extra.output_attr_mask == 1u << 9);
+    smci.codeSize = cs_extra.spirv.size() * sizeof(b2::u32);
+    smci.pCode = cs_extra.spirv.data();
     mod = VK_NULL_HANDLE;
     CHECK(vkCreateShaderModule(vk.device(), &smci, nullptr, &mod) == VK_SUCCESS);
     if (mod != VK_NULL_HANDLE) vkDestroyShaderModule(vk.device(), mod, nullptr);
@@ -1068,6 +1079,20 @@ b2::gfx::GpuCaps modest_gpu() {
     return gpu;
 }
 
+void test_picture_scale() {
+    using b2::gfx::PictureScale;
+    const PictureScale original;
+    CHECK(original.factor() == 1.0f && original.edge(1279) == 1279 && original.game_samples(12345) == 12345);
+    CHECK(original.edge(1LL << 40) == 0x7FFFFFFF);
+    for (const b2::u32 height : {1080u, 1440u, 2160u}) {
+        const PictureScale s{height};
+        CHECK(s.edge(0) == 0 && s.edge(1280) == static_cast<b2::i32>(height * 16 / 9) && s.edge(720) == static_cast<b2::i32>(height));
+        for (int x = 0; x < 1280; ++x) CHECK(s.edge(x + 1) > s.edge(x));  // No pixel of the game disappears
+        CHECK(s.game_samples(0) == 0 && s.game_samples(1) == 1);
+        CHECK(s.game_samples(static_cast<b2::u64>(s.edge(1280)) * s.edge(720)) == 1280u * 720u);
+    }
+}
+
 void test_gpu_caps() {
     using namespace b2::gfx;
     const GpuCaps modest = modest_gpu();
@@ -1122,6 +1147,7 @@ int main(int argc, char** argv) {
         test_astc_decoder();
         test_texture_convert();
         test_gpu_caps();
+        test_picture_scale();
         test_sync_wait_delivers_counters();
         test_vk_headless_context();
     }

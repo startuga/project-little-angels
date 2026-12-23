@@ -553,7 +553,7 @@ void Launcher::draw_install(Canvas& canvas) {
 void Launcher::draw_options(Canvas& canvas) {
     canvas.magic_circle(kWidth / 2, 355, 560, 0.30f);
     canvas.page_title("OPTIONS");
-    constexpr float kTop = 112, kStep = 47, kRowHeight = 38;
+    constexpr float kTop = 112, kStep = 43, kRowHeight = 36;
     for (usize i = 0; i < options_.size(); ++i) {
         const platform::Option& o = options_[i];
         const int index = static_cast<int>(i);

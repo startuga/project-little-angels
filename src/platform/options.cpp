@@ -63,6 +63,16 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     add("video", "fullscreen_size", "Fullscreen Resolution", "Resolution of the monitor in fullscreen mode. Automatic keeps the one it has.",
         std::move(screen_choices), screen.width == 0 ? "auto" : written(screen));
 
+    std::vector<Choice> internal;
+    for (const u32 h : kInternalHeights) {
+        const ScreenSize size{h * 16 / 9, h};
+        const std::string label = std::to_string(size.width) + " x " + std::to_string(size.height);
+        if (h == kInternalHeights[0]) internal.push_back({"original", "Original (" + label + ")"});
+        else internal.push_back({written(size), label});
+    }
+    add("video", "internal_resolution", "Internal Resolution", "Size the game draws at. If something looks wrong, go back to Original.",
+        std::move(internal), s.internal_height == kInternalHeights[0] ? "original" : written({s.internal_height * 16 / 9, s.internal_height}));
+
     std::vector<Choice> monitor_choices;
     for (u32 i = 1; i <= std::max(monitors, s.monitor); ++i) monitor_choices.push_back({std::to_string(i), i == 1 ? "1 (main)" : std::to_string(i)});
     add("video", "monitor", "Monitor", "Where the game appears.", std::move(monitor_choices), std::to_string(s.monitor));

@@ -11,6 +11,9 @@ namespace b2::platform {
 
 enum class WindowMode { Window, Borderless, Fullscreen };
 
+// Heights the game can draw at, always 16:9. The first one is the original.
+inline constexpr u32 kInternalHeights[] = {720, 1080, 1440, 2160};
+
 // What the user can change in the settings file. The defaults keep the game as it is on the console.
 struct Settings {
     std::string main_file;  // Empty until the game files are known
@@ -23,6 +26,7 @@ struct Settings {
     u32 window_height = 720;
     u32 fullscreen_width = 0;  // 0 = the monitor's own resolution
     u32 fullscreen_height = 0;
+    u32 internal_height = kInternalHeights[0];
     u32 monitor = 1;  // 1 = main monitor
     bool vsync = true;
 
