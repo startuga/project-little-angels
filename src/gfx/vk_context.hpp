@@ -131,6 +131,7 @@ private:
     VkPhysicalDeviceFeatures features_{};
     VkPhysicalDeviceLimits limits_{};
     bool has_pipeline_library_ = false;
+    bool has_full_screen_exclusive_ = false;
     VkDeviceSize host_import_align_ = 0;  // 0 = VK_EXT_external_memory_host not available
 };
 

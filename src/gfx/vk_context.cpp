@@ -5,6 +5,7 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#include <windows.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -43,6 +44,16 @@ bool has_layer(const std::vector<VkLayerProperties>& layers, const char* name) {
         if (std::strcmp(l.layerName, name) == 0) return true;
     }
     return false;
+}
+
+void paint_black(SDL_Window* window) {
+    SDL_SyncWindow(window);
+    const HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    RECT area{};
+    GetClientRect(hwnd, &area);
+    const HDC dc = GetDC(hwnd);
+    PatBlt(dc, 0, 0, area.right, area.bottom, BLACKNESS);
+    ReleaseDC(hwnd, dc);
 }
 
 }  // namespace
@@ -146,6 +157,10 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
     std::vector<VkLayerProperties> avail_layers(avail_layer_cnt);
     vkEnumerateInstanceLayerProperties(&avail_layer_cnt, avail_layers.data());
 
+    // Needed by VK_EXT_full_screen_exclusive
+    const bool has_surface_caps2 = !headless_ && has_extension(avail_exts, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+    if (has_surface_caps2) inst_exts.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+
     std::vector<const char*> layers;
     bool use_debug_utils = false;
     if (validation_enabled_) {
@@ -209,6 +224,10 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
 
     std::vector<const char*> enabled_dev_exts;
     if (!headless_) enabled_dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    if (has_surface_caps2 && has_extension(dev_exts, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME)) {
+        enabled_dev_exts.push_back(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+        has_full_screen_exclusive_ = true;
+    }
     if (has_extension(dev_exts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
         enabled_dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
         auto host_props = vk_init<VkPhysicalDeviceExternalMemoryHostPropertiesEXT>(
@@ -394,6 +413,12 @@ bool VkContext::create_swapchain(u32 w, u32 h, std::string& err) {
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     sci.presentMode = chosen_present_mode;
     sci.clipped = VK_TRUE;
+    // Drivers take over the screen for any window that covers it, unless told not to: Alt+Tab then goes through a black
+    // screen, and nothing of Windows can be seen over the game. The fullscreen mode is for those who want that. It goes by
+    // the settings and not by the mode of the moment, because a window that was denied it once does not get it back.
+    auto exclusive = vk_init<VkSurfaceFullScreenExclusiveInfoEXT>(VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT);
+    exclusive.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
+    if (has_full_screen_exclusive_ && cfg_.window_mode != b2::platform::WindowMode::Fullscreen) sci.pNext = &exclusive;
 
     if (const VkResult r = vkCreateSwapchainKHR(device_, &sci, nullptr, &swapchain_); r != VK_SUCCESS) {
         swapchain_ = VK_NULL_HANDLE;
@@ -460,9 +485,15 @@ bool VkContext::ensure_swapchain() {
 bool VkContext::confirm_close() {
     std::fprintf(stderr, "[b2_gfx] Window close requested, asking for confirmation.\n");
     std::fflush(stderr);
-    // In fullscreen mode the game minimizes when another window takes the focus, and the question would go with it
     const b2::platform::WindowMode mode = window_mode_;
-    if (mode == b2::platform::WindowMode::Fullscreen) set_window_mode(b2::platform::WindowMode::Window);
+    if (mode == b2::platform::WindowMode::Fullscreen) {
+        // In this mode the game minimizes when another window takes the focus, and the question would go with it
+        set_window_mode(b2::platform::WindowMode::Borderless);
+        // Nothing can be seen over the exclusive screen, which lasts until the swapchain goes. The next frame makes another.
+        vkDeviceWaitIdle(device_);
+        destroy_swapchain();
+        paint_black(window_);  // Or what is behind the game shows through
+    }
     constexpr int kQuit = 1;
     const SDL_MessageBoxButtonData buttons[] = {
         {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Keep playing"},
@@ -492,6 +523,12 @@ bool VkContext::poll_events() {
         }
         if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && confirm_close()) return false;
         if (ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) swapchain_stale_ = true;
+        if (ev.type == SDL_EVENT_WINDOW_RESIZED && window_mode_ == b2::platform::WindowMode::Fullscreen) {
+            // Coming back to another resolution can change the display scale, and Windows then resizes the window as well
+            int w = 0, h = 0;
+            const SDL_DisplayMode* mode = SDL_GetWindowFullscreenMode(window_);
+            if (mode && SDL_GetWindowSize(window_, &w, &h) && (w != mode->w || h != mode->h)) set_window_mode(window_mode_);
+        }
         if (ev.type == SDL_EVENT_KEY_DOWN && (ev.key.mod & SDL_KMOD_ALT) &&
             (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER)) {
             if (!ev.key.repeat) {
