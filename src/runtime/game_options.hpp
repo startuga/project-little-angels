@@ -11,6 +11,8 @@ struct GameOptions {
     bool scenes_60fps = false;
     float field_of_view = kGameFieldOfView;  // Only while playing
     float wider = 1.0f;  // Than 16:9. The graphics set it when they choose the size of the picture.
+    float object_distance = 1.0f, shadow_distance = 1.0f;  // Times the original
+    float shadow_resolution = 1.0f;  // Times the original. The graphics set it too.
 };
 extern GameOptions g_game_options;
 
@@ -26,5 +28,15 @@ float seen_angle(float original);  // For what has to agree with the main camera
 
 float picture_shape(float original);  // Width divided by height. Only that of the screen changes, not that of a round light.
 void picture_to_interface(u64 point);  // From pixels of the picture to those of the interface, which is in its 16:9 middle
+
+// An object that looks that many times larger, or a limit that many times farther, keeps its detail that many times farther
+inline float object_reach(float original) { return original * g_game_options.object_distance; }
+inline float small_shadow_reach(float original) { return original * g_game_options.shadow_distance; }
+// `shadows` is where the game keeps those of a place. They have two zones, one after the other, each with half of the picture.
+float shadow_reach(u64 shadows, int zone);  // Metres from the camera to the end of a zone
+float sun_place(u64 shadows, float original);  // Far enough to have behind it nothing that makes a shadow
+// What the game has just written for its shaders at `values`, one for each zone, as parts of a picture that now covers more
+void shadow_edges(u64 shadows, u64 values);  // How wide the soft edge is
+void shadow_margins(u64 shadows, u64 values);  // How far behind what makes it a shadow starts
 
 }  // namespace b2::rt

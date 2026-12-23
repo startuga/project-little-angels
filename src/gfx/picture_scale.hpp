@@ -8,7 +8,8 @@
 namespace b2::gfx {
 
 inline constexpr u32 kGameWidth = 1280, kGameHeight = 720;  // The size the game draws at
-// The one picture with all its shadows: up to 10 m away in the upper half, up to 40 m in the lower one
+// The one picture with all its shadows: near the camera in the upper half, often up to 10 m, and up to 20 or 40 m in the lower
+// one. Both reach farther if the user chose so.
 inline constexpr u32 kShadowWidth = 1024, kShadowHeight = 2048;
 
 // How much larger than in the game a picture is: what 1280x720 pixels of the game become, because 1080p is not a whole number of

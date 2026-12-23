@@ -858,6 +858,7 @@ struct NvnVulkanEngine {
             const u32 tallest = std::min({limits.maxImageDimension2D, limits.maxFramebufferHeight, limits.maxViewportDimensions[1]});
             const u32 times = std::clamp(tallest / kShadowHeight, 1u, cfg.shadow_scale);
             shadow_scale = {kGameWidth * times, kGameHeight * times};
+            rt::g_game_options.shadow_resolution = static_cast<float>(times);
             std::fprintf(stderr, "[b2_gfx] Shadow resolution: %ux%s\n", times, times < cfg.shadow_scale ? ", the most this graphics card can do" : "");
         }
         if (cfg.anisotropy > 1) {

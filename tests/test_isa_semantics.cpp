@@ -345,6 +345,22 @@ void test_game_patches() {
            lift_one(0xbd405e60u, 0xe47f08).find("picture_shape") != std::string::npos, "The shape of the picture too");
     const std::string mark = lift_one(0x97f5f931u, 0xb9f224);  // BL
     expect(mark.find("91d6e8") < mark.find("picture_to_interface"), "A mark is moved after the call that finds its place");
+    expect(lift_one(0xbd02a260u, 0x962798).find("object_reach") != std::string::npos &&
+           lift_one(0xbd429e61u, 0x9627b4).find("object_reach") != std::string::npos, "The two limits of the objects");
+    const std::string zones = lift_one(0x29432ac8u, 0x988344);  // LDP w8, w10
+    expect(zones.find("ctx.x[10] = t1") < zones.find("shadow_reach(ctx.x[22], 0)") && zones.find("shadow_reach(ctx.x[22], 1)") != std::string::npos,
+           "The ends of the shadows are changed after they are read");
+    expect(lift_one(0xbd400901u, 0x96458c).find("small_shadow_reach") != std::string::npos &&
+           lift_one(0xbd401661u, 0x9873b4).find("sun_place(ctx.x[19]") != std::string::npos &&
+           lift_one(0xbd4016c1u, 0x988540).find("sun_place(ctx.x[22]") != std::string::npos, "What depends on the end of the shadows too");
+    for (const auto& [pc, insn] : {std::pair(0x985ac8u, 0xb9001c08u), {0x985afcu, 0x2d028400u}, {0x986518u, 0xb9001c08u}, {0x98654cu, 0x2d028400u}, {0x988f50u, 0xb9001e8au}}) {
+        const std::string edges = lift_one(insn, pc);
+        expect(edges.rfind("mem_write") < edges.find("shadow_edges") && edges.find("shadow_edges") != std::string::npos, "The soft edge is changed after it is written");
+    }
+    for (const u32 pc : {0x9880dcu, 0x9881d8u}) {
+        const std::string margins = lift_one(0xb9000c08u, pc);
+        expect(margins.rfind("mem_write") < margins.find("shadow_margins") && margins.find("shadow_margins") != std::string::npos, "The margins too");
+    }
     expect(lift_one(0x11000900u, 0x7b47d0).find("scene_") == std::string::npos, "Another instruction there stays as it is");
     expect(lift_one(0x11000500u, 0x7b47d4).find("scene_") == std::string::npos, "The same instruction elsewhere stays as it is");
 }
@@ -372,6 +388,51 @@ void test_scenes_at_60() {
     expect(scene_base_step(2) == 2 && scene_step(2.0f) == 2.0f, "A computer that only reaches 30 gets the original steps");
     g_game_options = {};
     g_image_base = old_base;
+    mem_release_arena();
+}
+
+void test_distances() {
+    expect(mem_reserve_arena(0x10000) && mem_commit_range(0x1000, 0x1000), "Memory for the shadows of a place");
+    const auto place = [](float near_end, float end, float next) {
+        mem_write<float>(0x1018, near_end);
+        mem_write<float>(0x101c, end);
+        mem_write<float>(0x1020, next);
+    };
+    place(10, 40.1f, 200);
+    expect(shadow_reach(0x1000, 0) == 10 && shadow_reach(0x1000, 1) == 40.1f && sun_place(0x1000, -30.2f) == -30.2f && small_shadow_reach(40.1f) == 40.1f && object_reach(13.7f) == 13.7f,
+           "Original: nothing changes, bit by bit");
+    // What two values for the shaders become. The first zone and the second one start with 1 and 2.
+    const auto changed = [](void (*change)(u64, u64)) {
+        mem_write<float>(0x1100, 1);
+        mem_write<float>(0x1104, 2);
+        change(0x1000, 0x1100);
+        return std::pair(mem_read<float>(0x1100), mem_read<float>(0x1104));
+    };
+    const auto close = [](std::pair<float, float> got, float first, float second) {
+        return std::fabs(got.first - first) < 0.001f && std::fabs(got.second - second) < 0.001f;
+    };
+    g_game_options.shadow_resolution = 8.0f;
+    expect(changed(shadow_edges) == std::pair(1.0f, 2.0f) && changed(shadow_margins) == std::pair(1.0f, 2.0f), "Nor with larger shadows alone");
+    g_game_options.shadow_resolution = 1.0f;
+    g_game_options.shadow_distance = 4.0f;
+    g_game_options.object_distance = 8.0f;
+    place(10, 40, 200);
+    mem_write<float>(0x1014, -30);
+    expect(shadow_reach(0x1000, 1) == 160 && sun_place(0x1000, -30) == -150 && small_shadow_reach(40) == 160, "The sun goes as far back as the shadows grow");
+    expect(shadow_reach(0x1000, 0) == 10 && close(changed(shadow_edges), 1, 2), "Without larger shadows the first zone stays and the edges cannot be narrower");
+    g_game_options.shadow_resolution = 4.0f;
+    expect(shadow_reach(0x1000, 0) == 20 && close(changed(shadow_edges), 0.5f, 0.5f), "With them the edges stay as wide on the ground");
+    expect(close(changed(shadow_margins), 74.0f / 328, 2 * 116.0f / 524), "And the shadows start as near to what makes them");
+    g_game_options.shadow_resolution = 8.0f;
+    expect(shadow_reach(0x1000, 0) == 40, "The first zone never grows more than the second one");
+    place(4, 35, 60);
+    expect(shadow_reach(0x1000, 1) == 60 && shadow_reach(0x1000, 0) < 7 && sun_place(0x1000, -150) == -175, "Not past the next zone");
+    place(4, 35, 0);
+    expect(shadow_reach(0x1000, 1) == 35 && shadow_reach(0x1000, 0) == 4, "Never less than the original");
+    place(0, 0, 0);
+    expect(shadow_reach(0x1000, 0) == 0 && shadow_reach(0x1000, 1) == 0 && close(changed(shadow_edges), 1, 2), "A place without shadows");
+    expect(object_reach(13) == 104 && object_reach(0) == 0, "An object without a limit stays without it");
+    g_game_options = {};
     mem_release_arena();
 }
 
@@ -581,6 +642,7 @@ int main() {
     test_reciprocal_estimate_lifting();
     test_lifter_smoke();
     test_game_patches();
+    test_distances();
     test_field_of_view();
     test_wider_picture();
     test_scenes_at_60();

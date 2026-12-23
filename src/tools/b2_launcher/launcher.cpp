@@ -556,6 +556,7 @@ void Launcher::draw_options(Canvas& canvas) {
     constexpr float kTop = 112, kBottom = 582;
     constexpr float kGap = 6;  // Between the rows. The tails of the letters may use it.
     const float step = std::min(44.0f, (kBottom - kTop) / static_cast<float>(options_.size())), row_height = step - kGap;
+    const float letters = std::min(22.0f, 0.75f * step);
     for (usize i = 0; i < options_.size(); ++i) {
         const platform::Option& o = options_[i];
         const int index = static_cast<int>(i);
@@ -564,9 +565,9 @@ void Launcher::draw_options(Canvas& canvas) {
         const float middle = box.y + row_height / 2;
         const Rect left{box.x + 560, box.y, 50, row_height}, right{box.x + 960, box.y, 50, row_height};
         canvas.row(box, on);
-        canvas.text(o.label, {box.x + 90, box.y - kGap / 2, 450, step}, {.size = 22, .color = on ? kBright : kDim, .spacing = 0.8f, .shorten = true});
+        canvas.text(o.label, {box.x + 90, box.y - kGap / 2, 450, step}, {.size = letters, .color = on ? kBright : kDim, .spacing = 0.8f, .shorten = true});
         canvas.text(o.choices[o.current].label, {left.x + 50, box.y - kGap / 2, right.x - left.x - 50, step},
-                    {.size = 22, .color = on ? kBright : Color{0.58f, 0.80f, 0.92f, 1}, .align = Align::Center, .shorten = true});
+                    {.size = letters, .color = on ? kBright : Color{0.58f, 0.80f, 0.92f, 1}, .align = Align::Center, .shorten = true});
         spots_.push_back({box, index, std::nullopt});
         if (!on) continue;
         canvas.arrow(left.x + 25, middle, false, 1);

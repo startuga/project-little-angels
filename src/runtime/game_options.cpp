@@ -53,6 +53,22 @@ bool same_shot(const Shot& a, const Shot& b) {
     return moved < 1.0f && along > 0.98f && std::abs(a.angle - b.angle) < 0.02f;
 }
 
+// In what the game keeps of the shadows of a place. The game knows two more zones, which it does not draw.
+constexpr u64 kSun = 0x14;  // Metres from the camera, less than 0
+constexpr u64 kShadowEnds = 0x18;  // Of each zone, one after the other
+
+// How many times farther a zone ends
+float shadow_growth(u64 shadows, int zone) {
+    const float end = mem_read<float>(shadows + kShadowEnds + 4), next = mem_read<float>(shadows + kShadowEnds + 8);
+    const float reach = std::min(end * g_game_options.shadow_distance, next);  // The zones have to stay in order
+    const float growth = reach > end ? reach / end : 1.0f;
+    // The first one has the shadow of the character, which keeps at least half of what a larger picture improves
+    return zone == 0 ? std::clamp(g_game_options.shadow_resolution / 2.0f, 1.0f, growth) : growth;
+}
+
+// How many times larger than in the original each point of the picture is, or 1 if it is smaller
+float shadow_coarseness(float growth) { return std::max(1.0f, growth / g_game_options.shadow_resolution); }
+
 }  // namespace
 
 bool scene_running_now() {
@@ -96,6 +112,32 @@ void picture_to_interface(u64 point) {
     constexpr float kMiddle = 640.0f;
     if (g_game_options.wider == 1.0f || mem_read<float>(point + 12) <= 0) return;  // Behind the camera there is no place
     mem_write<float>(point, kMiddle + (mem_read<float>(point) - kMiddle) * g_game_options.wider);
+}
+
+float shadow_reach(u64 shadows, int zone) { return mem_read<float>(shadows + kShadowEnds + 4 * zone) * shadow_growth(shadows, zone); }
+
+float sun_place(u64 shadows, float original) {
+    return original + std::copysign(shadow_reach(shadows, 1) - mem_read<float>(shadows + kShadowEnds + 4), original);
+}
+
+void shadow_edges(u64 shadows, u64 values) {
+    if (g_game_options.shadow_distance == 1.0f) return;
+    for (int zone = 0; zone < 2; ++zone) {
+        const float growth = shadow_growth(shadows, zone);
+        mem_write<float>(values + 4 * zone, mem_read<float>(values + 4 * zone) * shadow_coarseness(growth) / growth);
+    }
+}
+
+void shadow_margins(u64 shadows, u64 values) {
+    if (g_game_options.shadow_distance == 1.0f) return;
+    // What the picture covers from the front to the back: as much behind the camera as the sun is before it, and the zone
+    const auto depth = [](float sun, float end) { return 2.0f * std::abs(sun) + 1.4f * end; };
+    const float sun = mem_read<float>(shadows + kSun);
+    for (int zone = 0; zone < 2; ++zone) {
+        const float end = mem_read<float>(shadows + kShadowEnds + 4 * zone), growth = shadow_growth(shadows, zone);
+        const float covers = depth(sun_place(shadows, sun), end * growth) / depth(sun, end);
+        mem_write<float>(values + 4 * zone, mem_read<float>(values + 4 * zone) * shadow_coarseness(growth) / covers);
+    }
 }
 
 }  // namespace b2::rt

@@ -20,6 +20,8 @@ inline constexpr AspectRatio kAspectRatios[] = {
 // Heights the game can draw at. The first one is the original. The width is that of 16:9, and more with other shapes.
 inline constexpr u32 kInternalHeights[] = {720, 1080, 1440, 1620, 2160, 2880, 3240, 4320};
 inline constexpr u32 kShadowSize = 1024, kMaxShadowScale = 8;  // From the original size of the shadows to 8K
+inline constexpr u32 kMaxShadowDistance = 4;                    // Times the original
+inline constexpr u32 kObjectDistances[] = {1, 2, 4, 8, 1000};  // Times the original. The last one, "max", is as good as no limit.
 inline constexpr u32 kAnisotropies[] = {1, 2, 4, 8, 16};
 inline constexpr u32 kFieldsOfView[] = {50, 55, 60, 65, 70};  // Degrees from top to bottom
 
@@ -38,6 +40,8 @@ struct Settings {
     u32 aspect_ratio = 0;  // Which one of kAspectRatios
     u32 internal_height = kInternalHeights[0];
     u32 shadow_scale = 1;  // Times the original
+    u32 shadow_distance = 1;
+    u32 object_distance = kObjectDistances[0];
     u32 anisotropy = kAnisotropies[0];
     bool cutscenes_60fps = false;  // The original draws them at 30
     u32 field_of_view = kFieldsOfView[0];

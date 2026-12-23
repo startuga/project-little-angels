@@ -16,11 +16,35 @@ namespace {
 // Field of view. What chooses the detail of the objects and the size of the effects keeps the original angle.
 //
 // Wider pictures. The game keeps working with 1280x720 pixels, which the graphics make wider.
+//
+// Distance of the objects and of the shadows. Each object has its own limits, and each place those of its shadows.
 constexpr GamePatch kPatches[] = {
     // How many sixtieths a picture lasts. A shot ends that long before its length is over.
     {0x7b47d0, 0x11000500, false, "ctx.x[0] = scene_base_step(u32(ctx.x[0]));"},
     // A mark of the interface that follows something of the world, after asking where it is on the screen
     {0x7d6e88, 0x94051a18, false, "picture_to_interface(ctx.x[19]);"},
+    // How much of the height of the picture an object fills, in percent. The game compares it with the limits of the object to
+    // choose among up to four models, from the most to the least detailed.
+    {0x962798, 0xbd02a260, false, "ctx.v[0].set_scalar_zero<float>(object_reach(ctx.v[0].f32_at(0)));"},
+    // Metres from which an object is not drawn. 0: always drawn
+    {0x9627b4, 0xbd429e61, false, "ctx.v[1].set_scalar_zero<float>(object_reach(ctx.v[1].f32_at(0)));"},
+    // Metres from which a small object makes no shadow
+    {0x96458c, 0xbd400901, false, "ctx.v[1].set_scalar_zero<float>(small_shadow_reach(ctx.v[1].f32_at(0)));"},
+    // How soft the edges of the shadows are, for the shaders: when a place starts, when it changes, and for some materials
+    {0x985ac8, 0xb9001c08, false, "shadow_edges(ctx.x[19], ctx.x[0] + 0x14ULL);"},
+    {0x985afc, 0x2d028400, false, "shadow_edges(ctx.x[19], ctx.x[0] + 0x14ULL);"},
+    {0x986518, 0xb9001c08, false, "shadow_edges(ctx.x[19], ctx.x[0] + 0x14ULL);"},
+    {0x98654c, 0x2d028400, false, "shadow_edges(ctx.x[19], ctx.x[0] + 0x14ULL);"},
+    // The place of the sun, metres away from the camera: when the shadows are placed and when their zones are
+    {0x9873b4, 0xbd401661, false, "ctx.v[1].set_scalar_zero<float>(sun_place(ctx.x[19], ctx.v[1].f32_at(0)));"},
+    // How far from what makes it a shadow starts, for the shaders, or the points of the picture would show on lit walls
+    {0x9880dc, 0xb9000c08, false, "shadow_margins(ctx.x[19], ctx.x[0] + 0x4ULL);"},
+    {0x9881d8, 0xb9000c08, false, "shadow_margins(ctx.x[19], ctx.x[0] + 0x4ULL);"},
+    // Where the first two zones of the shadows end. Only those are drawn.
+    {0x988344, 0x29432ac8, false,
+     "ctx.x[8] = std::bit_cast<u32>(shadow_reach(ctx.x[22], 0)); ctx.x[10] = std::bit_cast<u32>(shadow_reach(ctx.x[22], 1));"},
+    {0x988540, 0xbd4016c1, false, "ctx.v[1].set_scalar_zero<float>(sun_place(ctx.x[22], ctx.v[1].f32_at(0)));"},
+    {0x988f50, 0xb9001e8a, false, "shadow_edges(ctx.x[24], ctx.x[20] + 0x14ULL);"},
     // The main loop: how long to show each picture and how far to move the game
     {0x99146c, 0xb7280168, true, "if (((ctx.x[8] >> 37) & 1ULL) != 0 && !scenes_at_60()) goto L_991498;"},
     // What is done only in the first picture of a shot

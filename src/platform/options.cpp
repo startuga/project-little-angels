@@ -86,6 +86,16 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     }
     add("video", "shadow_resolution", "Shadow Resolution", "More detail and less flicker in the shadows. If something looks wrong, go back to Original.",
         std::move(shadows), as_times(s.shadow_scale));
+    std::vector<Choice> reaches;
+    for (u32 i = 1; i <= kMaxShadowDistance; ++i) reaches.push_back({as_times(i), i == 1 ? "Original" : as_times(i)});
+    add("video", "shadow_distance", "Shadow Distance", "Shadows farther away. Raise Shadow Resolution to twice as much, or they get softer.",
+        std::move(reaches), as_times(s.shadow_distance));
+    const auto as_distance = [&](u32 v) { return v == *std::rbegin(kObjectDistances) ? std::string("max") : as_times(v); };
+    std::vector<Choice> distances;
+    for (const u32 v : kObjectDistances) distances.push_back({as_distance(v), v == 1 ? "Original" : as_distance(v)});
+    distances.back().label = "Maximum";
+    add("video", "object_distance", "Object Distance", "Objects keep their detail farther away. If something looks wrong, go back to Original.",
+        std::move(distances), as_distance(s.object_distance));
     std::vector<Choice> filters;
     for (const u32 v : kAnisotropies) filters.push_back({as_times(v), v == 1 ? "Original" : as_times(v)});
     add("video", "anisotropic_filtering", "Anisotropic Filtering", "Keeps floors and walls sharp in the distance. If something looks wrong, go back to Original.",

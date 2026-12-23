@@ -130,6 +130,19 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         s.shadow_scale = times;
         return true;
     }
+    if (is("video", "shadow_distance")) {
+        u32 times = 0;
+        if (!parse_times(value, times) || times > kMaxShadowDistance) return false;
+        s.shadow_distance = times;
+        return true;
+    }
+    if (is("video", "object_distance")) {
+        u32 times = *std::rbegin(kObjectDistances);
+        if (!same_text(value, "max") && !parse_times(value, times)) return false;
+        if (std::ranges::find(kObjectDistances, times) == std::end(kObjectDistances)) return false;
+        s.object_distance = times;
+        return true;
+    }
     if (is("video", "anisotropic_filtering")) {
         u32 times = 0;
         if (!parse_times(value, times) || std::ranges::find(kAnisotropies, times) == std::end(kAnisotropies)) return false;
@@ -205,6 +218,13 @@ internal_resolution = original
 ; Detail of the shadows: original, 2x, 3x, 4x, 5x, 6x, 7x or 8x. From 2x on, thin shadows far away flicker less.
 ; 8x takes 512 MB of the memory of the graphics card. If something looks wrong, go back to original.
 shadow_resolution = original
+; How far from the camera there are shadows of objects and characters: original, 2x, 3x or 4x. The same detail has to
+; cover more ground, so the shadows get softer unless shadow_resolution is raised too, best to twice this number.
+; If something looks wrong, go back to original.
+shadow_distance = original
+; How far objects and buildings keep their detail and small ones are still drawn: original, 2x, 4x, 8x or max.
+; If something looks wrong, go back to original.
+object_distance = original
 ; Anisotropic filtering, which keeps floors and walls sharp when seen from the side: original, 2x, 4x, 8x or 16x.
 ; If something looks wrong, go back to original.
 anisotropic_filtering = original
