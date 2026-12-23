@@ -456,7 +456,8 @@ void Launcher::update(double seconds) {
     seconds_ = seconds;
     if (screen_ == Screen::Progress && installation_->ended) installation_ended();
     if (screen_ == Screen::Starting) watch_game();
-    if (screen_ == Screen::Install && !message_ && gpu_check_ && gpu_check_->ended) warn_about_gpu();
+    // Not behind a file dialog: what is chosen there may bring another message, which would take the place of this one
+    if (screen_ == Screen::Install && !message_ && !*dialog_open_ && gpu_check_ && gpu_check_->ended) warn_about_gpu();
     if (screen_ == Screen::Menu) {
         const float way = shorter_way(static_cast<float>(selected_) - turn_, rows());
         turn_ += way * (1 - std::exp(-elapsed * 14));
