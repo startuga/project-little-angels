@@ -505,14 +505,16 @@ constexpr b2::u64 sass_rel(b2::u32 from, b2::u32 to) { return b2::u64((sass_offs
 constexpr b2::u64 sass_ssy(b2::u32 at, b2::u32 to) { return 0xE290000000000000ULL | sass_rel(at, to); }
 constexpr b2::u64 sass_bra(b2::u32 at, b2::u32 to, b2::u32 pred) { return 0xE24000000000000FULL | sass_rel(at, to) | (b2::u64(pred) << 16); }
 
-bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::CompiledShader& out) {
+// `table` holds the constants that come with the shader, in bank 1.
+bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::CompiledShader& out, const std::vector<b2::u32>& table = {}) {
     std::vector<b2::u8> ctrl(0x720, 0);
     std::vector<b2::u8> gpu(0x1000, 0);
     auto wr32 = [](std::vector<b2::u8>& buf, std::size_t off, b2::u32 v) { std::memcpy(buf.data() + off, &v, 4); };
     wr32(ctrl, 0x000, 0x98761234u);
     wr32(ctrl, 0x6F8, (static_cast<b2::u32>(code.size() + 2u) / 3u) * 32u);  // code_size
-    wr32(ctrl, 0x700, 0x800u);                                               // c1_off == c1_end: no constants
-    wr32(ctrl, 0x704, 0x800u);
+    wr32(ctrl, 0x700, 0x800u);                                               // c1_off and c1_end
+    wr32(ctrl, 0x704, 0x800u + static_cast<b2::u32>(table.size() * 4));
+    if (!table.empty()) std::memcpy(gpu.data() + 0x800, table.data(), table.size() * 4);
     wr32(ctrl, 0x708, 0x30u);  // sph_off
     wr32(ctrl, 0x70C, 32u);    // num_regs
     wr32(gpu, 0x30, stage << 10);
@@ -523,13 +525,14 @@ bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::Comp
 }
 
 // Draw one full-screen triangle with the given fragment shader and return the RGBA8 value of a pixel.
-b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>& fs_code, b2::u32 num_unsupported = 0) {
+b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>& fs_code, b2::u32 num_unsupported = 0,
+                             const std::vector<b2::u32>& table = {}, b2::u32 x = 1, b2::u32 y = 1, b2::u32 flags = 0) {
     using b2::gfx::vk_init;
     VkDevice dev = vk.device();
     b2::gfx::CompiledShader cs[2];
     // ALD.128 R0, a[0x80]; AST.128 a[0x70], R0; EXIT
     CHECK(compile_sass(1u, {0xEFD980000807FF00ULL, 0xEFF180000707FF00ULL, kExit}, cs[0]));
-    CHECK(compile_sass(5u, fs_code, cs[1]));
+    CHECK(compile_sass(5u, fs_code, cs[1], table));
     CHECK(cs[1].num_unsupported == num_unsupported);
 
     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -666,7 +669,7 @@ b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>&
     ri.pColorAttachments = &att;
     vkCmdBeginRendering(cmd, &ri);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    const struct { float y_flip; float alpha_ref; b2::u32 alpha_func; b2::u32 flags; } pc{1.0f, 0.0f, 8u, 0u};
+    const struct { float y_flip; float alpha_ref; b2::u32 alpha_func; b2::u32 flags; } pc{1.0f, 0.0f, 8u, flags};
     vkCmdPushConstants(cmd, layout, pcr.stageFlags, 0, sizeof(pc), &pc);
     const VkDeviceSize vb_off = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &buf, &vb_off);
@@ -680,7 +683,7 @@ b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>&
     vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &bic);
     vk.end_immediate(cmd);
     b2::u32 pixel = 0;
-    std::memcpy(&pixel, mapped + kReadbackOff + (1 * 4 + 1) * 4, 4);
+    std::memcpy(&pixel, mapped + kReadbackOff + (y * 4 + x) * 4, 4);
 
     vkDestroyPipeline(dev, pipe, nullptr);
     vkDestroyPipelineLayout(dev, layout, nullptr);
@@ -795,6 +798,151 @@ void test_maxwell_fmul_scale(b2::gfx::VkContext& vk) {
         };
         CHECK(render_fragment_sass(vk, code) == kExpected[scale]);
     }
+}
+
+constexpr b2::u32 kByteOne = 0x3B808081u;  // 1/255
+constexpr b2::u64 sass_fmul(b2::u32 rd, b2::u32 ra, b2::u32 rb) { return 0x5C68000000070000ULL | (b2::u64(rb) << 20) | (ra << 8) | rd; }
+constexpr b2::u64 sass_fragcoord(b2::u32 rd, b2::u32 axis) { return 0xE003FF870FF7FF00ULL | (b2::u64(axis * 4) << 28) | rd; }  // IPA
+constexpr b2::u64 sass_fsetp_lt_one(b2::u32 ra) { return 0x36B183BF80070007ULL | (ra << 8); }                                 // P0 = (ra < 1.0)
+constexpr b2::u64 sass_quad_swap(b2::u32 rd, b2::u32 ra, b2::u32 other) { return 0xEF17700CF0070000ULL | (b2::u64(other) << 20) | (ra << 8) | rd; }  // SHFL
+constexpr b2::u64 sass_quad_add(b2::u32 rd, b2::u32 ra, b2::u32 rb, b2::u32 signs) {  // FSWZADD
+    return 0x50F8000000070000ULL | (b2::u64(signs) << 28) | (b2::u64(rb) << 20) | (ra << 8) | rd;
+}
+
+std::size_t count_spirv_op(const b2::gfx::CompiledShader& cs, b2::u32 op, std::size_t* first = nullptr) {
+    std::size_t n = 0;
+    for (std::size_t i = 5; i < cs.spirv.size(); i += cs.spirv[i] >> 16) {
+        if ((cs.spirv[i] & 0xFFFFu) != op) continue;
+        if (n++ == 0 && first) *first = i;
+    }
+    return n;
+}
+
+// The corners of the sprites are in a table that comes with the shader. Reading zeros from it made the particles invisible.
+void test_maxwell_constant_table(b2::gfx::VkContext& vk) {
+    const std::vector<b2::u32> table = {0, 0, 0, 0, 0x3E008081u /* 32/255 */, 0x3D808081u /* 16/255 */};
+    for (const b2::u32 offset : {0u, 16u, 4096u}) {
+        const std::vector<b2::u64> code = {
+            sass_mov32i(5, offset),
+            0xEF95001000070500ULL,  // LDC.64 R0, c[1][R5]
+            sass_mov32i(2, 0),
+            sass_mov32i(3, 0),
+            kExit,
+        };
+        CHECK(render_fragment_sass(vk, code, 0, table) == (offset == 16u ? 0x1020u : 0u));
+    }
+
+    // The points are limited to the largest size, which the driver of the console keeps in bank 0. Nothing else of it is known.
+    const std::vector<b2::u64> limit = {
+        sass_mov32i(0, kFloatOne),
+        sass_mov32i(1, 0),
+        sass_mov32i(2, 0),
+        sass_mov32i(3, 0),
+        0x4C60138018470000ULL,  // FMNMX.MIN R0, R0, c[0][0x610]
+        kExit,
+    };
+    CHECK(render_fragment_sass(vk, limit) == 0xFFu);
+    b2::gfx::CompiledShader out;
+    CHECK(compile_sass(5u, {0x4C60138018570000ULL, kExit}, out));  // c[0][0x614]
+    CHECK(out.num_unsupported == 1);
+}
+
+// Pixels are drawn in squares of four, and a shader can look at the other three to know how a value changes on the screen.
+void test_maxwell_quad(b2::gfx::VkContext& vk) {
+    for (b2::u32 y = 0; y < 2; ++y) {
+        for (b2::u32 x = 0; x < 2; ++x) {
+            const std::vector<b2::u64> code = {
+                sass_mov32i(20, 0x41800000u),        // 16.0
+                sass_mov32i(21, kByteOne),
+                sass_fmul(20, 20, 21),
+                sass_fragcoord(10, 0),
+                sass_fragcoord(11, 1),
+                sass_fmul(10, 10, 20),               // 8 and 24 along x
+                sass_fmul(11, 11, 20),               // 8 and 24 along y
+                sass_quad_swap(0, 10, 1),            // The x of the pixel beside
+                sass_quad_swap(1, 11, 2),            // The y of the pixel above or below
+                sass_quad_add(2, 0, 10, 0x99u),      // How much x grows to the right
+                sass_quad_add(3, 1, 11, 0xA5u),      // How much y grows downwards
+                0xF0C8000001270016ULL,               // S2R R22, SR_Y_DIRECTION
+                sass_fmul(3, 3, 22),
+                kExit,
+            };
+            const b2::u32 want = (x ? 8u : 24u) | ((y ? 8u : 24u) << 8) | (16u << 16);
+            CHECK(render_fragment_sass(vk, code, 0, {}, x, y) == (want | (16u << 24)));
+            CHECK(render_fragment_sass(vk, code, 0, {}, x, y, b2::gfx::kPushLowerLeftOrigin) == want);  // Now it shrinks, below zero
+        }
+    }
+    b2::gfx::CompiledShader out;
+    CHECK(compile_sass(5u, {sass_quad_swap(0, 1, 3), 0xF0C8000001370000ULL /* S2R R0, SR_THREAD_KILL */, kExit}, out));
+    CHECK(out.num_unsupported == 2);
+}
+
+// A discarded pixel is not drawn, but its neighbours still need its values to choose the mipmaps.
+void test_maxwell_discard(b2::gfx::VkContext& vk) {
+    const std::vector<b2::u64> code = {
+        sass_mov32i(20, 0x41800000u),
+        sass_mov32i(21, kByteOne),
+        sass_fmul(20, 20, 21),
+        sass_fragcoord(10, 0),
+        sass_fsetp_lt_one(10),
+        0xE33000000000000FULL,  // KIL if P0: the first column
+        sass_fmul(10, 10, 20),
+        sass_quad_swap(0, 10, 1),
+        sass_mov32i(1, kFloatOne),
+        sass_mov32i(2, 0),
+        sass_mov32i(3, 0),
+        kExit,
+    };
+    CHECK(render_fragment_sass(vk, code, 0, {}, 0, 1) == 0u);
+    CHECK(render_fragment_sass(vk, code, 0, {}, 1, 1) == 0xFF08u);
+
+    // Discarding everything, with and without jumps
+    CHECK(render_fragment_sass(vk, {sass_mov32i(0, kFloatOne), 0xE33000000007000FULL, kExit}) == 0u);
+    CHECK(render_fragment_sass(vk, {sass_mov32i(0, kFloatOne), sass_isetp_ne_zero(0), sass_bra(2, 4, 8), 0xE33000000007000FULL, kExit}) == 0u);
+}
+
+void test_maxwell_predicate_logic(b2::gfx::VkContext& vk) {
+    for (b2::u32 op = 0; op < 3; ++op) {
+        for (b2::u32 i = 0; i < 4; ++i) {
+            const bool a = (i & 1) != 0, b = (i & 2) != 0;
+            const b2::u64 pa = a ? 7u : 15u, pb = b ? 7u : 15u;  // PT or not PT
+            const std::vector<b2::u64> code = {
+                sass_mov32i(0, 0),
+                sass_mov32i(1, 0),
+                sass_mov32i(2, 0),
+                sass_mov32i(3, 0),
+                0x5090038000070001ULL | (pa << 12) | (pb << 29) | (b2::u64(op) << 24),  // PSETP P0, P1, a op b
+                (sass_mov32i(0, kFloatOne) & ~0xF0000ULL),                              // if P0
+                (sass_mov32i(1, kFloatOne) & ~0xF0000ULL) | 0x10000ULL,                 // if P1, which is the opposite
+                kExit,
+            };
+            const bool want = op == 0 ? (a && b) : (op == 1 ? (a || b) : (a != b));
+            CHECK(render_fragment_sass(vk, code) == (want ? 0xFFu : 0xFF00u));
+        }
+    }
+}
+
+void test_maxwell_texture_reads(b2::gfx::VkContext& vk) {
+    constexpr b2::u32 kOpSample = 87, kOpGather = 96, kOpSelectionMerge = 247;
+    auto is_valid = [&](const b2::gfx::CompiledShader& cs) {
+        auto smci = b2::gfx::vk_init<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+        smci.codeSize = cs.spirv.size() * sizeof(b2::u32);
+        smci.pCode = cs.spirv.data();
+        VkShaderModule mod = VK_NULL_HANDLE;
+        const VkResult res = vkCreateShaderModule(vk.device(), &smci, nullptr, &mod);
+        if (mod != VK_NULL_HANDLE) vkDestroyShaderModule(vk.device(), mod, nullptr);
+        return res == VK_SUCCESS;
+    };
+    // A conditional read happens in all four pixels of the square, and only its result is conditional
+    b2::gfx::CompiledShader cs;
+    std::size_t sample = 0, condition = 0;
+    CHECK(compile_sass(5u, {0xD82000A070A00904ULL, kExit}, cs) && cs.num_unsupported == 0 && is_valid(cs));  // TEXS if P0
+    CHECK(count_spirv_op(cs, kOpSample, &sample) == 1 && count_spirv_op(cs, kOpSelectionMerge, &condition) >= 1 && sample < condition);
+
+    // TLD4S, as the game has it, and with offsets, a depth compare and half precision
+    CHECK(compile_sass(5u, {0xDF0201E020070300ULL, kExit}, cs) && cs.num_unsupported == 0 && is_valid(cs));
+    CHECK(count_spirv_op(cs, kOpGather) == 1 && cs.tex_used == 1u);
+    for (const b2::u32 bit : {50u, 51u, 55u}) CHECK(compile_sass(5u, {0xDF0201E020070300ULL | (1ULL << bit), kExit}, cs) && cs.num_unsupported == 1);
 }
 
 // The game streams models into a CPU_UNCACHED pool without flushing it, so the GPU has to see writes made
@@ -988,6 +1136,11 @@ void test_vk_headless_context() {
         test_maxwell_sync_control_flow(vk);
         test_maxwell_sync_limit(vk);
         test_maxwell_fmul_scale(vk);
+        test_maxwell_constant_table(vk);
+        test_maxwell_quad(vk);
+        test_maxwell_discard(vk);
+        test_maxwell_predicate_logic(vk);
+        test_maxwell_texture_reads(vk);
         test_host_memory_import(vk);
         test_shader_parts_shared_wait();
         test_shader_parts(vk);

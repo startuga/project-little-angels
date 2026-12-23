@@ -39,6 +39,7 @@ constexpr Feature<VkPhysicalDeviceVulkan12Features> kNeeded12[] = {
 constexpr Feature<VkPhysicalDeviceVulkan13Features> kNeeded13[] = {
     B2_FEATURE(VkPhysicalDeviceVulkan13Features, dynamicRendering),
     B2_FEATURE(VkPhysicalDeviceVulkan13Features, maintenance4),
+    B2_FEATURE(VkPhysicalDeviceVulkan13Features, shaderDemoteToHelperInvocation),
     B2_FEATURE(VkPhysicalDeviceVulkan13Features, synchronization2),
 };
 

@@ -2658,7 +2658,7 @@ struct NvnVulkanEngine {
                 pc.point_scale = cur_scale.factor();
                 pc.alpha_ref = alpha_ref;
                 pc.alpha_func = cur_color.alpha_func;
-                pc.flags = depth_zero_to_one ? 0u : 1u;
+                pc.flags = (depth_zero_to_one ? 0u : kPushDepthMinusOneToOne) | (window_origin_upper_left ? 0u : kPushLowerLeftOrigin);
                 vkCmdPushConstants(frame_cmd, pipeline_layout,
                                    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, &pc);
                 dyn_pc_dirty = false;

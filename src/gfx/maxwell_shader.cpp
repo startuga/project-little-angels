@@ -21,6 +21,7 @@ constexpr u32 kVersion15 = 0x00010500u;
 
 // Opcodes
 [[maybe_unused]] constexpr u32 OpNop = 0;
+constexpr u32 OpExtension = 10;
 constexpr u32 OpExtInstImport = 11;
 constexpr u32 OpExtInst = 12;
 constexpr u32 OpMemoryModel = 14;
@@ -42,7 +43,7 @@ constexpr u32 OpTypeFunction = 33;
 constexpr u32 OpConstantTrue = 41;
 constexpr u32 OpConstantFalse = 42;
 constexpr u32 OpConstant = 43;
-[[maybe_unused]] constexpr u32 OpConstantComposite = 44;
+constexpr u32 OpConstantComposite = 44;
 constexpr u32 OpFunction = 54;
 constexpr u32 OpFunctionEnd = 56;
 constexpr u32 OpVariable = 59;
@@ -58,6 +59,7 @@ constexpr u32 OpImageSampleImplicitLod = 87;
 constexpr u32 OpImageSampleExplicitLod = 88;
 constexpr u32 OpImageSampleDrefImplicitLod = 90;
 constexpr u32 OpImageSampleDrefExplicitLod = 91;
+constexpr u32 OpImageGather = 96;
 constexpr u32 OpConvertFToU = 109;
 constexpr u32 OpConvertFToS = 110;
 constexpr u32 OpConvertSToF = 111;
@@ -110,6 +112,8 @@ constexpr u32 OpNot = 200;
 [[maybe_unused]] constexpr u32 OpBitFieldInsert = 201;
 [[maybe_unused]] constexpr u32 OpBitFieldSExtract = 202;
 [[maybe_unused]] constexpr u32 OpBitFieldUExtract = 203;
+constexpr u32 OpDPdxFine = 210;
+constexpr u32 OpDPdyFine = 211;
 constexpr u32 OpLoopMerge = 246;
 constexpr u32 OpSelectionMerge = 247;
 constexpr u32 OpLabel = 248;
@@ -119,11 +123,14 @@ constexpr u32 OpSwitch = 251;
 constexpr u32 OpKill = 252;
 constexpr u32 OpReturn = 253;
 constexpr u32 OpIsNan = 156;
+constexpr u32 OpDemoteToHelperInvocation = 5380;
 
 // Capabilities
 constexpr u32 CapShader = 1;
 [[maybe_unused]] constexpr u32 CapImageQuery = 50;
 constexpr u32 CapSampledImageArrayDynamicIndexing = 29;
+constexpr u32 CapDerivativeControl = 51;
+constexpr u32 CapDemoteToHelperInvocation = 5379;
 
 // Execution Models
 constexpr u32 ExecModelVertex = 0;
@@ -175,7 +182,7 @@ constexpr u32 GLSL_Log2 = 30;
 constexpr u32 GLSL_Sqrt = 31;
 constexpr u32 GLSL_InverseSqrt = 32;
 constexpr u32 GLSL_FMin = 37;
-[[maybe_unused]] constexpr u32 GLSL_UMin = 38;
+constexpr u32 GLSL_UMin = 38;
 [[maybe_unused]] constexpr u32 GLSL_SMin = 39;
 constexpr u32 GLSL_FMax = 40;
 [[maybe_unused]] constexpr u32 GLSL_UMax = 41;
@@ -214,6 +221,17 @@ public:
 
     void add_capability(u32 cap) {
         if (caps_set_.insert(cap).second) emit_op(caps_, spv::OpCapability, {cap});
+    }
+
+    // The pixel is not drawn, but goes on running for its neighbours, which need it to choose the mipmap of a texture
+    void demote_pixel() {
+        if (!caps_set_.count(spv::CapDemoteToHelperInvocation)) {
+            add_capability(spv::CapDemoteToHelperInvocation);
+            std::vector<u32> a;
+            append_string(a, "SPV_EXT_demote_to_helper_invocation");
+            emit_op_vec(extensions_, spv::OpExtension, a);
+        }
+        emit_op(body_, spv::OpDemoteToHelperInvocation, {});
     }
 
     void decorate(u32 id, u32 dec, std::initializer_list<u32> extra = {}) {
@@ -475,6 +493,34 @@ public:
         return val;
     }
 
+    // Reads the constants that come with the shader (bank 1) at a place only known when it runs. Past the end there are zeros.
+    u32 load_table_u32_dyn(const u8* data, std::size_t size, u32 byte_off_u32) {
+        const u32 count = static_cast<u32>(size / 4);
+        if (count == 0) return c_u0_;
+        if (!table_var_) {
+            std::vector<u32> values(count + 1u, 0u);
+            std::memcpy(values.data(), data, std::size_t{count} * 4);
+            const u32 len = const_u32(count + 1u);
+            const u32 arr = alloc_id();
+            emit_op(types_, spv::OpTypeArray, {arr, t_u32_, len});
+            const u32 ptr_ty = alloc_id();
+            emit_op(types_, spv::OpTypePointer, {ptr_ty, spv::SCFunction, arr});
+            for (u32& v : values) v = const_u32(v);
+            const u32 table = alloc_id();
+            values.insert(values.begin(), {arr, table});
+            emit_op_vec(types_, spv::OpConstantComposite, values);
+            table_var_ = alloc_id();
+            emit_op(func_entry_, spv::OpVariable, {ptr_ty, table_var_, spv::SCFunction, table});
+        }
+        const u32 word_off = alloc_id();
+        emit_op(body_, spv::OpShiftRightLogical, {t_u32_, word_off, byte_off_u32, const_u32(2)});
+        const u32 ptr = alloc_id();
+        emit_op(body_, spv::OpAccessChain, {t_ptr_fn_u32_, ptr, table_var_, glsl2(t_u32_, spv::GLSL_UMin, word_off, const_u32(count))});
+        const u32 val = alloc_id();
+        emit_op(body_, spv::OpLoad, {t_u32_, val, ptr});
+        return val;
+    }
+
     std::vector<u32> finish(u32 exec_model, u32 main_fn_id, const std::vector<u32>& interface_vars) {
         std::vector<u32> out;
         out.push_back(spv::kMagic);
@@ -484,6 +530,7 @@ public:
         out.push_back(0);
 
         out.insert(out.end(), caps_.begin(), caps_.end());
+        out.insert(out.end(), extensions_.begin(), extensions_.end());
         out.insert(out.end(), ext_imports_.begin(), ext_imports_.end());
         emit_op(out, spv::OpMemoryModel, {0 /* Logical */, 1 /* GLSL450 */});
 
@@ -537,6 +584,7 @@ public:
     u32 pc_var_ = 0;
     u32 cbuf_ptr_type_ = 0;
     std::map<u32, u32> cbuf_vars_;
+    u32 table_var_ = 0;
     u32 t_img2d_ = 0, t_sampled_img2d_ = 0, t_ptr_img2d_ = 0, tex2d_arr_var_ = 0;
     u32 t_img2d_d_ = 0, t_sampled_img2d_d_ = 0, t_ptr_img2d_d_ = 0, tex2d_d_arr_var_ = 0;
     u32 t_imgcube_ = 0, t_sampled_imgcube_ = 0, t_ptr_imgcube_ = 0, texcube_arr_var_ = 0;
@@ -553,6 +601,7 @@ private:
     u32 next_id_ = 1;
     std::set<u32> caps_set_;
     std::vector<u32> caps_;
+    std::vector<u32> extensions_;
     std::vector<u32> ext_imports_;
     std::vector<u32> annots_;
     std::vector<u32> types_;
@@ -597,6 +646,10 @@ u32 branch_target(const DecodedInsn& d) {
 }
 
 constexpr u32 kUnresolvedSync = 0xFFFFFFFFu;
+
+// Bank 0 belongs to the driver of the console. The game only reads the largest size of a point from it, to limit its own.
+constexpr u32 kDriverMaxPointSizeWord = 0x610u / 4u;
+constexpr float kMaxPointSize = 2047.0f;
 
 // SSY pushes a reconvergence address and SYNC pops it and jumps there. Walk the control flow from the entry
 // point carrying that stack, and return the jump target of every reachable SYNC (byte_off -> target).
@@ -697,6 +750,12 @@ struct ShaderState {
     u32 tex_used = 0;
     u32 num_unsupported = 0;
     std::vector<u64> unsupported_insns;
+    u64 cur_insn = 0;
+
+    void note_unsupported() {
+        ++num_unsupported;
+        unsupported_insns.push_back(cur_insn);
+    }
 
     u32 read_r(u32 reg) {
         if (reg == 255 || reg >= r_vars.size()) return sb.c_u0_;
@@ -737,6 +796,8 @@ struct ShaderState {
     u32 stage_cbuf_set() const { return (stage == MaxwellStage::Fragment) ? 1u : 0u; }
 
     u32 load_cbuf_u32(u32 bank, u32 woff) {
+        if (bank == 0 && woff == kDriverMaxPointSizeWord) return sb.f32_to_u32(sb.const_f32(kMaxPointSize));
+        if (bank == 0 || bank > 16) note_unsupported();
         if (bank >= 2 && bank <= 16) cbuf_mask |= (1u << bank);
         return sb.load_cbuf_u32(stage_cbuf_set(), bank, woff, c1_data, c1_size);
     }
@@ -744,6 +805,8 @@ struct ShaderState {
         return sb.u32_to_f32(load_cbuf_u32(bank, woff));
     }
     u32 load_cbuf_u32_dyn(u32 bank, u32 byte_off_u32) {
+        if (bank == 1) return sb.load_table_u32_dyn(c1_data, c1_size, byte_off_u32);
+        if (bank == 0 || bank > 16) note_unsupported();
         if (bank >= 2 && bank <= 16) cbuf_mask |= (1u << bank);
         return sb.load_cbuf_u32_dyn(stage_cbuf_set(), bank, byte_off_u32);
     }
@@ -900,6 +963,69 @@ struct ShaderState {
         return id;
     }
 
+    // Which of the four pixels of a square this is: bit 0 is the column and bit 1 the row
+    u32 emit_quad_pixel() {
+        const u32 fc = ensure_fragcoord();
+        const u32 vec = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpLoad, {sb.t_v4f_, vec, fc});
+        u32 odd[2];
+        for (u32 axis = 0; axis < 2; ++axis) {
+            const u32 at = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpCompositeExtract, {sb.t_f32_, at, vec, axis});
+            const u32 whole = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpConvertFToU, {sb.t_u32_, whole, at});
+            odd[axis] = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, odd[axis], whole, sb.c_u1_});
+        }
+        const u32 row = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpShiftLeftLogical, {sb.t_u32_, row, odd[1], sb.c_u1_});
+        const u32 pixel = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseOr, {sb.t_u32_, pixel, odd[0], row});
+        return pixel;
+    }
+
+    // `val` in the pixel beside this one (`other` = 1) or in the one above or below (`other` = 2), inside the same square.
+    // A derivative is the difference between the two, and every card has it.
+    u32 emit_quad_neighbour(u32 val, u32 other) {
+        sb.add_capability(spv::CapDerivativeControl);
+        const u32 diff = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, other == 1u ? spv::OpDPdxFine : spv::OpDPdyFine, {sb.t_f32_, diff, val});
+        const u32 side = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, side, emit_quad_pixel(), sb.const_u32(other)});
+        const u32 is_first = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpIEqual, {sb.t_bool_, is_first, side, sb.c_u0_});
+        const u32 step = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpSelect, {sb.t_f32_, step, is_first, diff, apply_fmod(diff, false, true)});
+        const u32 res = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpFAdd, {sb.t_f32_, res, val, step});
+        return res;
+    }
+
+    // Reads the handle of a texture from c[2] and joins its image with its sampler
+    u32 emit_bindless_sampled_image(u32 handle_word, u32 t_img, u32 t_sampled, u32 t_ptr_img, u32 arr_var) {
+        const u32 handle = load_cbuf_u32(2, handle_word);
+        const u32 tex_id_raw = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, tex_id_raw, handle, sb.const_u32(kMaxBindlessTextures - 1u)});
+        const u32 smp_shift = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpShiftRightLogical, {sb.t_u32_, smp_shift, handle, sb.const_u32(20u)});
+        const u32 smp_id_raw = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, smp_id_raw, smp_shift, sb.const_u32(kMaxBindlessSamplers - 1u)});
+
+        const u32 p_img = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpAccessChain, {t_ptr_img, p_img, arr_var, tex_id_raw});
+        const u32 img = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpLoad, {t_img, img, p_img});
+
+        const u32 p_smp = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpAccessChain, {sb.t_ptr_sampler_, p_smp, sb.sampler_arr_var_, smp_id_raw});
+        const u32 smp = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpLoad, {sb.t_sampler_, smp, p_smp});
+
+        const u32 sampled = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpSampledImage, {t_sampled, sampled, img, smp});
+        return sampled;
+    }
+
     void emit_pred_combine_write(u32 pd0, u32 pd1, u32 cmp_val, u32 bool_op, u32 pp, bool neg_pp) {
         const u32 pv = read_p(pp, neg_pp);
         const u32 not_cmp = sb.alloc_id();
@@ -926,7 +1052,7 @@ struct ShaderState {
             const u32 fl = sb.alloc_id();
             SpirvBuilder::emit_op(sb.body_, spv::OpLoad, {sb.t_u32_, fl, p_fl});
             const u32 fl_depth = sb.alloc_id();
-            SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, fl_depth, fl, sb.c_u1_});
+            SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, fl_depth, fl, sb.const_u32(kPushDepthMinusOneToOne)});
             const u32 is_gl_depth = sb.alloc_id();
             SpirvBuilder::emit_op(sb.body_, spv::OpINotEqual, {sb.t_bool_, is_gl_depth, fl_depth, sb.c_u0_});
 
@@ -1058,6 +1184,7 @@ struct ShaderState {
     // sets `emitted_spv_terminator = true` if a SPIR-V block terminator (OpReturn/OpKill) was emitted.
     bool emit_instruction(const DecodedInsn& d, u32 next_pc, bool& terminated_block, bool& emitted_spv_terminator) {
         const u64 insn = d.raw;
+        cur_insn = insn;
         const u32 top16 = bits(insn, 63, 48);
         const u32 top12 = bits(insn, 63, 52);
         const u32 top10 = bits(insn, 63, 54);
@@ -1073,10 +1200,7 @@ struct ShaderState {
             const auto it = sync_targets.find(d.byte_off);
             if (it == sync_targets.end()) return true;  // unreachable code
             const bool unresolved = it->second == kUnresolvedSync;
-            if (unresolved || !sync_complete) {  // Over a limit, still take the known jump, but report it
-                ++num_unsupported;
-                unsupported_insns.push_back(insn);
-            }
+            if (unresolved || !sync_complete) note_unsupported();  // Over a limit, still take the known jump, but report it
             if (unresolved) return true;
             if (it->second == next_pc) return true;  // already at the reconvergence point
             emit_jump(pred_idx, pred_neg, it->second, next_pc);
@@ -1123,9 +1247,14 @@ struct ShaderState {
         // KIL (0xE330)
         if (top12 == 0xE33u) {
             if (pred_idx == 7 && !pred_neg) {
-                SpirvBuilder::emit_op(sb.body_, spv::OpKill, {});
+                if (use_loop) {
+                    sb.demote_pixel();
+                    SpirvBuilder::emit_op(sb.body_, spv::OpStore, {run_var, sb.c_false_});
+                } else {  // Every pixel gets here, so none is left that needs a neighbour
+                    SpirvBuilder::emit_op(sb.body_, spv::OpKill, {});
+                    emitted_spv_terminator = true;
+                }
                 terminated_block = true;
-                emitted_spv_terminator = true;
                 return true;
             }
             const u32 cond = read_p(pred_idx, pred_neg);
@@ -1134,7 +1263,8 @@ struct ShaderState {
             SpirvBuilder::emit_op(sb.body_, spv::OpSelectionMerge, {lbl_m, 0});
             SpirvBuilder::emit_op(sb.body_, spv::OpBranchConditional, {cond, lbl_k, lbl_m});
             SpirvBuilder::emit_op(sb.body_, spv::OpLabel, {lbl_k});
-            SpirvBuilder::emit_op(sb.body_, spv::OpKill, {});
+            sb.demote_pixel();
+            SpirvBuilder::emit_op(sb.body_, spv::OpBranch, {lbl_m});
             SpirvBuilder::emit_op(sb.body_, spv::OpLabel, {lbl_m});
             return true;
         }
@@ -1153,14 +1283,18 @@ struct ShaderState {
         // Wrap non-control-flow predicated instruction in a clean SelectionMerge if pred != PT!
         const bool is_predicated = !(pred_idx == 7 && !pred_neg);
         u32 lbl_merge = 0;
-        if (is_predicated) {
+        auto begin_pred = [&]() {
+            if (!is_predicated) return;
             const u32 cond = read_p(pred_idx, pred_neg);
             const u32 lbl_body = sb.alloc_id();
             lbl_merge = sb.alloc_id();
             SpirvBuilder::emit_op(sb.body_, spv::OpSelectionMerge, {lbl_merge, 0});
             SpirvBuilder::emit_op(sb.body_, spv::OpBranchConditional, {cond, lbl_body, lbl_merge});
             SpirvBuilder::emit_op(sb.body_, spv::OpLabel, {lbl_body});
-        }
+        };
+        // A texture has to be read by the four pixels of a square, or its mipmap is undefined. Only the result is conditional.
+        const bool is_texs = (top12 & 0xFE0u) == 0xD80u;
+        if (!is_texs) begin_pred();
 
         auto finish_pred = [&]() {
             if (is_predicated) {
@@ -1884,7 +2018,7 @@ struct ShaderState {
         }
 
         // ---- TEXS (0xD80..0xD9F — Scalar/Bindless Texture Sample: 1D/2D/2D_ARRAY/3D/CUBE + LL/LZ/DC!) ----
-        if ((top12 & 0xFE0u) == 0xD80u) {
+        if (is_texs) {
             tex_used = 1;
             cbuf_mask |= (1u << 2);
 
@@ -1991,28 +2125,7 @@ struct ShaderState {
                 }
             }
 
-            // Load NVN bindless texture handle from c[2][cbuf_off]
-            const u32 handle = load_cbuf_u32(2, cbuf_off);
-            const u32 tex_id_raw = sb.alloc_id();
-            SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, tex_id_raw, handle, sb.const_u32(kMaxBindlessTextures - 1u)});
-            const u32 smp_shift = sb.alloc_id();
-            SpirvBuilder::emit_op(sb.body_, spv::OpShiftRightLogical, {sb.t_u32_, smp_shift, handle, sb.const_u32(20u)});
-            const u32 smp_id_raw = sb.alloc_id();
-            SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, smp_id_raw, smp_shift, sb.const_u32(kMaxBindlessSamplers - 1u)});
-
-            const u32 p_img = sb.alloc_id();
-            SpirvBuilder::emit_op(sb.body_, spv::OpAccessChain, {t_ptr_img, p_img, arr_var, tex_id_raw});
-            const u32 img = sb.alloc_id();
-            SpirvBuilder::emit_op(sb.body_, spv::OpLoad, {t_img, img, p_img});
-
-            const u32 p_smp = sb.alloc_id();
-            SpirvBuilder::emit_op(sb.body_, spv::OpAccessChain, {sb.t_ptr_sampler_, p_smp, sb.sampler_arr_var_, smp_id_raw});
-            const u32 smp = sb.alloc_id();
-            SpirvBuilder::emit_op(sb.body_, spv::OpLoad, {sb.t_sampler_, smp, p_smp});
-
-            const u32 sampled = sb.alloc_id();
-            SpirvBuilder::emit_op(sb.body_, spv::OpSampledImage, {t_sampled, sampled, img, smp});
-
+            const u32 sampled = emit_bindless_sampled_image(cbuf_off, t_img, t_sampled, t_ptr_img, arr_var);
             const u32 texel = sb.alloc_id();
             if (dref_val != 0) {
                 if (lod_val != 0) {
@@ -2029,6 +2142,8 @@ struct ShaderState {
                 SpirvBuilder::emit_op(sb.body_, spv::OpImageSampleImplicitLod,
                                       {sb.t_v4f_, texel, sampled, coord});
             }
+
+            begin_pred();
 
             auto extract_ch = [&](u32 ch) {
                 if (dref_val != 0) return texel;
@@ -2057,9 +2172,100 @@ struct ShaderState {
             return true;
         }
 
+        // ---- TLD4S (0xDF0 — the four texels that a linear filter would mix, one component of each) ----
+        // bit 55=half precision, bits 53:52=component, bit 51=offsets, bit 50=depth compare (only the plain form is in use)
+        if ((top12 & 0xFF4u) == 0xDF0u && !bit(insn, 55) && !bit(insn, 51) && !bit(insn, 50)) {
+            tex_used = 1;
+            sb.ensure_bindless_textures();
+            const u32 coord = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpCompositeConstruct, {sb.t_v2f_, coord, read_rf(ra), read_rf(rb)});
+            const u32 sampled = emit_bindless_sampled_image(bits(insn, 48, 36), sb.t_img2d_, sb.t_sampled_img2d_, sb.t_ptr_img2d_, sb.tex2d_arr_var_);
+            const u32 texels = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpImageGather,
+                                  {sb.t_v4f_, texels, sampled, coord, sb.const_i32(static_cast<i32>(bits(insn, 53, 52)))});
+            const u32 rd1 = bits(insn, 35, 28);
+            for (u32 i = 0; i < 4; ++i) {
+                const u32 pair = (i < 2) ? rd : rd1;
+                if (pair == 255u) continue;
+                const u32 v = sb.alloc_id();
+                SpirvBuilder::emit_op(sb.body_, spv::OpCompositeExtract, {sb.t_f32_, v, texels, i});
+                write_rf(pair + (i & 1u), v);
+            }
+            finish_pred();
+            return true;
+        }
+
+        // ---- S2R (0xF0C8 — System Register: only SR_Y_DIRECTION, the way the rows of the picture go) ----
+        if ((top16 & 0xFFF8u) == 0xF0C8u && bits(insn, 27, 20) == 0x12u) {
+            const u32 pc = sb.ensure_push_constants();
+            const u32 p_fl = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpAccessChain, {sb.t_ptr_pc_u32_, p_fl, pc, sb.const_u32(3)});
+            const u32 fl = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpLoad, {sb.t_u32_, fl, p_fl});
+            const u32 fl_origin = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, fl_origin, fl, sb.const_u32(kPushLowerLeftOrigin)});
+            const u32 is_lower_left = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpINotEqual, {sb.t_bool_, is_lower_left, fl_origin, sb.c_u0_});
+            const u32 dir = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpSelect, {sb.t_f32_, dir, is_lower_left, sb.const_f32(-1.0f), sb.c_f1_});
+            write_rf(rd, dir);
+            finish_pred();
+            return true;
+        }
+
+        // ---- SHFL (0xEF10 — a register of another pixel) ----
+        // Only the form that derivatives use: bits 31:30=XOR, bits 29:28=both operands are constants, bits 46:34=the four
+        // pixels of the square, bits 50:48=no predicate, bits 24:20=1 for the one beside and 2 for the one above or below
+        if (top16 == 0xEF17u && stage == MaxwellStage::Fragment && !is_predicated && bits(insn, 31, 28) == 0xFu &&
+            bits(insn, 46, 34) == 0x1C03u && (bits(insn, 24, 20) == 1u || bits(insn, 24, 20) == 2u)) {
+            write_rf(rd, emit_quad_neighbour(read_rf(ra), bits(insn, 24, 20)));
+            finish_pred();
+            return true;
+        }
+
+        // ---- FSWZADD (0x50F8 — an addition with signs that depend on the pixel of the square) ----
+        // bits 35:28=two bits for each pixel: 0 = -a-b, 1 = a-b, 2 = b-a, 3 = -b
+        if ((top16 & 0xFFF8u) == 0x50F8u && stage == MaxwellStage::Fragment && !bit(insn, 38)) {
+            const u32 shift = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpShiftLeftLogical, {sb.t_u32_, shift, emit_quad_pixel(), sb.c_u1_});
+            const u32 shifted = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpShiftRightLogical, {sb.t_u32_, shifted, sb.const_u32(bits(insn, 35, 28)), shift});
+            const u32 mode = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, mode, shifted, sb.const_u32(3u)});
+            auto pick = [&](u32 which, u32 yes, u32 no) {
+                const u32 is_it = sb.alloc_id();
+                SpirvBuilder::emit_op(sb.body_, spv::OpIEqual, {sb.t_bool_, is_it, mode, sb.const_u32(which)});
+                const u32 res = sb.alloc_id();
+                SpirvBuilder::emit_op(sb.body_, spv::OpSelect, {sb.t_f32_, res, is_it, yes, no});
+                return res;
+            };
+            const u32 a = read_rf(ra), b = read_rf(rb);
+            const u32 a_term = pick(1u, a, pick(3u, sb.c_f0_, apply_fmod(a, false, true)));
+            const u32 b_term = pick(2u, b, apply_fmod(b, false, true));
+            const u32 res = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpFAdd, {sb.t_f32_, res, a_term, b_term});
+            write_rf(rd, res);
+            finish_pred();
+            return true;
+        }
+
+        // ---- PSETP (0x5090 — joins three predicates) ----
+        // bits 14:12 (bit 15=not), bits 25:24=and/or/xor, bits 31:29 (bit 32=not); the rest is as in ISETP
+        if ((top16 & 0xFFF8u) == 0x5090u) {
+            const u32 a = read_p(bits(insn, 14, 12), bit(insn, 15));
+            const u32 b = read_p(bits(insn, 31, 29), bit(insn, 32));
+            const u32 op = bits(insn, 25, 24);
+            const u32 both = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, (op == 1u) ? spv::OpLogicalOr : (op == 2u ? spv::OpLogicalNotEqual : spv::OpLogicalAnd),
+                                  {sb.t_bool_, both, a, b});
+            emit_pred_combine_write(bits(insn, 5, 3), bits(insn, 2, 0), both,
+                                    bits(insn, 46, 45), bits(insn, 41, 39), bit(insn, 42));
+            finish_pred();
+            return true;
+        }
+
         // Fallback: count unsupported instruction cleanly without emitting invalid SPIR-V
-        ++num_unsupported;
-        unsupported_insns.push_back(insn);
+        note_unsupported();
         (void)top10;
         finish_pred();
         return true;

@@ -18,6 +18,10 @@ enum class MaxwellStage : u32 {
     Compute = 6,
 };
 
+// Bits of the last push constant
+inline constexpr u32 kPushDepthMinusOneToOne = 1u;
+inline constexpr u32 kPushLowerLeftOrigin = 2u;
+
 // Size of the bindless descriptor arrays (set 2), shared by the generated SPIR-V and the Vulkan set layout.
 // NVN texture handles hold the texture ID in bits 0-19 and the sampler ID in bits 20-31.
 inline constexpr u32 kMaxBindlessTextures = 16384;  // Bayonetta 2 creates a pool of 10496
