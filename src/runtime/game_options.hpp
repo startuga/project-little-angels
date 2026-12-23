@@ -10,6 +10,7 @@ inline constexpr float kGameFieldOfView = 50.0f;  // Degrees from top to bottom,
 struct GameOptions {
     bool scenes_60fps = false;
     float field_of_view = kGameFieldOfView;  // Only while playing
+    float wider = 1.0f;  // Than 16:9. The graphics set it when they choose the size of the picture.
 };
 extern GameOptions g_game_options;
 
@@ -22,5 +23,8 @@ float scene_step(float original);  // Sixtieths the game moves in this picture. 
 // Angles in radians, from the one the game wants to the one that is shown
 float camera_angle(u64 camera, float original);  // For each camera in each picture. The main one goes first.
 float seen_angle(float original);  // For what has to agree with the main camera
+
+float picture_shape(float original);  // Width divided by height. Only that of the screen changes, not that of a round light.
+void picture_to_interface(u64 point);  // From pixels of the picture to those of the interface, which is in its 16:9 middle
 
 }  // namespace b2::rt

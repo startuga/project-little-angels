@@ -17,6 +17,8 @@ struct NvnBackendConfig {
     u32 monitor = 1;            // 1 = main monitor
     bool vsync = true;
     u32 internal_height = 720;  // The game draws at 1280x720; more is sharper
+    u32 shape_width = 16;       // Shape of the picture, from 16:9 to 32:9; 0 = that of the window or screen
+    u32 shape_height = 9;
     u32 shadow_scale = 1;       // Times the size of the shadows of the game
     u32 anisotropy = 1;         // Anisotropic filtering of the textures of the world, up to 16; 1 keeps the one of the game
     bool headless = false;

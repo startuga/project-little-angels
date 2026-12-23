@@ -13,6 +13,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -936,7 +937,7 @@ void test_maxwell_texture_reads(b2::gfx::VkContext& vk) {
     // A conditional read happens in all four pixels of the square, and only its result is conditional
     b2::gfx::CompiledShader cs;
     std::size_t sample = 0, condition = 0;
-    CHECK(compile_sass(5u, {0xD82000A070A00904ULL, kExit}, cs) && cs.num_unsupported == 0 && is_valid(cs));  // TEXS if P0
+    CHECK(compile_sass(5u, {0xD82000A070A00904ULL, kExit}, cs) && cs.num_unsupported == 0 && is_valid(cs) && cs.tex_slots == 1u << 1);  // TEXS if P0
     CHECK(count_spirv_op(cs, kOpSample, &sample) == 1 && count_spirv_op(cs, kOpSelectionMerge, &condition) >= 1 && sample < condition);
 
     // TLD4S, as the game has it, and with offsets, a depth compare and half precision
@@ -1233,32 +1234,45 @@ b2::gfx::GpuCaps modest_gpu() {
 }
 
 void test_picture_scale() {
-    using b2::gfx::PictureScale;
+    using namespace b2::gfx;
     const PictureScale original;
-    CHECK(original.factor() == 1.0f && original.edge(1279) == 1279 && original.game_samples(12345) == 12345);
-    CHECK(original.edge(1LL << 40) == 0x7FFFFFFF);
-    for (const b2::u32 height : {1080u, 1440u, 1620u, 2160u, 2880u, 3240u, 4320u}) {
-        const PictureScale s{height};
-        CHECK(s.edge(0) == 0 && s.edge(1280) == static_cast<b2::i32>(height * 16 / 9) && s.edge(720) == static_cast<b2::i32>(height));
-        for (int x = 0; x < 1280; ++x) CHECK(s.edge(x + 1) > s.edge(x));  // No pixel of the game disappears
-        CHECK(s.game_samples(0) == 0 && s.game_samples(1) == 1);
-        CHECK(s.game_samples(static_cast<b2::u64>(s.edge(1280)) * s.edge(720)) == 1280u * 720u);
+    CHECK(original.factor() == 1.0f && original.edge_x(1279) == 1279 && original.game_samples(12345) == 12345);
+    CHECK(original.edge_x(1LL << 40) == 0x7FFFFFFF);
+    CHECK(!original.wide() && original.middle() == 0 && original.wider() == 1);
+    constexpr b2::u64 kGiB = 1ULL << 30;
+    const auto size = [](b2::u32 height, PictureShape shape = {}) { return largest_internal_size(height, shape, 16384, 24 * kGiB); };
+    CHECK(size(720) == original);
+    for (const PictureShape shape : {PictureShape{16, 9}, {64, 27}, {3440, 1440}, {32, 9}}) {
+        for (const b2::u32 height : {720u, 1080u, 1440u, 1620u, 2160u, 2880u, 3240u, 4320u}) {
+            const PictureScale s = size(height, shape);
+            CHECK(s.height == height && s.wide() == (shape.width != 16) && s.wide() == (s.wider() > 1.3f));
+            CHECK(std::abs(static_cast<double>(s.width) - static_cast<double>(height) * shape.width / shape.height) <= 0.5);
+            CHECK(s.edge_x(0) == 0 && s.edge_x(1280) == static_cast<b2::i32>(s.width) && s.edge_y(720) == static_cast<b2::i32>(height));
+            for (int x = 0; x < 1280; ++x) CHECK(s.edge_x(x + 1) > s.edge_x(x));  // No pixel of the game disappears
+            CHECK(s.game_samples(0) == 0 && s.game_samples(1) == 1);
+            CHECK(s.game_samples(static_cast<b2::u64>(s.width) * s.height) == 1280u * 720u);
+            CHECK(std::abs(s.middle() * 2 + 1280 * s.factor() - static_cast<float>(s.width)) < 0.01f);  // The same on both sides
+        }
     }
     // The shadows only grow by whole numbers, so that every point of the game becomes a square of equal ones
     for (b2::i32 times = 2; times <= 8; ++times) {
-        const PictureScale s{b2::gfx::kGameHeight * static_cast<b2::u32>(times)};
-        for (const b2::i32 at : {0, 1, 1023, 1024, 2047, 2048}) CHECK(s.edge(at) == at * times);
-        CHECK(s.factor() == static_cast<float>(times));
+        const PictureScale s{kGameWidth * static_cast<b2::u32>(times), kGameHeight * static_cast<b2::u32>(times)};
+        for (const b2::i32 at : {0, 1, 1023, 1024, 2047, 2048}) CHECK(s.edge_x(at) == at * times && s.edge_y(at) == at * times);
+        CHECK(s.factor() == static_cast<float>(times) && !s.wide());
     }
 
-    using b2::gfx::largest_internal_height;
-    constexpr b2::u64 kGiB = 1ULL << 30;
-    CHECK(largest_internal_height(4320, 32768, 24 * kGiB) == 4320 && largest_internal_height(4320, 16384, 4 * kGiB) == 4320);
-    CHECK(largest_internal_height(1080, 16384, 24 * kGiB) == 1080);
-    CHECK(largest_internal_height(4320, 4096, 24 * kGiB) == 2304);  // The least that Vulkan asks for: 4096 points
-    const b2::u32 small = largest_internal_height(4320, 16384, 2 * kGiB);
-    CHECK(small > 2880 && small < 3240 && small % 9 == 0);
-    CHECK(largest_internal_height(4320, 16384, 0) == 720);
+    CHECK(largest_internal_size(4320, {}, 16384, 4 * kGiB).height == 4320);
+    CHECK(largest_internal_size(4320, {}, 4096, 24 * kGiB).height == 2304);  // The least that Vulkan asks for: 4096 points
+    CHECK(largest_internal_size(4320, {32, 9}, 4096, 24 * kGiB) == (PictureScale{4096, 1152}));
+    const PictureScale small = largest_internal_size(4320, {}, 16384, 2 * kGiB);
+    CHECK(small.height > 2880 && small.height < 3240 && !small.wide());
+    CHECK(largest_internal_size(4320, {64, 27}, 16384, 2 * kGiB).height < small.height);
+    CHECK(largest_internal_size(4320, {}, 16384, 0) == original);
+    CHECK(largest_internal_size(4320, {32, 9}, 16384, 0) == (PictureScale{2560, 720}));
+
+    const auto shape = [](b2::u32 w, b2::u32 h) { const PictureShape s = shape_of_screen(w, h); return static_cast<double>(s.width) / s.height; };
+    for (const auto [w, h] : {std::pair{1280u, 720u}, {1366u, 768u}, {1920u, 1200u}, {1024u, 768u}, {0u, 0u}}) CHECK(shape(w, h) == 16.0 / 9.0);
+    CHECK(shape(3440, 1440) == 3440.0 / 1440.0 && shape(5120, 1440) == 32.0 / 9.0 && shape(7680, 1080) == 32.0 / 9.0);
 }
 
 void test_gpu_caps() {

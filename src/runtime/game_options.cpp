@@ -87,4 +87,15 @@ float seen_angle(float original) {
     return wider == 1.0f ? original : 2.0f * std::atan(std::tan(original / 2.0f) * wider);
 }
 
+float picture_shape(float original) {
+    constexpr float kScreen = 16.0f / 9.0f;
+    return std::abs(original - kScreen) < 0.001f ? original * g_game_options.wider : original;
+}
+
+void picture_to_interface(u64 point) {
+    constexpr float kMiddle = 640.0f;
+    if (g_game_options.wider == 1.0f || mem_read<float>(point + 12) <= 0) return;  // Behind the camera there is no place
+    mem_write<float>(point, kMiddle + (mem_read<float>(point) - kMiddle) * g_game_options.wider);
+}
+
 }  // namespace b2::rt

@@ -111,6 +111,12 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         s.fullscreen_width = s.fullscreen_height = 0;
         return true;
     }
+    if (is("video", "aspect_ratio")) {
+        const auto it = std::ranges::find_if(kAspectRatios, [&](const AspectRatio& r) { return same_text(r.name, value); });
+        if (it == std::end(kAspectRatios)) return false;
+        s.aspect_ratio = static_cast<u32>(it - kAspectRatios);
+        return true;
+    }
     if (is("video", "internal_resolution")) {
         u32 w = 1280, h = 720;
         if (!same_text(value, "original") && !parse_size(value, w, h)) return false;
@@ -187,9 +193,14 @@ mode = window
 window_size = 1280x720
 ; Resolution of the monitor in fullscreen mode: auto keeps the one it has, or for example 1920x1080
 fullscreen_size = auto
+; Shape of the picture: original (16:9), 21:9, 32:9 or screen. The wider ones show more at the sides, with the
+; interface in the middle and black bars beside the few recorded movies. screen takes the shape that the window or
+; the monitor has when the game starts, up to 32:9. If something looks wrong, go back to original.
+aspect_ratio = original
 ; Size the game draws at: original (1280x720), 1920x1080, 2560x1440, 2880x1620, 3840x2160, 5120x2880, 5760x3240
 ; or 7680x4320. The larger ones are sharper, but need a better graphics card. Above the size of the monitor the
-; picture is reduced to it, which smooths the edges. If something looks wrong, go back to original.
+; picture is reduced to it, which smooths the edges. With a wider aspect_ratio the height stays and the width grows.
+; If something looks wrong, go back to original.
 internal_resolution = original
 ; Detail of the shadows: original, 2x, 3x, 4x, 5x, 6x, 7x or 8x. From 2x on, thin shadows far away flicker less.
 ; 8x takes 512 MB of the memory of the graphics card. If something looks wrong, go back to original.

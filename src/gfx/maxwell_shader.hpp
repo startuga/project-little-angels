@@ -34,6 +34,7 @@ struct CompiledShader {
     std::vector<u32> spirv;
     u32 cbuf_mask = 0;       // bit B set if shader reads c[B] (for B in 2..16)
     u32 tex_used = 0;        // nonzero if shader samples bindless textures
+    u32 tex_slots = 0;       // bit S set if it reads the handle of texture S, the first 32 that a draw can have bound
     u32 input_attr_mask = 0; // generic attributes 0..31 read
     u32 output_attr_mask = 0;// generic attributes 0..31 written (VS) or RT mask (FS)
     u32 num_insns = 0;

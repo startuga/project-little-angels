@@ -748,6 +748,7 @@ struct ShaderState {
 
     u32 cbuf_mask = 0;
     u32 tex_used = 0;
+    u32 tex_slots = 0;
     u32 num_unsupported = 0;
     std::vector<u64> unsupported_insns;
     u64 cur_insn = 0;
@@ -1004,6 +1005,8 @@ struct ShaderState {
     // Reads the handle of a texture from c[2] and joins its image with its sampler
     u32 emit_bindless_sampled_image(u32 handle_word, u32 t_img, u32 t_sampled, u32 t_ptr_img, u32 arr_var) {
         const u32 handle = load_cbuf_u32(2, handle_word);
+        constexpr u32 kFirstHandle = 0x20u / 4u;  // Two words each, but only the lower one says which texture it is
+        if (handle_word >= kFirstHandle && handle_word < kFirstHandle + 64u) tex_slots |= 1u << ((handle_word - kFirstHandle) / 2u);
         const u32 tex_id_raw = sb.alloc_id();
         SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, tex_id_raw, handle, sb.const_u32(kMaxBindlessTextures - 1u)});
         const u32 smp_shift = sb.alloc_id();
@@ -2527,6 +2530,7 @@ bool compile_maxwell_to_spirv(
     // Fill metadata & finalize SPIR-V words
     out.cbuf_mask = st.cbuf_mask;
     out.tex_used = st.tex_used;
+    out.tex_slots = st.tex_slots;
     for (const auto& [loc, _] : st.in_attr_vars) {
         if (loc < 32) out.input_attr_mask |= (1u << loc);
     }

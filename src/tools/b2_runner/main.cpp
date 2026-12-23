@@ -108,6 +108,8 @@ static void apply_settings(const b2::platform::Settings& s) {
     gfx.window_height = s.window_height;
     gfx.fullscreen_width = s.fullscreen_width;
     gfx.fullscreen_height = s.fullscreen_height;
+    gfx.shape_width = b2::platform::kAspectRatios[s.aspect_ratio].width;
+    gfx.shape_height = b2::platform::kAspectRatios[s.aspect_ratio].height;
     gfx.internal_height = s.internal_height;
     gfx.shadow_scale = s.shadow_scale;
     gfx.anisotropy = s.anisotropy;

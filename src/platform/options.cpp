@@ -26,9 +26,9 @@ std::string written(float v) {
     return {text, end};
 }
 
-bool is_wide(ScreenSize s) {  // 16:9, the shape of the picture of the game; 1366x768 counts too
+bool is_wide(ScreenSize s) {  // 16:9, the shape of the picture of the game, or from 21:9 on; 1366x768 counts too
     const float shape = static_cast<float>(s.width) / static_cast<float>(s.height);
-    return shape > 1.76f && shape < 1.79f;
+    return (shape > 1.76f && shape < 1.79f) || shape > 2.3f;
 }
 
 }  // namespace
@@ -49,7 +49,8 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
         {{"window", "Window"}, {"borderless", "Borderless"}, {"fullscreen", "Fullscreen"}}, kModes[static_cast<usize>(s.window_mode)]);
 
     std::vector<ScreenSize> windows;
-    for (const ScreenSize size : {ScreenSize{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3200, 1800}, {3840, 2160}}) {
+    for (const ScreenSize size : {ScreenSize{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3200, 1800}, {3840, 2160},
+                                  {1720, 720}, {2560, 1080}, {3440, 1440}, {3840, 1080}, {5120, 1440}}) {  // For wider pictures
         if (size.width <= desktop.width && size.height <= desktop.height) windows.push_back(size);
     }
     const ScreenSize window{s.window_width, s.window_height};
@@ -62,6 +63,11 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     screen_choices.insert(screen_choices.begin(), {"auto", "Automatic"});
     add("video", "fullscreen_size", "Fullscreen Resolution", "Resolution of the monitor in fullscreen mode. Automatic keeps the one it has.",
         std::move(screen_choices), screen.width == 0 ? "auto" : written(screen));
+
+    std::vector<Choice> shapes;
+    for (const AspectRatio& r : kAspectRatios) shapes.push_back({std::string(r.name), std::string(r.label)});
+    add("video", "aspect_ratio", "Aspect Ratio", "Wider pictures show more at the sides. If something looks wrong, go back to Original.",
+        std::move(shapes), kAspectRatios[s.aspect_ratio].name);
 
     std::vector<Choice> internal;
     for (const u32 h : kInternalHeights) {

@@ -10,6 +10,7 @@
 #include "gfx/texture_convert.hpp"
 #include "gfx/vk_context.hpp"
 #include "platform/host_input.hpp"
+#include "runtime/game_options.hpp"
 #include "runtime/memory.hpp"
 
 #include <algorithm>
@@ -843,18 +844,20 @@ struct NvnVulkanEngine {
 
         std::string err;
         if (!vk.init(vcfg, err)) start_failed(err);
-        if (cfg.internal_height != kGameHeight) {
-            const VkPhysicalDeviceLimits& l = vk.limits();
-            const u32 widest = std::min({l.maxImageDimension2D, l.maxFramebufferWidth, l.maxViewportDimensions[0]});
-            screen_scale.height = largest_internal_height(cfg.internal_height, widest, vk.card_memory());
-            std::fprintf(stderr, "[b2_gfx] Internal resolution: %ux%u%s\n", screen_scale.height * 16 / 9, screen_scale.height,
+        PictureShape shape{cfg.shape_width, cfg.shape_height};
+        if (shape.width == 0) shape = shape_of_screen(vk.swapchain_extent().width, vk.swapchain_extent().height);
+        const VkPhysicalDeviceLimits& limits = vk.limits();
+        const u32 widest = std::min({limits.maxImageDimension2D, limits.maxFramebufferWidth, limits.maxViewportDimensions[0]});
+        screen_scale = largest_internal_size(cfg.internal_height, shape, widest, vk.card_memory());
+        if (screen_scale.wide()) rt::g_game_options.wider = screen_scale.wider();
+        if (screen_scale != PictureScale{}) {
+            std::fprintf(stderr, "[b2_gfx] Internal resolution: %ux%u%s\n", screen_scale.width, screen_scale.height,
                          screen_scale.height < cfg.internal_height ? ", the most this graphics card can do" : "");
         }
         if (cfg.shadow_scale > 1) {
-            const VkPhysicalDeviceLimits& l = vk.limits();
-            const u32 tallest = std::min({l.maxImageDimension2D, l.maxFramebufferHeight, l.maxViewportDimensions[1]});
+            const u32 tallest = std::min({limits.maxImageDimension2D, limits.maxFramebufferHeight, limits.maxViewportDimensions[1]});
             const u32 times = std::clamp(tallest / kShadowHeight, 1u, cfg.shadow_scale);
-            shadow_scale.height = kGameHeight * times;
+            shadow_scale = {kGameWidth * times, kGameHeight * times};
             std::fprintf(stderr, "[b2_gfx] Shadow resolution: %ux%s\n", times, times < cfg.shadow_scale ? ", the most this graphics card can do" : "");
         }
         if (cfg.anisotropy > 1) {
@@ -1529,8 +1532,8 @@ struct NvnVulkanEngine {
     }
 
     static VkRect2D scaled_rect(PictureScale s, i64 x, i64 y, i64 w, i64 h) {
-        const i32 left = s.edge(x), top = s.edge(y);
-        return {{left, top}, {static_cast<u32>(s.edge(x + w) - left), static_cast<u32>(s.edge(y + h) - top)}};
+        const i32 left = s.edge_x(x), top = s.edge_y(y);
+        return {{left, top}, {static_cast<u32>(s.edge_x(x + w) - left), static_cast<u32>(s.edge_y(y + h) - top)}};
     }
 
     void create_texture_vk(NvnTexture& t) {
@@ -1632,7 +1635,7 @@ struct NvnVulkanEngine {
             VkImage img = VK_NULL_HANDLE;
             ImageMemory::Allocation mem{};
             for (;; scale = {}) {  // A picture too large for the memory is made again at the size of the game
-                ici.extent = {static_cast<u32>(scale.edge(std::max(1u, t.width))), static_cast<u32>(scale.edge(std::max(1u, t.height))), img_depth};
+                ici.extent = {static_cast<u32>(scale.edge_x(std::max(1u, t.width))), static_cast<u32>(scale.edge_y(std::max(1u, t.height))), img_depth};
                 if (vkCreateImage(dev, &ici, nullptr, &img) == VK_SUCCESS) {
                     VkMemoryRequirements req{};
                     vkGetImageMemoryRequirements(dev, img, &req);
@@ -2495,6 +2498,56 @@ struct NvnVulkanEngine {
             return true;
         };
 
+        // On a picture wider than the one of the game, what it places by hand on its 1280x720 pixels goes in the middle
+        enum class Place {
+            Whole,      // Over the whole picture, stretched like it
+            Filled,     // Over the whole picture without stretching: what does not fit is left out above and below
+            Middle,     // In the 16:9 middle
+            Projected,  // The same through the projection, for a shader that works out from it where to read what is already drawn
+            Movie,      // In the 16:9 middle, with black at the sides
+        };
+        Place cur_place = Place::Whole;
+        const auto in_the_middle = [](Place place) { return place == Place::Middle || place == Place::Movie; };
+        const auto is_wide_picture = [](const NvnTexture* texture) { return texture && texture->backing && texture->backing->scale.wide(); };
+        auto place_of_draw = [&]() -> Place {
+            if (!cur_scale.wide() || cur_fb_w != kGameWidth || cur_fb_h != kGameHeight || cur_ds.depth_test() || cur_num_streams == 0) return Place::Whole;
+            // The interface is the only one with vertices of the first size. A recorded movie is a rectangle from 0 to 1, and those of the
+            // effects go from -1 to 0.
+            constexpr u32 kInterfaceVertex = 48, kEffectVertex = 32, kPlainVertex = 12;
+            const u32 stride = cur_streams[0].stride;
+            const auto texture_in = [&](u32 slot) -> const NvnTexture* {
+                return fs_state.tex_handles[slot] ? bound_tex_slots[handle_tex_slot(fs_state.tex_handles[slot])] : nullptr;
+            };
+            const auto only_a_color = [](const NvnTexture& texture) { return texture.width <= 16 && texture.height <= 16; };
+            const NvnTexture* texture = texture_in(0);
+            if (stride == kEffectVertex) {
+                // A picture over the whole screen, like the moon at the start of the story. It is told by its format, without smooth
+                // transparency: a frame or a glow has it, and is stretched because it must reach the four sides.
+                constexpr u32 kDxt1 = 66;
+                if (!texture || texture->nvn_format != kDxt1 || only_a_color(*texture)) return Place::Whole;
+                const u8* constants = nullptr;
+                u64 avail = 0;
+                float to_screen[4][4];
+                if (!resolve_gpu_addr(vs_state.ubos[7 - 3].gpu_addr, constants, avail) || avail < 2 * sizeof(to_screen)) return Place::Whole;
+                std::memcpy(to_screen, constants + sizeof(to_screen), sizeof(to_screen));
+                const bool flat = to_screen[3][0] == 0 && to_screen[3][1] == 0 && to_screen[3][2] == 0 && to_screen[3][3] == 1;
+                return flat && std::abs(to_screen[0][0]) >= 2 && std::abs(to_screen[1][1]) >= 2 ? Place::Filled : Place::Whole;
+            }
+            const u8* vertices = nullptr;
+            u64 avail = 0;
+            if ((stride != kInterfaceVertex && stride != kPlainVertex) || !resolve_gpu_addr(vbs[0].gpu_addr, vertices, avail) || avail < 4 * stride) return Place::Whole;
+            float first[2], last[2];  // Opposite corners of the first rectangle
+            std::memcpy(first, vertices, sizeof(first));
+            std::memcpy(last, vertices + 3 * stride, sizeof(last));
+            if (stride == kPlainVertex) return first[0] == 0 && first[1] == 0 && last[0] == 1 && last[1] == 1 ? Place::Movie : Place::Whole;
+            if (is_wide_picture(texture)) return Place::Whole;  // Something already drawn, like the blurred picture behind the pause menu
+            for (u32 slots = fs_state.prog_stage->compiled.tex_slots; slots != 0; slots &= slots - 1) {
+                if (is_wide_picture(texture_in(static_cast<u32>(std::countr_zero(slots))))) return Place::Projected;
+            }
+            const bool whole_screen = std::abs(last[0] - first[0]) >= kGameWidth && std::abs(last[1] - first[1]) >= kGameHeight;
+            return whole_screen && texture && only_a_color(*texture) ? Place::Whole : Place::Middle;
+        };
+
         auto prepare_draw = [&](u32 nvn_prim, VkPipeline& out_pipe) -> bool {
             if (!vs_state.prog_stage || !fs_state.prog_stage) return false;
             if (ring_cursor > ring_slice_end - 16ULL * 1024ULL * 1024ULL || ubo_sets_used >= 30000u) {
@@ -2585,14 +2638,34 @@ struct NvnVulkanEngine {
                 last_pipe = out_pipe;
             }
 
+            if (const Place place = place_of_draw(); place != cur_place) {
+                if (place == Place::Projected || cur_place == Place::Projected) vs_state.ubo_dirty = true;
+                cur_place = place;
+                dyn_vp_dirty = dyn_sc_dirty = true;
+            }
+            const float middle = in_the_middle(cur_place) ? cur_scale.middle() : 0.0f;
+            if (cur_place == Place::Movie) {  // Nothing else draws at its sides
+                const VkClearAttachment black{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
+                const u32 side = static_cast<u32>(std::lround(middle));
+                const VkClearRect sides[] = {{{{0, 0}, {side, cur_scale.height}}, 0, 1},
+                                             {{{static_cast<i32>(cur_scale.width - side), 0}, {side, cur_scale.height}}, 0, 1}};
+                vkCmdClearAttachments(frame_cmd, 1, &black, 2, sides);
+            }
+
             // Set Vulkan 1.3 dynamic states ONLY when modified!
             if (dyn_all_dirty || dyn_vp_dirty) {
                 const float scale = cur_scale.factor();
+                const float scale_x = in_the_middle(cur_place) ? scale : static_cast<float>(cur_scale.width) / static_cast<float>(kGameWidth);
                 VkViewport vkp{};
-                vkp.x = vp_x * scale;
+                vkp.x = middle + vp_x * scale_x;
                 vkp.y = (window_origin_upper_left ? (vp_y + vp_h) : (static_cast<float>(cur_fb_h) - vp_y)) * scale;
-                vkp.width = std::max(1.0f, vp_w) * scale;
+                vkp.width = std::max(1.0f, vp_w) * scale_x;
                 vkp.height = -std::max(1.0f, vp_h) * scale;
+                if (cur_place == Place::Filled) {
+                    const float center = static_cast<float>(cur_scale.height) / 2.0f;
+                    vkp.y = center + (vkp.y - center) * cur_scale.wider();
+                    vkp.height *= cur_scale.wider();
+                }
                 vkp.minDepth = std::clamp(depth_near, 0.0f, 1.0f);
                 vkp.maxDepth = std::clamp(depth_far, 0.0f, 1.0f);
                 vkCmdSetViewport(frame_cmd, 0, 1, &vkp);
@@ -2601,8 +2674,10 @@ struct NvnVulkanEngine {
             }
             if (dyn_all_dirty || dyn_sc_dirty) {
                 const i32 sy = window_origin_upper_left ? sc_y : (static_cast<i32>(cur_fb_h) - (sc_y + sc_h));
-                const VkRect2D scr = scaled_rect(cur_scale, std::max(0, sc_x), std::max(0, sy), std::max(0, sc_w - std::max(0, -sc_x)),
-                                                 std::max(0, sc_h - std::max(0, -sy)));
+                const PictureScale scale = in_the_middle(cur_place) ? PictureScale{cur_scale.height * kGameWidth / kGameHeight, cur_scale.height} : cur_scale;
+                VkRect2D scr = scaled_rect(scale, std::max(0, sc_x), std::max(0, sy), std::max(0, sc_w - std::max(0, -sc_x)),
+                                           std::max(0, sc_h - std::max(0, -sy)));
+                scr.offset.x += static_cast<i32>(std::lround(middle));
                 vkCmdSetScissor(frame_cmd, 0, 1, &scr);
                 dyn_sc_dirty = false;
             }
@@ -2706,7 +2781,20 @@ struct NvnVulkanEngine {
                         u64 avail = 0;
                         if (u.gpu_addr && u.size && resolve_gpu_addr(u.gpu_addr, hptr, avail)) {
                             const u64 cpy = std::min<u64>({u.size, avail, 65536ULL});
-                            ring_off = ring_upload_cached(u.gpu_addr, hptr, cpy, 256ULL);
+                            constexpr u32 kInterfaceProjection = 15;
+                            if (cur_place == Place::Projected && set_idx == 0 && bank == kInterfaceProjection && cpy >= 5 * 16) {
+                                ring_off = ring_alloc(cpy, 256ULL);
+                                std::memcpy(ring_mapped + ring_off, hptr, cpy);
+                                float across[4], shift;  // The row of the matrix for x, and what is added to it after the matrix
+                                std::memcpy(across, hptr, sizeof(across));
+                                std::memcpy(&shift, hptr + 4 * 16, sizeof(shift));
+                                for (float& value : across) value /= cur_scale.wider();
+                                shift /= cur_scale.wider();
+                                std::memcpy(ring_mapped + ring_off, across, sizeof(across));
+                                std::memcpy(ring_mapped + ring_off + 4 * 16, &shift, sizeof(shift));
+                            } else {
+                                ring_off = ring_upload_cached(u.gpu_addr, hptr, cpy, 256ULL);
+                            }
                         }
                     }
                     bi_arr[wcnt] = {ring_buf, ring_off, 65536ULL};
@@ -2828,12 +2916,11 @@ struct NvnVulkanEngine {
                         if (cur_fb_w == 0) { cur_fb_w = kGameWidth; cur_fb_h = kGameHeight; }
                         // The effects draw small pictures with the depth picture of the screen, so the smallest scale counts
                         const PictureScale last_scale = cur_scale;
-                        cur_scale.height = std::numeric_limits<u32>::max();
+                        const PictureScale* smallest = cur_ds_tex ? &cur_ds_tex->backing->scale : nullptr;
                         for (u32 i = 0; i < cur_num_rts; ++i) {
-                            if (cur_rts[i]) cur_scale.height = std::min(cur_scale.height, cur_rts[i]->backing->scale.height);
+                            if (cur_rts[i] && (!smallest || cur_rts[i]->backing->scale.width < smallest->width)) smallest = &cur_rts[i]->backing->scale;
                         }
-                        if (cur_ds_tex) cur_scale.height = std::min(cur_scale.height, cur_ds_tex->backing->scale.height);
-                        if (cur_scale.height == std::numeric_limits<u32>::max()) cur_scale = {};
+                        cur_scale = smallest ? *smallest : PictureScale{};
                         if (cur_scale != last_scale) {
                             dyn_pc_dirty = true;
                             if (counting_samples) {
@@ -3337,15 +3424,15 @@ struct NvnVulkanEngine {
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(slot.present_cmd, &bi);
 
-        const double scale = std::min(static_cast<double>(ext.width) / src.width, static_cast<double>(ext.height) / src.height);
-        const i32 out_w = std::clamp(static_cast<i32>(std::lround(src.width * scale)), 1, static_cast<i32>(ext.width));
-        const i32 out_h = std::clamp(static_cast<i32>(std::lround(src.height * scale)), 1, static_cast<i32>(ext.height));
+        VkExtent2D size = scaled_rect(src.backing->scale, 0, 0, src.width, src.height).extent;
+        const double scale = std::min(static_cast<double>(ext.width) / size.width, static_cast<double>(ext.height) / size.height);
+        const i32 out_w = std::clamp(static_cast<i32>(std::lround(size.width * scale)), 1, static_cast<i32>(ext.width));
+        const i32 out_h = std::clamp(static_cast<i32>(std::lround(size.height * scale)), 1, static_cast<i32>(ext.height));
         const i32 out_x = (static_cast<i32>(ext.width) - out_w) / 2;
         const i32 out_y = (static_cast<i32>(ext.height) - out_h) / 2;
 
         transition_tex(slot.present_cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkImage picture = src.image;
-        VkExtent2D size = scaled_rect(src.backing->scale, 0, 0, src.width, src.height).extent;
         for (usize step = 0; src.backing->scale != PictureScale{} && size.width > 2u * static_cast<u32>(out_w); ++step) {
             const VkImage half = halve_picture(slot.present_cmd, picture, src.vk_format, size, step);
             if (half == VK_NULL_HANDLE) break;

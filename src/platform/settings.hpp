@@ -11,7 +11,13 @@ namespace b2::platform {
 
 enum class WindowMode { Window, Borderless, Fullscreen };
 
-// Heights the game can draw at, always 16:9. The first one is the original.
+struct AspectRatio {
+    std::string_view name, label;  // In the settings file and in the menus
+    u32 width, height;             // 0 = that of the window or screen
+};
+inline constexpr AspectRatio kAspectRatios[] = {
+    {"original", "Original (16:9)", 16, 9}, {"21:9", "21:9", 64, 27}, {"32:9", "32:9", 32, 9}, {"screen", "Same as the Screen", 0, 0}};
+// Heights the game can draw at. The first one is the original. The width is that of 16:9, and more with other shapes.
 inline constexpr u32 kInternalHeights[] = {720, 1080, 1440, 1620, 2160, 2880, 3240, 4320};
 inline constexpr u32 kShadowSize = 1024, kMaxShadowScale = 8;  // From the original size of the shadows to 8K
 inline constexpr u32 kAnisotropies[] = {1, 2, 4, 8, 16};
@@ -29,6 +35,7 @@ struct Settings {
     u32 window_height = 720;
     u32 fullscreen_width = 0;  // 0 = the monitor's own resolution
     u32 fullscreen_height = 0;
+    u32 aspect_ratio = 0;  // Which one of kAspectRatios
     u32 internal_height = kInternalHeights[0];
     u32 shadow_scale = 1;  // Times the original
     u32 anisotropy = kAnisotropies[0];

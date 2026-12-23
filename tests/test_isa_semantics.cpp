@@ -340,6 +340,11 @@ void test_game_patches() {
     expect(lift_one(0x4ea41c85u, 0xdb6310).find("camera_angle(ctx.x[19]") != std::string::npos &&
            lift_one(0x1e2c1001u, 0xdb61f8).find("seen_angle") != std::string::npos &&
            lift_one(0xbd405a60u, 0xe47ef0).find("seen_angle") != std::string::npos, "The field of view reaches its three places");
+    expect(lift_one(0x4ea41c85u, 0xdb6310).find("picture_shape") != std::string::npos &&
+           lift_one(0xbd406261u, 0xdb6218).find("picture_shape") != std::string::npos &&
+           lift_one(0xbd405e60u, 0xe47f08).find("picture_shape") != std::string::npos, "The shape of the picture too");
+    const std::string mark = lift_one(0x97f5f931u, 0xb9f224);  // BL
+    expect(mark.find("91d6e8") < mark.find("picture_to_interface"), "A mark is moved after the call that finds its place");
     expect(lift_one(0x11000900u, 0x7b47d0).find("scene_") == std::string::npos, "Another instruction there stays as it is");
     expect(lift_one(0x11000500u, 0x7b47d4).find("scene_") == std::string::npos, "The same instruction elsewhere stays as it is");
 }
@@ -367,6 +372,24 @@ void test_scenes_at_60() {
     expect(scene_base_step(2) == 2 && scene_step(2.0f) == 2.0f, "A computer that only reaches 30 gets the original steps");
     g_game_options = {};
     g_image_base = old_base;
+    mem_release_arena();
+}
+
+void test_wider_picture() {
+    expect(mem_reserve_arena(0x10000) && mem_commit_range(0x1000, 0x1000), "Memory for a point");
+    const auto mark_at = [](float x, float w) {
+        mem_write<float>(0x1000, x);
+        mem_write<float>(0x100c, w);
+        picture_to_interface(0x1000);
+        return mem_read<float>(0x1000);
+    };
+    const float screen = 1280.0f / 720.0f;
+    expect(picture_shape(screen) == screen && picture_shape(1) == 1 && mark_at(900.1f, 5) == 900.1f, "Original: nothing changes, bit by bit");
+    g_game_options.wider = 1.5f;
+    expect(picture_shape(screen) == screen * 1.5f && picture_shape(1) == 1, "Round lights stay round");
+    expect(mark_at(640, 5) == 640 && mark_at(740, 5) == 790 && mark_at(0, 5) == -320, "Marks stay over what they follow");
+    expect(mark_at(0, -0.1f) == 0, "Behind the camera nothing changes");
+    g_game_options = {};
     mem_release_arena();
 }
 
@@ -559,6 +582,7 @@ int main() {
     test_lifter_smoke();
     test_game_patches();
     test_field_of_view();
+    test_wider_picture();
     test_scenes_at_60();
     test_hle_rand_range();
     test_hle_static_guard();
