@@ -1,0 +1,608 @@
+#include "launcher.hpp"
+
+#include <SDL3/SDL.h>
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <fstream>
+#include <mutex>
+#include <thread>
+
+namespace b2::launcher {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr const char* kRememberFile = "installed_to.txt";  // Next to the installer: where it put the game
+constexpr const char* kLogFile = "b2recomp.log";
+
+constexpr Color kBright{0.72f, 0.95f, 1.0f, 1};
+constexpr Color kDim{0.42f, 0.66f, 0.76f, 1};
+constexpr Color kGold{0.90f, 0.74f, 0.38f, 1};
+constexpr Color kSoft{0.80f, 0.85f, 1.0f, 1};
+
+constexpr float kRowLeft = 100, kRowWidth = 1080;
+
+std::string upper_extension(const fs::path& path) {
+    std::string e = path.extension().string();
+    std::ranges::transform(e, e.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    return e;
+}
+
+std::string size_text(u64 bytes) {
+    char text[32];
+    if (bytes >= 1'000'000'000) std::snprintf(text, sizeof(text), "%.1f GB", static_cast<double>(bytes) / 1e9);
+    else if (bytes >= 1'000'000) std::snprintf(text, sizeof(text), "%.0f MB", static_cast<double>(bytes) / 1e6);
+    else std::snprintf(text, sizeof(text), "%.0f KB", std::max(static_cast<double>(bytes) / 1e3, 1.0));
+    return text;
+}
+
+// The resolutions of the monitor that shows `area`. SDL can list them too, but it takes over a second.
+std::vector<platform::ScreenSize> monitor_modes(const SDL_Rect& area) {
+    std::vector<platform::ScreenSize> out;
+    const HMONITOR monitor = MonitorFromPoint({area.x + area.w / 2, area.y + area.h / 2}, MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO*>(&info))) return out;
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    for (DWORD i = 0; EnumDisplaySettingsW(info.szDevice, i, &mode); ++i) out.push_back({mode.dmPelsWidth, mode.dmPelsHeight});
+    return out;
+}
+
+// The main menu is a wheel, unless it is so short that everything fits below
+float shorter_way(float away, int count) {
+    if (count <= 2) return away;
+    return away - static_cast<float>(count) * std::round(away / static_cast<float>(count));
+}
+
+bool has_window(DWORD process) {
+    struct Search {
+        DWORD process;
+        bool found;
+    } search{process, false};
+    EnumWindows([](HWND window, LPARAM data) -> BOOL {
+        auto& s = *reinterpret_cast<Search*>(data);
+        DWORD owner = 0;
+        GetWindowThreadProcessId(window, &owner);
+        s.found = owner == s.process && IsWindowVisible(window);
+        return !s.found;
+    }, reinterpret_cast<LPARAM>(&search));
+    return search.found;
+}
+
+}  // namespace
+
+// Runs in its own thread, so that the window keeps answering
+struct Launcher::Installation {
+    std::atomic<bool> cancel = false;
+    std::atomic<bool> ended = false;
+    std::atomic<float> fraction = 0;
+    std::atomic<install::InstallStep> step = install::InstallStep::Extract;
+    bool cancelled = false;  // This and `error` are for after `ended`
+    std::string error;
+    fs::path destination;
+    std::thread thread;
+
+    ~Installation() {
+        cancel = true;
+        if (thread.joinable()) thread.join();
+    }
+};
+
+Launcher::Launcher(SDL_Window* window, fs::path program)
+    : window_(window), program_(std::move(program)), folder_(program_.parent_path()), can_install_(install::has_engine(folder_)) {
+    std::error_code ec;
+    fs::path installed = folder_;
+    if (can_install_) {
+        std::ifstream in(folder_ / kRememberFile);
+        std::string line;
+        std::getline(in, line);
+        installed = line;
+    }
+    if (!installed.empty() && fs::exists(installed / install::kGameProgram, ec)) game_ = installed;
+    show_menu(Entry::Play);
+    if (game_.empty() && !can_install_) {
+        tell("Nothing to start", "This folder has neither the game nor what is needed to install it.\nExtract the whole installer first.");
+    }
+}
+
+Launcher::~Launcher() {
+    if (game_process_) CloseHandle(game_process_);
+}
+
+void Launcher::show_menu(Entry selected) {
+    entries_.clear();
+    if (!game_.empty()) entries_.insert(entries_.end(), {Entry::Play, Entry::Options});
+    if (can_install_) entries_.push_back(Entry::Install);
+    entries_.push_back(Entry::Quit);
+    screen_ = Screen::Menu;
+    const auto it = std::ranges::find(entries_, selected);
+    selected_ = it == entries_.end() ? 0 : static_cast<int>(it - entries_.begin());
+    turn_ = static_cast<float>(selected_);
+}
+
+int Launcher::rows() const {
+    switch (screen_) {
+        case Screen::Menu: return static_cast<int>(entries_.size());
+        case Screen::Install: return kSlots + 1;
+        case Screen::Options: return static_cast<int>(options_.size());
+        default: return 0;
+    }
+}
+
+// ---- Input ----
+
+void Launcher::press(Action action) {
+    if (message_) {
+        if (message_->question && (action == Action::Left || action == Action::Right)) message_->yes = action == Action::Left;
+        if (action != Action::Ok && action != Action::Back) return;
+        const Message message = *message_;
+        message_.reset();
+        if (message.accepted && action == Action::Ok && (message.yes || !message.question)) (this->*message.accepted)();
+        else quit_after_ = false;
+        return;
+    }
+    if (const int count = rows(); count > 0) {
+        if (action == Action::Up) selected_ = (selected_ + count - 1) % count;
+        if (action == Action::Down) selected_ = (selected_ + 1) % count;
+    }
+    switch (screen_) {
+        case Screen::Menu:
+            if (action == Action::Back) selected_ = rows() - 1;  // Quit is the last one
+            if (action != Action::Ok) break;
+            switch (entries_[static_cast<usize>(selected_)]) {
+                case Entry::Play: play(); break;
+                case Entry::Options: open_options(); break;
+                case Entry::Install:
+                    screen_ = Screen::Install;
+                    selected_ = 0;
+                    while (selected_ < kSlots && !slots_[static_cast<usize>(selected_)].empty()) ++selected_;
+                    break;
+                case Entry::Quit: finished_ = true; break;
+            }
+            break;
+        case Screen::Install:
+            if (action == Action::Back) show_menu(Entry::Install);
+            if (action != Action::Ok) break;
+            if (selected_ < kSlots) choose_file(static_cast<Slot>(selected_));
+            else if (can_start()) start_installation();
+            break;
+        case Screen::Options:
+            if (action == Action::Left) change_option(-1);
+            if (action == Action::Right || action == Action::Ok) change_option(1);
+            if (action == Action::Back && save_options()) show_menu(Entry::Options);
+            break;
+        case Screen::Progress:
+            if (action == Action::Back && !installation_->cancel) {
+                message_ = {.title = "Stop the installation?", .text = "What was already extracted from the game stays for the next time.",
+                            .question = true, .accepted = &Launcher::stop_installation};
+            }
+            break;
+        case Screen::Starting: break;
+    }
+}
+
+void Launcher::select(const Spot& spot) {
+    if (spot.index < 0) return;
+    if (message_) message_->yes = spot.index == 0;
+    else selected_ = spot.index;
+}
+
+void Launcher::point(float x, float y) {
+    // The main menu turns towards the selection: following the mouse would move the entry away from it
+    if (screen_ == Screen::Menu && !message_) return;
+    for (const Spot& s : spots_) {
+        if (s.box.contains(x, y)) select(s);
+    }
+}
+
+void Launcher::click(float x, float y) {
+    const std::vector<Spot> spots = spots_;  // The action may change what is on the screen
+    for (auto s = spots.rbegin(); s != spots.rend(); ++s) {
+        if (!s->box.contains(x, y)) continue;
+        select(*s);
+        if (s->action) press(*s->action);
+        return;
+    }
+}
+
+void Launcher::close() {
+    if (screen_ != Screen::Progress) {
+        if (screen_ == Screen::Options) save_options();
+        finished_ = true;
+        return;
+    }
+    quit_after_ = true;
+    if (!installation_->cancel) {
+        message_.reset();
+        press(Action::Back);
+        quit_after_ = true;
+    }
+}
+
+// ---- Installing ----
+
+void Launcher::choose_file(Slot slot) {
+    struct Request {
+        Launcher* launcher;
+        Slot slot;
+        std::string path;
+        std::string error;
+    };
+    // The dialog runs in another thread; what was chosen comes back through the event loop
+    const SDL_DialogFileCallback chosen = [](void* data, const char* const* files, int) {
+        auto* request = static_cast<Request*>(data);
+        if (!files) request->error = SDL_GetError();
+        else if (*files) request->path = *files;
+        SDL_RunOnMainThread([](void* d) {
+            const std::unique_ptr<Request> r(static_cast<Request*>(d));
+            if (!r->error.empty()) r->launcher->tell("The dialog did not open", r->error);
+            else if (!r->path.empty()) r->launcher->set_slot(r->slot, r->path);
+        }, request, false);
+    };
+    static constexpr SDL_DialogFileFilter kFilters[] = {{"Cartridge dump (*.xci)", "xci"}, {"Update dump (*.nsp)", "nsp"}, {"Console keys (*.keys)", "keys"}};
+    auto* request = new Request{this, slot, {}, {}};
+    if (slot == kFolder) SDL_ShowOpenFolderDialog(chosen, request, window_, nullptr, false);
+    else SDL_ShowOpenFileDialog(chosen, request, window_, &kFilters[slot], 1, nullptr, false);
+}
+
+void Launcher::set_slot(Slot slot, const fs::path& path) {
+    const auto index = static_cast<usize>(slot);
+    std::error_code ec;
+    if (slot == kFolder) {
+        try {
+            slots_[index] = install::destination_in(path, folder_);
+        } catch (const std::exception& e) {
+            tell("Choose another folder", e.what());
+            return;
+        }
+        const fs::space_info space = fs::space(slots_[index].root_path(), ec);
+        sizes_[index] = ec ? "" : size_text(space.available) + " free";
+    } else {
+        slots_[index] = path;
+        const u64 size = fs::file_size(path, ec);
+        sizes_[index] = ec ? "" : size_text(size);
+    }
+    if (screen_ != Screen::Install) return;
+    for (selected_ = 0; selected_ < kSlots && !slots_[static_cast<usize>(selected_)].empty();) ++selected_;  // On to what is missing
+}
+
+void Launcher::add_file(const fs::path& path) {
+    if (!can_install_ || installation_ || message_) return;
+    std::error_code ec;
+    const std::string extension = upper_extension(path);
+    std::optional<Slot> slot;
+    if (fs::is_directory(path, ec)) slot = kFolder;
+    else if (extension == ".XCI") slot = kXci;
+    else if (extension == ".NSP") slot = kUpdate;
+    else if (extension == ".KEYS") slot = kKeys;
+    if (screen_ == Screen::Options && !save_options()) return;
+    screen_ = Screen::Install;
+    if (slot) set_slot(*slot, fs::absolute(path));
+    else tell("This file is not needed", path.filename().string() + " is not an .xci, an .nsp or a .keys file.");
+}
+
+bool Launcher::can_start() const {
+    return std::ranges::none_of(slots_, [](const fs::path& p) { return p.empty(); });
+}
+
+void Launcher::start_installation() {
+    const install::InstallRequest request{.xci = slots_[kXci], .update = slots_[kUpdate], .keys = slots_[kKeys], .destination = slots_[kFolder]};
+    installation_ = std::make_unique<Installation>();
+    installation_->destination = request.destination;
+    installation_->thread = std::thread([state = installation_.get(), request, program = program_] {
+        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);  // The computer does not go to sleep meanwhile
+        try {
+            install::install_game(request, program, {
+                .progress = [&](install::InstallStep step, u64 done, u64 total) {
+                    constexpr float kExtractPart = 0.2f;  // Compiling takes most of the time
+                    const float part = static_cast<float>(done) / static_cast<float>(std::max<u64>(total, 1));
+                    state->step = step;
+                    state->fraction = step == install::InstallStep::Extract ? part * kExtractPart : kExtractPart + part * (1 - kExtractPart);
+                },
+                .cancelled = [&] { return state->cancel.load(); },
+            });
+        } catch (const install::InstallCancelled&) {
+            state->cancelled = true;
+        } catch (const std::exception& e) {
+            state->error = e.what();
+        }
+        state->ended = true;
+    });
+    screen_ = Screen::Progress;
+}
+
+void Launcher::stop_installation() {
+    if (installation_) installation_->cancel = true;
+}
+
+void Launcher::installation_ended() {
+    const std::unique_ptr<Installation> done = std::move(installation_);
+    done->thread.join();
+    message_.reset();
+    if (quit_after_) finished_ = true;
+    screen_ = Screen::Install;
+    selected_ = kSlots;
+    if (done->cancelled) return;
+    if (!done->error.empty()) {
+        tell("The game was not installed", done->error);
+        return;
+    }
+    game_ = done->destination;
+    std::ofstream(folder_ / kRememberFile) << game_.string() << "\n";
+    show_menu(Entry::Play);
+    tell("The game is installed", game_.string() + "\n\nFrom now on you can open " + std::string(install::kLauncherProgram) +
+                                  " in that folder. The folder of the installer is no longer needed.");
+}
+
+// ---- Options ----
+
+void Launcher::open_options() {
+    settings_ = std::make_unique<platform::SettingsFile>(game_ / install::kSettingsFile);
+    screen_ = Screen::Options;
+    selected_ = 0;
+    change_option(0);
+}
+
+void Launcher::change_option(int direction) {
+    if (direction != 0) {
+        const platform::Option& o = options_[static_cast<usize>(selected_)];
+        const usize count = o.choices.size();
+        const usize next = (o.current + (direction > 0 ? 1 : count - 1)) % count;
+        settings_->set(o.section, o.key, o.choices[next].value);
+    }
+    // The list is made again, because the resolutions depend on the monitor
+    const platform::Settings& s = settings_->values();
+    SDL_Rect area{0, 0, 1280, 720};
+    int count = 0;
+    if (SDL_DisplayID* displays = SDL_GetDisplays(&count)) {
+        monitors_ = static_cast<u32>(std::max(count, 1));
+        if (count > 0) SDL_GetDisplayBounds(displays[s.monitor <= monitors_ ? s.monitor - 1 : 0], &area);
+        SDL_free(displays);
+    }
+    options_ = platform::list_options(s, monitors_, {static_cast<u32>(area.w), static_cast<u32>(area.h)}, monitor_modes(area));
+}
+
+bool Launcher::save_options() {
+    if (settings_->save()) return true;
+    tell("The options were not saved", "Could not write " + settings_->path().string() + ".");
+    settings_ = std::make_unique<platform::SettingsFile>(settings_->path());  // Back to what the file has
+    change_option(0);
+    return false;
+}
+
+// ---- Playing ----
+
+void Launcher::play() {
+    const fs::path program = game_ / install::kGameProgram;
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    const HANDLE log = CreateFileW((game_ / kLogFile).c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    if (log != INVALID_HANDLE_VALUE) {
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdOutput = startup.hStdError = log;
+    }
+    std::wstring command = L"\"" + program.wstring() + L"\"";
+    PROCESS_INFORMATION process{};
+    const BOOL ok = CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, game_.c_str(), &startup, &process);
+    const DWORD error = GetLastError();
+    if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+    if (!ok) {
+        tell("The game did not start", "Windows could not open " + program.string() + " (error " + std::to_string(error) + ").");
+        return;
+    }
+    CloseHandle(process.hThread);
+    game_process_ = process.hProcess;
+    game_id_ = process.dwProcessId;
+    screen_ = Screen::Starting;
+}
+
+// The launcher leaves when the window of the game is there
+void Launcher::watch_game() {
+    if (has_window(game_id_)) {
+        finished_ = true;
+        return;
+    }
+    if (WaitForSingleObject(game_process_, 0) == WAIT_TIMEOUT) return;
+    CloseHandle(game_process_);
+    game_process_ = nullptr;
+    show_menu(Entry::Play);
+    tell("The game closed", "It ended before showing its window. The reason may be in\n" + (game_ / kLogFile).string());
+}
+
+void Launcher::update(double seconds) {
+    const float elapsed = static_cast<float>(std::min(seconds - seconds_, 0.1));
+    seconds_ = seconds;
+    if (screen_ == Screen::Progress && installation_->ended) installation_ended();
+    if (screen_ == Screen::Starting) watch_game();
+    if (screen_ == Screen::Menu) {
+        const float way = shorter_way(static_cast<float>(selected_) - turn_, rows());
+        turn_ += way * (1 - std::exp(-elapsed * 14));
+        if (std::abs(way) < 0.002f) turn_ = static_cast<float>(selected_);
+    }
+}
+
+// ---- Drawing ----
+
+void Launcher::draw(Canvas& canvas, const Buttons& buttons) {
+    spots_.clear();
+    switch (screen_) {
+        case Screen::Menu: if (!message_) draw_menu(canvas); break;
+        case Screen::Install: if (!message_) draw_install(canvas); break;
+        case Screen::Options: if (!message_) draw_options(canvas); break;
+        case Screen::Progress: if (!message_) draw_progress(canvas); break;
+        case Screen::Starting:
+            canvas.magic_circle(kWidth / 2, kHeight / 2, 560, 0.28f);
+            canvas.menu_entry("LOADING", kHeight / 2, 44, 1, 1);
+            break;
+    }
+    if (message_) draw_message(canvas);
+    draw_hints(canvas, buttons);
+}
+
+void Launcher::draw_menu(Canvas& canvas) {
+    const auto name = [](Entry e) {
+        switch (e) {
+            case Entry::Play: return "PLAY";
+            case Entry::Options: return "OPTIONS";
+            case Entry::Install: return "INSTALL";
+            default: return "QUIT";
+        }
+    };
+    const int count = rows();
+    const float limit = count == 3 ? 1.5f : 2.5f;  // Further away they are not seen
+    const auto show = [&](int i, float away) {
+        const float distance = std::abs(away);
+        if (distance >= limit) return;
+        const float first = std::min(distance, 1.0f), second = std::clamp(distance - 1, 0.0f, 1.0f);
+        const float y = 326 + (away < 0 ? -1.0f : 1.0f) * (first * (away < 0 ? 116.0f : 140.0f) + second * 46);
+        const float size = 62 - 24 * first - 14 * second;
+        const float opacity = (1 - 0.35f * first - 0.35f * second) * std::min((limit - distance) * 2, 1.0f);
+        canvas.menu_entry(name(entries_[static_cast<usize>(i)]), y, size, 1 - first, opacity);
+        spots_.push_back({{kWidth / 2 - 230, y - size * 0.7f, 460, size * 1.4f}, i, Action::Ok});
+    };
+    for (int i = 0; i < count; ++i) {
+        const float away = shorter_way(static_cast<float>(i) - turn_, count);
+        show(i, away);
+        if (count == 4) show(i, away - std::copysign(4.0f, away));  // The one behind is seen from both sides
+    }
+    const auto help = [&]() -> std::string {
+        switch (entries_[static_cast<usize>(selected_)]) {
+            case Entry::Play: return "Play Bayonetta 2.";
+            case Entry::Options: return "Change the screen, the language, the sound and the mouse.";
+            case Entry::Install: return game_.empty() ? "Install the game from your own dumps." : "Install the game again or in another folder.";
+            default: return "Close the launcher.";
+        }
+    }();
+    canvas.text(help, {140, 552, 1000, 44}, {.size = 25, .color = {0.90f, 0.90f, 1, 1}, .align = Align::Center, .spacing = 1.6f, .shorten = true});
+    if (!game_.empty()) canvas.text(game_.string(), {40, 640, 760, 30}, {.size = 15, .color = {0.36f, 0.50f, 0.68f, 1}, .shorten = true});
+}
+
+void Launcher::draw_install(Canvas& canvas) {
+    canvas.magic_circle(kWidth / 2, 355, 560, 0.30f);
+    canvas.page_title("INSTALL");
+    static constexpr const char* kNames[kSlots] = {"CARTRIDGE", "UPDATE", "KEYS", "FOLDER"};
+    static constexpr const char* kEmpty[kSlots] = {"Dump of the cartridge (.xci)", "Dump of the v1.2.0 update (.nsp)", "Keys of your console (prod.keys)", "Where to install"};
+    constexpr float kTop = 128, kStep = 98, kRowHeight = 78;
+    for (int i = 0; i < kSlots; ++i) {
+        const auto index = static_cast<usize>(i);
+        const bool on = selected_ == i, filled = !slots_[index].empty();
+        const Rect box{kRowLeft, kTop + kStep * static_cast<float>(i), kRowWidth, kRowHeight};
+        canvas.row(box, on);
+        canvas.row_number(i + 1, box.x + 77, box.y + kRowHeight / 2, on);
+        canvas.text(kNames[i], {box.x + 170, box.y + 8, 400, 24}, {.size = 17, .color = on ? kBright : kDim, .spacing = 2.4f});
+        const std::string value = !filled ? kEmpty[i] : i == kFolder ? slots_[index].string() : slots_[index].filename().string();
+        canvas.text(value, {box.x + 170, box.y + 32, 690, 38}, {.size = 25, .color = on ? kBright : filled ? Color{0.58f, 0.80f, 0.92f, 1} : kDim, .shorten = true});
+        canvas.text(filled ? sizes_[index] : "NOT CHOSEN", {box.x + 860, box.y, 150, kRowHeight},
+                    {.size = filled ? 20.0f : 14.0f, .color = filled ? kGold : kDim, .align = Align::Right, .spacing = filled ? 0.0f : 1.5f, .shorten = true});
+        spots_.push_back({box, i, Action::Ok});
+    }
+    const bool on = selected_ == kSlots, ready = can_start();
+    canvas.menu_entry("START", 560, on ? 42.0f : 34.0f, on && ready ? 1.0f : 0.35f, ready ? 1.0f : 0.45f);
+    spots_.push_back({{kWidth / 2 - 160, 526, 320, 68}, kSlots, Action::Ok});
+    const std::string help = on && !ready          ? "Choose the three files and the folder first."
+                             : on                  ? "The game is translated and compiled on this computer. It needs 16 GB and some minutes."
+                             : selected_ == kFolder ? "The game gets a folder of its own."
+                                                    : "The files can also be dropped on this window.";
+    canvas.text(help, {140, 598, 1000, 34}, {.size = 19, .color = kSoft, .align = Align::Center, .spacing = 0.8f, .shorten = true});
+}
+
+void Launcher::draw_options(Canvas& canvas) {
+    canvas.magic_circle(kWidth / 2, 355, 560, 0.30f);
+    canvas.page_title("OPTIONS");
+    constexpr float kTop = 112, kStep = 47, kRowHeight = 38;
+    for (usize i = 0; i < options_.size(); ++i) {
+        const platform::Option& o = options_[i];
+        const int index = static_cast<int>(i);
+        const bool on = selected_ == index;
+        const Rect box{kRowLeft, kTop + kStep * static_cast<float>(i), kRowWidth, kRowHeight};
+        const float middle = box.y + kRowHeight / 2;
+        const Rect left{box.x + 560, box.y, 50, kRowHeight}, right{box.x + 960, box.y, 50, kRowHeight};
+        canvas.row(box, on);
+        canvas.text(o.label, {box.x + 90, box.y, 450, kRowHeight}, {.size = 22, .color = on ? kBright : kDim, .spacing = 0.8f, .shorten = true});
+        canvas.text(o.choices[o.current].label, {left.x + 50, box.y, right.x - left.x - 50, kRowHeight},
+                    {.size = 22, .color = on ? kBright : Color{0.58f, 0.80f, 0.92f, 1}, .align = Align::Center, .shorten = true});
+        spots_.push_back({box, index, std::nullopt});
+        if (!on) continue;
+        canvas.arrow(left.x + 25, middle, false, 1);
+        canvas.arrow(right.x + 25, middle, true, 1);
+        spots_.push_back({left, index, Action::Left});
+        spots_.push_back({right, index, Action::Right});
+    }
+    canvas.text(options_[static_cast<usize>(selected_)].help, {140, 590, 1000, 40},
+                {.size = 21, .color = kSoft, .align = Align::Center, .spacing = 0.8f, .shorten = true});
+}
+
+void Launcher::draw_progress(Canvas& canvas) {
+    const float fraction = installation_->fraction;
+    const float middle = 310;
+    canvas.magic_circle(kWidth / 2, middle, 430, 0.55f);
+    canvas.cloud({kWidth / 2 - 110, middle - 60, 220, 120});
+    canvas.progress_ring(kWidth / 2, middle, 456, fraction);
+    canvas.text(std::to_string(static_cast<int>(fraction * 100)) + "%", {kWidth / 2 - 150, middle - 50, 300, 100}, {.size = 62, .color = kBright, .align = Align::Center});
+    const bool extracting = installation_->step.load() == install::InstallStep::Extract;
+    const std::string step = installation_->cancel ? "Stopping..." : extracting ? "Taking the files out of the dumps" : "Compiling the game for this computer";
+    canvas.text(step, {140, 556, 1000, 40}, {.size = 26, .color = {0.90f, 0.90f, 1, 1}, .align = Align::Center, .spacing = 1.4f});
+    canvas.text("The computer can be used meanwhile, a little slower.", {140, 594, 1000, 30}, {.size = 18, .color = kDim, .align = Align::Center, .spacing = 0.6f});
+}
+
+void Launcher::draw_message(Canvas& canvas) {
+    const Rect box{270, 170, 740, 360};
+    canvas.cloud({box.x - 40, box.y - 20, box.w + 80, box.h + 40});
+    canvas.text(message_->title, {box.x, box.y + 14, box.w, 50}, {.size = 31, .color = kBright, .align = Align::Center, .spacing = 1.2f, .smallest = 20});
+    canvas.text(message_->text, {box.x + 20, box.y + 72, box.w - 40, message_->question ? 170.0f : 260.0f},
+                {.size = 22, .color = kSoft, .align = Align::Center, .spacing = 0.4f, .smallest = 11});
+    if (!message_->question) return;
+    for (const bool yes : {true, false}) {
+        const float x = kWidth / 2 + (yes ? -95.0f : 95.0f);
+        const bool on = message_->yes == yes;
+        const Rect answer{x - 80, 436, 160, 56};
+        if (on) canvas.row(answer, true);
+        canvas.text(yes ? "YES" : "NO", answer, {.size = 28, .color = on ? kBright : kDim, .align = Align::Center, .spacing = 3});
+        spots_.push_back({answer, yes ? 0 : 1, Action::Ok});
+    }
+}
+
+void Launcher::draw_hints(Canvas& canvas, const Buttons& buttons) {
+    struct Hint {
+        std::string text;
+        std::string button;
+        Action action;
+    };
+    std::vector<Hint> hints;
+    if (message_) {
+        if (message_->question) hints.push_back({"Back", buttons.back, Action::Back});
+        hints.push_back({"OK", buttons.ok, Action::Ok});
+    } else if (screen_ == Screen::Menu) {
+        hints.push_back({"OK", buttons.ok, Action::Ok});
+    } else if (screen_ == Screen::Install) {
+        hints = {{"Back", buttons.back, Action::Back}, {selected_ == kSlots ? "Install" : "Choose", buttons.ok, Action::Ok}};
+    } else if (screen_ == Screen::Options) {
+        hints = {{"Back", buttons.back, Action::Back}, {"Change", buttons.ok, Action::Ok}};
+    } else if (screen_ == Screen::Progress && !installation_->cancel) {
+        hints = {{"Stop", buttons.back, Action::Back}};
+    }
+    if (hints.empty()) return;
+    const TextStyle style{.size = 21, .color = {0.62f, 0.76f, 0.98f, 1}, .spacing = 0.6f};
+    const auto button_width = [&](const Hint& h) { return buttons.gamepad ? 25.0f : canvas.text_width(h.button, {.size = 14}) + 18; };
+    float total = 0;
+    for (const Hint& h : hints) total += button_width(h) + 8 + canvas.text_width(h.text, style) + 28;
+    canvas.hint_band(kWidth - 90 - total - 60);
+    float right = kWidth - 90;
+    for (const Hint& h : hints) {  // From the right
+        const float text = canvas.text_width(h.text, style), button = button_width(h);
+        const float left = right - text - 8 - button;
+        canvas.text(h.text, {left + button + 8, 638, text + 10, 34}, style);
+        if (buttons.gamepad) canvas.round_button(h.button, left + button / 2, 655);
+        else canvas.key(h.button, {left, 644, button, 22});
+        spots_.push_back({{left - 4, 638, right - left + 8, 34}, -1, h.action});
+        right = left - 28;
+    }
+}
+
+}  // namespace b2::launcher

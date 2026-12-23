@@ -233,8 +233,9 @@ void SettingsFile::set(std::string_view section, std::string_view key, std::stri
     changed_ = true;
 }
 
-void SettingsFile::save() {
-    if (!changed_ || !writable_) return;
+bool SettingsFile::save() {
+    if (!changed_) return true;
+    if (!writable_) return false;
     // Written aside first, so that a failure cannot leave half a file
     std::filesystem::path temp = path_;
     temp += ".tmp";
@@ -246,9 +247,10 @@ void SettingsFile::save() {
     if (!out || ec) {
         std::fprintf(stderr, "[b2_settings] WARNING: could not write %s\n", path_.string().c_str());
         std::filesystem::remove(temp, ec);
-        return;
+        return false;
     }
     changed_ = false;
+    return true;
 }
 
 }  // namespace b2::platform

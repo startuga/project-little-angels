@@ -16,3 +16,15 @@ cmake --preset clang-release
 cmake --build --preset clang-release
 ctest --test-dir build/clang-release --output-on-failure
 ```
+
+## Instalador e launcher
+```powershell
+cmake --build --preset mingw-release --target b2_package
+```
+Cria `build/mingw-release/b2recomp-setup`, a pasta para dar a outras pessoas: o `b2_launcher.exe`, as nossas bibliotecas já
+compiladas e a parte necessária do llvm-mingw. Não leva nada do jogo. Cada pessoa usa os seus próprios `.xci`, atualização
+v1.2.0 (`.nsp`) e `prod.keys`; o jogo é traduzido e compilado no computador dela.
+
+O `b2_launcher.exe` instala o jogo, muda as opções (`b2recomp.ini`) e abre-o. Na pasta do jogo fica uma cópia dele, já sem a
+parte de instalar, e o que o jogo escreve na consola vai para `b2recomp.log`. A interface segue o estilo dos menus do jogo,
+mas é toda desenhada em código (`src/tools/b2_launcher/canvas.cpp`, com Direct2D): não usa imagens nem letras do jogo.

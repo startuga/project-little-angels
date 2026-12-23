@@ -1,5 +1,6 @@
 #include "platform/host_audio.hpp"
 #include "platform/host_input.hpp"
+#include "platform/options.hpp"
 #include "platform/settings.hpp"
 
 #include <SDL3/SDL.h>
@@ -255,6 +256,45 @@ void test_settings_file() {
 
 }  // namespace
 
+// Whatever is chosen in a menu has to come out the same after writing and reading the settings file
+void test_options() {
+    using namespace b2::platform;
+    const std::vector<ScreenSize> modes = {{640, 480}, {1920, 1080}, {1280, 1024}, {1920, 1080}, {3840, 2160}, {1366, 768}};
+    const auto list = [&](const Settings& s) { return list_options(s, 2, {2560, 1440}, modes); };
+    const std::vector<Option> options = list(Settings{});
+    CHECK(options.size() == 10);
+    for (std::size_t i = 0; i < options.size(); ++i) {
+        CHECK(options[i].choices.size() >= 2);
+        for (std::size_t c = 0; c < options[i].choices.size(); ++c) {
+            std::vector<std::string> problems;
+            const std::string text = with_setting(default_settings_text(), options[i].section, options[i].key, options[i].choices[c].value);
+            const Settings s = parse_settings(text, problems);
+            CHECK(problems.empty());
+            const Option after = list(s)[i];
+            CHECK(after.choices[after.current].value == options[i].choices[c].value);
+            CHECK(after.choices.size() == options[i].choices.size());
+        }
+    }
+    // The window fits in the monitor, and the monitor only offers what it can show in the shape of the game
+    CHECK(options[1].choices.back().value == "2560x1440");
+    CHECK(options[2].choices.size() == 4);
+    CHECK(options[2].choices[1].value == "1366x768");
+
+    // Values written by hand stay selected
+    Settings odd;
+    odd.window_width = 1500;
+    odd.window_height = 850;
+    odd.monitor = 3;
+    odd.volume = 37;
+    odd.mouse_sensitivity = 1.1f;
+    const std::vector<Option> custom = list(odd);
+    CHECK(custom[1].choices[custom[1].current].value == "1500x850");
+    CHECK(custom[3].choices[custom[3].current].value == "3");
+    CHECK(custom[6].choices[custom[6].current].value == "37");
+    CHECK(custom[8].choices[custom[8].current].value == "1.1");
+    CHECK(custom[6].choices[custom[6].current - 1].value == "35");
+}
+
 int main() {
     CHECK(GetACP() == CP_UTF8);  // utf8.manifest reaches every program, so paths and arguments may use any language
     test_bayonetta_pc_keyboard_mouse_bindings();
@@ -265,6 +305,7 @@ int main() {
     test_settings_text();
     test_changing_one_setting();
     test_settings_file();
+    test_options();
     if (g_fails == 0) {
         std::printf("[b2_platform_tests] ALL PASSED!\n");
         return 0;

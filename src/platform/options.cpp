@@ -1,0 +1,98 @@
+#include "platform/options.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <iterator>
+
+namespace b2::platform {
+
+namespace {
+
+std::string written(ScreenSize s) { return std::to_string(s.width) + "x" + std::to_string(s.height); }
+
+std::vector<Choice> size_choices(std::vector<ScreenSize> sizes, ScreenSize current) {
+    if (current.width != 0) sizes.push_back(current);
+    std::ranges::sort(sizes);
+    const auto repeated = std::ranges::unique(sizes);
+    sizes.erase(repeated.begin(), repeated.end());
+    std::vector<Choice> out;
+    for (const ScreenSize s : sizes) out.push_back({written(s), std::to_string(s.width) + " x " + std::to_string(s.height)});
+    return out;
+}
+
+std::string written(float v) {
+    char text[32];
+    const auto end = std::to_chars(text, std::end(text), v).ptr;
+    return {text, end};
+}
+
+bool is_wide(ScreenSize s) {  // 16:9, the shape of the picture of the game; 1366x768 counts too
+    const float shape = static_cast<float>(s.width) / static_cast<float>(s.height);
+    return shape > 1.76f && shape < 1.79f;
+}
+
+}  // namespace
+
+std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize desktop, const std::vector<ScreenSize>& modes) {
+    std::vector<Option> out;
+    const auto add = [&](std::string_view section, std::string_view key, std::string_view label, std::string_view help,
+                         std::vector<Choice> choices, std::string_view current) {
+        const auto it = std::ranges::find(choices, current, &Choice::value);
+        const usize index = it == choices.end() ? 0 : static_cast<usize>(it - choices.begin());
+        out.push_back({section, key, label, help, std::move(choices), index});
+    };
+    const std::vector<Choice> on_off = {{"on", "On"}, {"off", "Off"}};
+    const auto as_switch = [](bool on) { return on ? "on" : "off"; };
+
+    constexpr std::string_view kModes[] = {"window", "borderless", "fullscreen"};
+    add("video", "mode", "Screen Mode", "Alt+Enter switches between the window and the full screen while playing.",
+        {{"window", "Window"}, {"borderless", "Borderless"}, {"fullscreen", "Fullscreen"}}, kModes[static_cast<usize>(s.window_mode)]);
+
+    std::vector<ScreenSize> windows;
+    for (const ScreenSize size : {ScreenSize{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3200, 1800}, {3840, 2160}}) {
+        if (size.width <= desktop.width && size.height <= desktop.height) windows.push_back(size);
+    }
+    const ScreenSize window{s.window_width, s.window_height};
+    add("video", "window_size", "Window Size", "Size of the picture in window mode.", size_choices(windows, window), written(window));
+
+    std::vector<ScreenSize> screens;
+    std::ranges::copy_if(modes, std::back_inserter(screens), [](ScreenSize m) { return m.height >= 720 && is_wide(m); });
+    const ScreenSize screen{s.fullscreen_width, s.fullscreen_height};
+    std::vector<Choice> screen_choices = size_choices(screens, screen);
+    screen_choices.insert(screen_choices.begin(), {"auto", "Automatic"});
+    add("video", "fullscreen_size", "Fullscreen Resolution", "Resolution of the monitor in fullscreen mode. Automatic keeps the one it has.",
+        std::move(screen_choices), screen.width == 0 ? "auto" : written(screen));
+
+    std::vector<Choice> monitor_choices;
+    for (u32 i = 1; i <= std::max(monitors, s.monitor); ++i) monitor_choices.push_back({std::to_string(i), i == 1 ? "1 (main)" : std::to_string(i)});
+    add("video", "monitor", "Monitor", "Where the game appears.", std::move(monitor_choices), std::to_string(s.monitor));
+    add("video", "vsync", "V-Sync", "Off lowers the delay a little, but the picture may tear.", on_off, as_switch(s.vsync));
+
+    add("game", "language", "Language", "Language of the game.",
+        {{"en-US", "English (US)"}, {"en-GB", "English (UK)"}, {"ja", "日本語"}, {"fr", "Français"}, {"fr-CA", "Français (Canada)"},
+         {"de", "Deutsch"}, {"it", "Italiano"}, {"es", "Español"}, {"es-419", "Español (Latinoamérica)"}, {"ko", "한국어"},
+         {"zh-Hans", "简体中文"}, {"zh-Hant", "繁體中文"}},
+        s.language);
+
+    std::vector<u32> percents = {s.volume};
+    for (u32 v = 0; v <= 100; v += 5) {
+        if (v != s.volume) percents.push_back(v);
+    }
+    std::ranges::sort(percents);
+    std::vector<Choice> volumes;
+    for (const u32 v : percents) volumes.push_back({std::to_string(v), std::to_string(v) + "%"});
+    add("audio", "volume", "Volume", "Volume of the whole game.", std::move(volumes), std::to_string(s.volume));
+    add("audio", "mute", "Mute", "Plays without any sound.", on_off, as_switch(s.mute));
+    std::vector<float> speeds = {s.mouse_sensitivity};
+    for (float v = 0.25f; v <= 10; v += v < 3 ? 0.25f : 1.0f) {
+        if (v != s.mouse_sensitivity) speeds.push_back(v);
+    }
+    std::ranges::sort(speeds);
+    std::vector<Choice> speed_choices;
+    for (const float v : speeds) speed_choices.push_back({written(v), written(v)});
+    add("mouse", "sensitivity", "Mouse Sensitivity", "Speed of the camera with the mouse.", std::move(speed_choices), written(s.mouse_sensitivity));
+    add("mouse", "invert_y", "Invert Mouse", "Swaps up and down in the camera.", on_off, as_switch(s.invert_mouse_y));
+    return out;
+}
+
+}  // namespace b2::platform

@@ -1,0 +1,109 @@
+#pragma once
+
+#include "canvas.hpp"
+#include "install/installer.hpp"
+#include "platform/options.hpp"
+
+#include <array>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+struct SDL_Window;
+
+namespace b2::launcher {
+
+enum class Action { Up, Down, Left, Right, Ok, Back };
+
+// What the last used device calls the buttons for "OK" and "Back"
+struct Buttons {
+    std::string ok = "Enter", back = "Esc";
+    bool gamepad = false;
+};
+
+// The menus: installs the game, changes its settings and starts it.
+class Launcher {
+public:
+    Launcher(SDL_Window* window, std::filesystem::path program);
+    ~Launcher();
+
+    void press(Action action);
+    void point(float x, float y);  // The mouse moved
+    void click(float x, float y);
+    void add_file(const std::filesystem::path& path);  // Dropped on the window or given to the program
+    void close();                                      // Asks first while it is installing
+
+    void update(double seconds);
+    void draw(Canvas& canvas, const Buttons& buttons);
+    bool finished() const { return finished_; }
+
+private:
+    enum class Screen { Menu, Install, Options, Progress, Starting };
+    enum class Entry { Play, Install, Options, Quit };
+    enum Slot { kXci, kUpdate, kKeys, kFolder, kSlots };
+    struct Installation;
+    struct Message {
+        std::string title, text;
+        bool question = false;
+        bool yes = false;
+        void (Launcher::*accepted)() = nullptr;
+    };
+    struct Spot {  // Something the mouse can use
+        Rect box;
+        int index = -1;
+        std::optional<Action> action;
+    };
+
+    void select(const Spot& spot);
+    void show_menu(Entry selected);
+    void open_options();
+    void change_option(int direction);
+    bool save_options();
+    void choose_file(Slot slot);
+    void set_slot(Slot slot, const std::filesystem::path& path);
+    void start_installation();
+    void stop_installation();
+    void installation_ended();
+    void play();
+    void watch_game();
+    void tell(std::string title, std::string text) { message_ = {.title = std::move(title), .text = std::move(text)}; }
+
+    bool can_start() const;
+    int rows() const;
+    void draw_menu(Canvas& canvas);
+    void draw_install(Canvas& canvas);
+    void draw_options(Canvas& canvas);
+    void draw_progress(Canvas& canvas);
+    void draw_message(Canvas& canvas);
+    void draw_hints(Canvas& canvas, const Buttons& buttons);
+
+    SDL_Window* window_;
+    std::filesystem::path program_, folder_;  // This program and where it is
+    std::filesystem::path game_;              // Folder of the installed game, empty when there is none
+    bool can_install_;
+
+    Screen screen_ = Screen::Menu;
+    std::vector<Entry> entries_;
+    int selected_ = 0;
+    float turn_ = 0;  // Where the main menu is on its way to `selected_`
+    double seconds_ = 0;
+    std::optional<Message> message_;
+    std::vector<Spot> spots_;
+    bool finished_ = false;
+    bool quit_after_ = false;  // Once the installation has stopped
+
+    std::array<std::filesystem::path, kSlots> slots_;
+    std::array<std::string, kSlots> sizes_;
+    std::unique_ptr<Installation> installation_;
+
+    std::unique_ptr<platform::SettingsFile> settings_;
+    std::vector<platform::Option> options_;
+    u32 monitors_ = 1;
+
+    void* game_process_ = nullptr;
+    unsigned long game_id_ = 0;
+};
+
+}  // namespace b2::launcher

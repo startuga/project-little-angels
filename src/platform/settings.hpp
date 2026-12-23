@@ -58,7 +58,7 @@ public:
     std::filesystem::path resolve(const std::string& written) const;
 
     void set(std::string_view section, std::string_view key, std::string_view value);
-    void save();  // Only writes when something changed or the file is new
+    bool save();  // Only writes when something changed or the file is new. False when it could not.
 
 private:
     std::filesystem::path path_;

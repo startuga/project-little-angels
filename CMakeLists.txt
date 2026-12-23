@@ -101,6 +101,7 @@ if(WIN32)
 endif()
 
 add_library(b2_platform STATIC
+    src/platform/options.cpp
     src/platform/host_input.cpp
     src/platform/host_audio.cpp
     src/platform/settings.cpp
@@ -152,6 +153,46 @@ add_executable(b2_recomp
 )
 target_link_libraries(b2_recomp PRIVATE b2_recomp_lib b2_analysis b2_loader b2_aarch64 b2_common b2_warnings)
 
+# Installer: reads the game from the user's own dumps, translates it and compiles it on their computer
+add_library(b2_install STATIC
+    src/install/source.cpp
+    src/install/game_package.cpp
+    src/install/game_build.cpp
+    src/install/installer.cpp
+)
+target_include_directories(b2_install PUBLIC src)
+target_link_libraries(b2_install PUBLIC b2_recomp_lib b2_loader b2_platform b2_common b2_warnings bcrypt)
+
+# Installs the game and then starts it
+add_executable(b2_launcher WIN32
+    src/tools/b2_launcher/main.cpp
+    src/tools/b2_launcher/launcher.cpp
+    src/tools/b2_launcher/canvas.cpp
+    src/tools/b2_launcher/launcher.rc
+)
+target_link_libraries(b2_launcher PRIVATE b2_install b2_platform b2_common b2_warnings d2d1 d3d11 dxgi dwrite dxguid)
+if(MINGW)
+    target_link_options(b2_launcher PRIVATE -Wl,-Xlink=/pdbaltpath:b2_launcher.pdb)  # Without the folders of who builds it
+endif()
+
+# Builds build/<preset>/b2recomp-setup, the folder to give to other people. It holds nothing of the game.
+if(MINGW)
+    add_library(b2_runner_main OBJECT src/tools/b2_runner/main.cpp)
+    target_link_libraries(b2_runner_main PRIVATE b2_hle b2_runtime b2_loader b2_common b2_warnings)
+    cmake_path(GET CMAKE_CXX_COMPILER PARENT_PATH B2_COMPILER_BIN)
+    cmake_path(GET B2_COMPILER_BIN PARENT_PATH B2_COMPILER_DIR)
+    set(B2_PACKAGE_LIBRARIES b2_hle b2_gfx b2_platform b2_runtime b2_loader b2_common volk SDL3-static)
+    list(TRANSFORM B2_PACKAGE_LIBRARIES REPLACE "(.+)" "$<TARGET_FILE:\\1>" OUTPUT_VARIABLE B2_PACKAGE_FILES)
+    add_custom_target(b2_package
+        COMMAND ${CMAKE_COMMAND} "-DOUT=${CMAKE_BINARY_DIR}/b2recomp-setup" "-DSOURCE=${CMAKE_SOURCE_DIR}"
+                "-DCOMPILER=${B2_COMPILER_DIR}" "-DLAUNCHER=$<TARGET_FILE:b2_launcher>" "-DLIBRARIES=${B2_PACKAGE_FILES}"
+                "-DOBJECTS=$<TARGET_OBJECTS:b2_runner_main>" "-DSTRIP=${CMAKE_STRIP}" "-DSDL=${sdl3_SOURCE_DIR}"
+                "-DVOLK=${volk_SOURCE_DIR}" "-DVULKAN=${vulkan_headers_SOURCE_DIR}" -P "${CMAKE_SOURCE_DIR}/cmake/package.cmake"
+        DEPENDS b2_launcher b2_runner_main ${B2_PACKAGE_LIBRARIES}
+        VERBATIM
+    )
+endif()
+
 # Optional: include generated game code + Phase 2 runner executable
 option(B2_BUILD_GENERATED "Build statically recompiled Bayonetta 2 game code" OFF)
 set(B2_GENERATED_DIR "${CMAKE_SOURCE_DIR}/generated" CACHE PATH "Path to generated C++20 shards")
@@ -194,6 +235,12 @@ add_executable(b2_platform_tests
 )
 target_link_libraries(b2_platform_tests PRIVATE b2_platform b2_common b2_warnings)
 add_test(NAME b2_platform_tests COMMAND b2_platform_tests)
+
+add_executable(b2_install_tests
+    tests/test_install.cpp
+)
+target_link_libraries(b2_install_tests PRIVATE b2_install b2_common b2_warnings)
+add_test(NAME b2_install_tests COMMAND b2_install_tests)
 
 add_executable(b2_fs_tests
     tests/test_hle_fs.cpp

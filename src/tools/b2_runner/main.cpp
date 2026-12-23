@@ -1,10 +1,10 @@
+#include "common/cpu.hpp"
 #include "gfx/nvn_vulkan.hpp"
 #include "hle/hle_fs.hpp"
 #include "hle/hle_registry.hpp"
 #include "platform/host_audio.hpp"
 #include "platform/host_input.hpp"
 #include "platform/settings.hpp"
-#include "recomp_decls.hpp"
 #include "runtime/cpu_context.hpp"
 #include "runtime/dispatch.hpp"
 #include "runtime/image_loader.hpp"
@@ -22,7 +22,6 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#include <intrin.h>
 #include <dbghelp.h>
 #include <timeapi.h>
 #include <tlhelp32.h>
@@ -79,13 +78,12 @@ static LONG WINAPI b2_crash_handler(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-// The game code uses FMA3 instructions (see b2_game_code in the generated CMakeLists.txt)
-static bool cpu_has_fma3() {
-    int regs[4]{};
-    __cpuid(regs, 1);
-    return (regs[2] & (1 << 12)) != 0 && IsProcessorFeaturePresent(PF_AVX_INSTRUCTIONS_AVAILABLE);
-}
 #endif
+
+// In the translated game code. Declared here because the installer brings this file already compiled.
+namespace b2::gen {
+void register_main_functions(b2::rt::u64 image_base);
+}
 
 namespace b2::hle {
 extern std::uint64_t g_nvn_max_frames;
@@ -122,9 +120,7 @@ static void apply_settings(const b2::platform::Settings& s) {
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
-    if (!cpu_has_fma3()) {
-        return fail("This processor does not support FMA3, which the game needs (Intel Core since 2013, AMD since 2012).");
-    }
+    if (!b2::cpu_has_fma3()) return fail(b2::kNeedsFma3);
 #endif
     auto& gfx_cfg = b2::gfx::nvn_config();
     auto& in_cfg = b2::platform::input_config();
