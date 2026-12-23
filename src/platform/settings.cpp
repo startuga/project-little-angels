@@ -85,6 +85,12 @@ bool parse_size(std::string_view s, u32& w, u32& h) {
     return true;
 }
 
+bool parse_times(std::string_view s, u32& times) {  // "4x", or "original" for 1
+    if (same_text(s, "original")) s = "1x";
+    if (s.empty() || (s.back() != 'x' && s.back() != 'X')) return false;
+    return parse_number<u32>(s.substr(0, s.size() - 1), 1, 1000, times);
+}
+
 // False when the value makes no sense; `known` tells whether the setting exists.
 bool apply_setting(Settings& s, std::string_view section, std::string_view key, std::string_view value, bool& known) {
     const auto is = [&](std::string_view sec, std::string_view k) { return same_text(section, sec) && same_text(key, k); };
@@ -113,10 +119,16 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         return true;
     }
     if (is("video", "shadow_resolution")) {
-        if (same_text(value, "original")) value = "1x";
-        if (value.empty() || (value.back() != 'x' && value.back() != 'X')) return false;
-        value.remove_suffix(1);
-        return parse_number<u32>(value, 1, kMaxShadowScale, s.shadow_scale);
+        u32 times = 0;
+        if (!parse_times(value, times) || times > kMaxShadowScale) return false;
+        s.shadow_scale = times;
+        return true;
+    }
+    if (is("video", "anisotropic_filtering")) {
+        u32 times = 0;
+        if (!parse_times(value, times) || std::ranges::find(kAnisotropies, times) == std::end(kAnisotropies)) return false;
+        s.anisotropy = times;
+        return true;
     }
     if (is("video", "monitor")) return parse_number<u32>(value, 1, 16, s.monitor);
     if (is("video", "vsync")) return parse_switch(value, s.vsync);
@@ -168,6 +180,9 @@ internal_resolution = original
 ; Detail of the shadows: original, 2x, 3x, 4x, 5x, 6x, 7x or 8x. From 2x on, thin shadows far away flicker less.
 ; 8x takes 512 MB of the memory of the graphics card. If something looks wrong, go back to original.
 shadow_resolution = original
+; Anisotropic filtering, which keeps floors and walls sharp when seen from the side: original, 2x, 4x, 8x or 16x.
+; If something looks wrong, go back to original.
+anisotropic_filtering = original
 ; 1 is the main monitor
 monitor = 1
 ; off lowers the delay a little, but the picture may tear

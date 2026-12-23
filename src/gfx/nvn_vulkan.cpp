@@ -440,7 +440,12 @@ struct NvnSamplerBuilder {
 
 struct NvnSampler {
     VkSampler sampler = VK_NULL_HANDLE;
+    VkSampler sharp = VK_NULL_HANDLE;  // See NvnVulkanEngine::sharp_handle
+    u32 sharp_slot = 0;
 };
+
+// The first of the sampler IDs that the game leaves free: its pool ends here
+constexpr u32 kFirstSharpSampler = 3328;
 
 struct NvnProgramStage {
     MaxwellStage stage = MaxwellStage::Unknown;
@@ -704,6 +709,32 @@ struct NvnVulkanEngine {
     std::array<u32, kMaxBindlessTextures> bound_tex_binding{};
     std::array<VkSampler, kMaxBindlessSamplers> bound_smp_slots{};
     static u32 handle_tex_slot(u64 handle) { return static_cast<u32>(handle) & (kMaxBindlessTextures - 1u); }
+    static u32 handle_smp_slot(u64 handle) { return (static_cast<u32>(handle) >> 20) & (kMaxBindlessSamplers - 1u); }
+    float anisotropy = 1.0f;
+    u32 next_sharp_slot = kFirstSharpSampler;
+    std::array<u32, kMaxBindlessSamplers> sharp_slots{};  // For each sampler ID, the one with more anisotropic filtering or 0
+
+    // The game uses the same samplers for the textures of the world, the shadows and the effects of the whole screen. Only the
+    // first ones get more anisotropic filtering, because the others would change.
+    u64 sharp_handle(u64 handle) const {
+        const u32 slot = sharp_slots[handle_smp_slot(handle)];
+        if (slot == 0) return handle;
+        const NvnTexture* t = bound_tex_slots[handle_tex_slot(handle)];
+        if (!t || !t->has_packaged || t->levels < 2 || t->is_depth) return handle;
+        return (handle & ~(u64{kMaxBindlessSamplers - 1u} << 20)) | (u64{slot} << 20);
+    }
+
+    void write_sampler_slot(u32 slot, VkSampler sampler) {
+        const VkDescriptorImageInfo ii{sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+        auto w = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        w.dstSet = bindless_set;
+        w.dstBinding = 1;
+        w.dstArrayElement = slot;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        w.pImageInfo = &ii;
+        vkUpdateDescriptorSets(vk.device(), 1, &w, 0, nullptr);
+    }
 
     // Resource registries
     std::unordered_map<u64, NvnMemPoolBuilder> pool_builders;
@@ -819,6 +850,10 @@ struct NvnVulkanEngine {
             const u32 times = std::clamp(tallest / kShadowHeight, 1u, cfg.shadow_scale);
             shadow_scale.height = kGameHeight * times;
             std::fprintf(stderr, "[b2_gfx] Shadow resolution: %ux%s\n", times, times < cfg.shadow_scale ? ", the most this graphics card can do" : "");
+        }
+        if (cfg.anisotropy > 1) {
+            if (vk.features().samplerAnisotropy) anisotropy = std::min(static_cast<float>(cfg.anisotropy), vk.limits().maxSamplerAnisotropy);
+            std::fprintf(stderr, "[b2_gfx] Anisotropic filtering: %.0fx%s\n", anisotropy, anisotropy < static_cast<float>(cfg.anisotropy) ? ", the most this graphics card can do" : "");
         }
 
         VkDevice dev = vk.device();
@@ -1163,6 +1198,7 @@ struct NvnVulkanEngine {
         dirty_tex_queue.clear();
         for (auto& [_, s] : samplers) {
             if (s.sampler != VK_NULL_HANDLE) vkDestroySampler(dev, s.sampler, nullptr);
+            if (s.sharp != VK_NULL_HANDLE) vkDestroySampler(dev, s.sharp, nullptr);
         }
         samplers.clear();
         for (auto& [_, p] : pools) {
@@ -2650,7 +2686,9 @@ struct NvnVulkanEngine {
                         if (sb.tex_dirty || sb.cached_c2_off == 0) {
                             ring_off = ring_alloc(512ULL, 256ULL);
                             std::memset(ring_mapped + ring_off, 0, 512u);
-                            std::memcpy(ring_mapped + ring_off + 0x20u, sb.tex_handles.data(), 32u * 8u);
+                            std::array<u64, 32> handles = sb.tex_handles;
+                            for (u64& h : handles) h = sharp_handle(h);
+                            std::memcpy(ring_mapped + ring_off + 0x20u, handles.data(), sizeof handles);
                             sb.cached_c2_off = ring_off;
                             sb.tex_dirty = false;
                         } else {
@@ -3965,9 +4003,18 @@ void nvn_smp_init(CpuContext& ctx) {
     sci.maxLod = b.max_lod;
     sci.borderColor = (b.border[0] > 0.5f) ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
 
-    VkSampler s = VK_NULL_HANDLE;
-    vkCreateSampler(g_eng.vk.device(), &sci, nullptr, &s);
-    g_eng.samplers[smp_va] = {s};
+    NvnSampler s;
+    vkCreateSampler(g_eng.vk.device(), &sci, nullptr, &s.sampler);
+    const bool smooth = sci.magFilter == VK_FILTER_LINEAR && (b.min_filter == 3 || b.min_filter == 5);  // Also between mipmaps
+    if (smooth && !sci.compareEnable && g_eng.anisotropy > sci.maxAnisotropy && g_eng.next_sharp_slot < kMaxBindlessSamplers) {
+        sci.anisotropyEnable = VK_TRUE;
+        sci.maxAnisotropy = g_eng.anisotropy;
+        if (vkCreateSampler(g_eng.vk.device(), &sci, nullptr, &s.sharp) == VK_SUCCESS) {
+            s.sharp_slot = g_eng.next_sharp_slot++;
+            g_eng.write_sampler_slot(s.sharp_slot, s.sharp);
+        }
+    }
+    g_eng.samplers[smp_va] = s;
     ctx.x[0] = 1;
 }
 
@@ -4036,16 +4083,8 @@ void nvn_smp_pool_register(CpuContext& ctx) {
     auto it = g_eng.samplers.find(smp_va);
     if (it == g_eng.samplers.end() || it->second.sampler == VK_NULL_HANDLE) return;
     g_eng.bound_smp_slots[slot] = it->second.sampler;
-
-    VkDescriptorImageInfo ii{it->second.sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-    auto w = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-    w.dstSet = g_eng.bindless_set;
-    w.dstBinding = 1;
-    w.dstArrayElement = slot;
-    w.descriptorCount = 1;
-    w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-    w.pImageInfo = &ii;
-    vkUpdateDescriptorSets(g_eng.vk.device(), 1, &w, 0, nullptr);
+    g_eng.sharp_slots[slot] = it->second.sharp_slot;
+    g_eng.write_sampler_slot(slot, it->second.sampler);
 }
 
 // ---- Program ----

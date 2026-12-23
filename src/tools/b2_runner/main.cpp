@@ -109,6 +109,7 @@ static void apply_settings(const b2::platform::Settings& s) {
     gfx.fullscreen_height = s.fullscreen_height;
     gfx.internal_height = s.internal_height;
     gfx.shadow_scale = s.shadow_scale;
+    gfx.anisotropy = s.anisotropy;
     gfx.monitor = s.monitor;
     gfx.vsync = s.vsync;
     auto& audio = b2::platform::audio_config();
