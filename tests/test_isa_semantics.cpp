@@ -345,6 +345,8 @@ void test_game_patches() {
            lift_one(0xbd405e60u, 0xe47f08).find("picture_shape") != std::string::npos, "The shape of the picture too");
     const std::string mark = lift_one(0x97f5f931u, 0xb9f224);  // BL
     expect(mark.find("91d6e8") < mark.find("picture_to_interface"), "A mark is moved after the call that finds its place");
+    expect(lift_one(0xa9437bfdu, 0x907cdc).find("keep_in_picture(ctx.x[19])") != std::string::npos &&
+           lift_one(0x6d4223e9u, 0xe597bc).find("keep_in_picture(ctx.x[19])") != std::string::npos, "The two kinds of effects");
     expect(lift_one(0xbd02a260u, 0x962798).find("object_reach") != std::string::npos &&
            lift_one(0xbd429e61u, 0x9627b4).find("object_reach") != std::string::npos, "The two limits of the objects");
     const std::string zones = lift_one(0x29432ac8u, 0x988344);  // LDP w8, w10
@@ -529,6 +531,76 @@ void test_field_of_view() {
     mem_release_arena();
 }
 
+// An effect that moves with the camera has the same place and size in the picture with any field of view and shape
+void test_effects_in_picture() {
+    expect(mem_reserve_arena(0x2000000) && mem_commit_range(0x1866000, 0xb000), "Memory for the variables of the game");
+    const u64 old_base = std::exchange(g_image_base, 0);
+    constexpr u64 kFlags = 0x1870000, kCamera = 0x1870100, kEffect = 0x1870400, kClass = 0x1870900, kObject = 0x1870a00, kOther = 0x1870b00;
+    constexpr u64 kEntry = 0x1870c00, kEffects = 0x186e000;
+    constexpr float kAngle = 50.0f * 3.14159265f / 180.0f;
+    mem_write<u64>(0x18668e0, kFlags);
+    mem_write<u64>(0x18668f0, kCamera);
+    mem_write<float>(kCamera + 0x94, kAngle);
+    mem_write<u64>(kEffects + 0x1ec8, kEntry);
+    mem_write<u64>(kEntry + 0x30, kObject);
+    mem_write<u64>(kEffect, kClass);
+    mem_write<u64>(kEffect + 0x38, kEffects);
+    // The camera is at 10, 20, 30 and looks towards -x: its right is -z
+    const float matrix[12] = {0, 0, 1, 10, 0, 1, 0, 20, -1, 0, 0, 30};
+    for (u64 i = 0; i < 12; ++i) {
+        mem_write<float>(kObject + 0x10 + 4 * i, matrix[i]);
+        mem_write<float>(kOther + 0x10 + 4 * i, matrix[i]);
+    }
+
+    struct Seen {
+        float right, up, away, width, height, depth, radius;
+    };
+    const auto keep = [](const Seen& e, u64 object = kObject, u64 update = 0xe6358c) {
+        mem_write<u64>(kEffect + 0x60, object);
+        mem_write<u64>(kClass + 0x18, update);
+        const float values[7] = {10 - e.away, 20 + e.up, 30 - e.right, e.width, e.height, e.depth, e.radius};
+        const u64 at[7] = {0x1c0, 0x1c4, 0x1c8, 0x220, 0x224, 0x228, 0x14c};
+        float now[7];
+        for (int i = 0; i < 7; ++i) mem_write<float>(kEffect + at[i], values[i]);
+        keep_in_picture(kEffect);
+        bool same = true;
+        for (int i = 0; i < 7; ++i) same &= (now[i] = mem_read<float>(kEffect + at[i])) == values[i];
+        return std::pair{Seen{30 - now[2], now[1] - 20, 10 - now[0], now[3], now[4], now[5], now[6]}, same};
+    };
+    const auto is = [](const Seen& a, const Seen& b) {
+        const auto near = [](float x, float y) { return std::fabs(x - y) < 1e-4f; };
+        return near(a.right, b.right) && near(a.up, b.up) && near(a.away, b.away) && near(a.width, b.width) && near(a.height, b.height) &&
+               near(a.depth, b.depth) && near(a.radius, b.radius);
+    };
+    const Seen sheet{0, 0, 0.2f, 0.3328f, 0.1872f, 1, 0.2f};  // The colour of the water: the whole picture
+    const Seen drop{0.1f, -0.05f, 0.5f, 0.06f, 0.04f, 0.02f, 0.05f};
+
+    camera_angle(kCamera, kAngle);
+    expect(keep(sheet).second && keep(drop).second, "Original: nothing changes, bit by bit");
+
+    g_game_options.wider = 1.3125f;
+    expect(is(keep(sheet).first, {0, 0, 0.2f, 0.3328f * 1.3125f, 0.1872f, 1, 0.2f * 1.3125f}), "The whole of a wider picture");
+    expect(is(keep(drop).first, drop), "In a wider picture a drop keeps its shape");
+
+    g_game_options.field_of_view = 65.0f;
+    mem_write<float>(kCamera + 0x170, 100.0f);  // A cut
+    camera_angle(kCamera, kAngle);
+    const float k = std::tan(65.0f / 50.0f * kAngle / 2) / std::tan(kAngle / 2);
+    expect(is(keep(sheet).first, {0, 0, 0.2f, 0.3328f * k * 1.3125f, 0.1872f * k, k, 0.2f * k * 1.3125f}), "With a larger field of view too");
+    g_game_options.wider = 1.0f;
+    expect(is(keep(sheet).first, {0, 0, 0.2f, 0.3328f * k, 0.1872f * k, k, 0.2f * k}), "And in the original shape");
+    expect(is(keep(drop).first, {0.1f * k, -0.05f * k, 0.5f, 0.06f * k, 0.04f * k, 0.02f * k, 0.05f * k}), "A drop goes to its place at the same distance");
+    expect(keep(sheet, kOther).second && keep(sheet, 0).second, "Effects of other objects, or of none, are part of the world");
+    expect(keep(sheet, kObject, 0xe97f0c).second, "What makes other effects does not change twice");
+    mem_write<u64>(kEffects + 0x1ec8, 0);
+    expect(keep(sheet).second, "Before there is a camera");
+
+    g_game_options = {};
+    camera_angle(kCamera, kAngle);
+    g_image_base = old_base;
+    mem_release_arena();
+}
+
 void test_lifter_smoke() {
     b2::NsoModule nso{};
     nso.header.text = {0, 0, 16};
@@ -674,6 +746,7 @@ int main() {
     test_game_patches();
     test_distances();
     test_field_of_view();
+    test_effects_in_picture();
     test_wider_picture();
     test_scenes_at_60();
     test_hle_rand_range();

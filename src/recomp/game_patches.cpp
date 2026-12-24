@@ -13,7 +13,7 @@ namespace {
 // "a scene is running". Many functions test that flag for other reasons, so it stays, and only those that take it as a
 // pace are changed. The scene library itself knows both paces.
 //
-// Field of view. What chooses the detail of the objects and the size of the effects keeps the original angle.
+// Field of view. What chooses the detail of the objects and limits the size of the effects keeps the original angle.
 //
 // Wider pictures. The game keeps working with 1280x720 pixels, which the graphics make wider.
 //
@@ -23,6 +23,8 @@ constexpr GamePatch kPatches[] = {
     {0x7b47d0, 0x11000500, false, "ctx.x[0] = scene_base_step(u32(ctx.x[0]));"},
     // A mark of the interface that follows something of the world, after asking where it is on the screen
     {0x7d6e88, 0x94051a18, false, "picture_to_interface(ctx.x[19]);"},
+    // An effect that bends what is behind it, such as water on the lens, when its place and its size are known
+    {0x907cdc, 0xa9437bfd, false, "keep_in_picture(ctx.x[19]);"},
     // How much of the height of the picture an object fills, in percent. The game compares it with the limits of the object to
     // choose among up to four models, from the most to the least detailed.
     {0x962798, 0xbd02a260, false, "ctx.v[0].set_scalar_zero<float>(object_reach(ctx.v[0].f32_at(0)));"},
@@ -66,6 +68,8 @@ constexpr GamePatch kPatches[] = {
     // How large a light should look, to know how much of it is hidden
     {0xe47ef0, 0xbd405a60, false, "ctx.v[0].set_scalar_zero<float>(seen_angle(ctx.v[0].f32_at(0)));"},
     {0xe47f08, 0xbd405e60, false, "ctx.v[0].set_scalar_zero<float>(picture_shape(ctx.v[0].f32_at(0)));"},
+    // The same for the rest of the effects
+    {0xe597bc, 0x6d4223e9, false, "keep_in_picture(ctx.x[19]);"},
     // Blur in the distance: the first picture of a shot must not be mixed with the one before it
     {0xeb1118, 0x1e201000, false, "ctx.v[0].set_scalar_zero<float>(scene_step(ctx.v[0].f32_at(0)));"},
 };

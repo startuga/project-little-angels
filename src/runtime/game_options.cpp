@@ -17,6 +17,7 @@ namespace {
 // Where the game 1.2.0 keeps the addresses of these variables
 constexpr u64 kFlags = 0x18668e0;  // u64. Bit 37: a scene or a movie is running
 constexpr u64 kCamera = 0x18668f0;  // The main one: its place is a vector at 0x170, what it looks at another at 0x180
+constexpr u64 kAngle = 0x94;  // In a camera: from top to bottom, in radians
 constexpr u64 kMovie = 0x18694b0;  // u32. Not 0: it is a movie
 constexpr u64 kClock = 0x1867708;  // The step of the game is a float at 0xc8. At 0xdc, sixtieths in a second; at 0xe0, seconds since the last step
 
@@ -24,6 +25,16 @@ u64 variable(u64 pointer) { return mem_read<u64>(g_image_base + pointer); }
 
 // In the flags: scripted shot without control of the character, scene, main menus, end of a chapter and loading screen
 constexpr u64 kNotPlaying = u64{1} << 24 | u64{1} << 37 | u64{1} << 58 | u64{1} << 59 | u64{1} << 60;
+
+// In an effect
+constexpr u64 kUpdate = 0x18;  // In the table of its class: the function that moves it
+constexpr u64 kEffects = 0x38;  // What keeps all of them. There, at 0x1ec8, is the entry of the object that is always where the camera is.
+constexpr u64 kAttached = 0x60;  // The object it moves with, or 0. From 0x10 it has its matrix: three rows, with the place at the end.
+constexpr u64 kRadius = 0x14c;  // To know whether it is in sight
+constexpr u64 kEffectPlace = 0x1c0, kEffectSize = 0x220;  // In the world, and metres of width, height and depth
+constexpr u64 kEmitterUpdate = 0xe97f0c;
+
+constexpr float kScreen = 16.0f / 9.0f;
 
 std::atomic<float> g_wider = 1.0f;  // How many times more is seen now. Only the main camera changes it; several threads read it.
 
@@ -124,7 +135,6 @@ float seen_angle(float original) {
 }
 
 float picture_shape(float original) {
-    constexpr float kScreen = 16.0f / 9.0f;
     return std::abs(original - kScreen) < 0.001f ? original * g_game_options.wider : original;
 }
 
@@ -132,6 +142,32 @@ void picture_to_interface(u64 point) {
     constexpr float kMiddle = 640.0f;
     if (g_game_options.wider == 1.0f || mem_read<float>(point + 12) <= 0) return;  // Behind the camera there is no place
     mem_write<float>(point, kMiddle + (mem_read<float>(point) - kMiddle) * g_game_options.wider);
+}
+
+void keep_in_picture(u64 effect) {
+    const float wider = g_wider.load(std::memory_order_relaxed);
+    if (wider == 1.0f && g_game_options.wider == 1.0f) return;
+    const u64 object = mem_read<u64>(effect + kAttached), entry = mem_read<u64>(mem_read<u64>(effect + kEffects) + 0x1ec8);
+    if (object == 0 || entry == 0 || mem_read<u64>(entry + 0x30) != object) return;
+    // The size of an emitter is for the effects that come out of it, and those that move with the camera come here too
+    if (mem_read<u64>(mem_read<u64>(effect) + kUpdate) == g_image_base + kEmitterUpdate) return;
+
+    float matrix[3][4], place[3], seen[3] = {};  // Seen from the camera: to the right, up and back
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 4; ++j) matrix[i][j] = mem_read<float>(object + 0x10 + 16 * i + 4 * j);
+        place[i] = mem_read<float>(effect + kEffectPlace + 4 * i);
+        for (int j = 0; j < 3; ++j) seen[j] += matrix[i][j] * (place[i] - matrix[i][3]);
+    }
+    // What went from side to side still does in a wider picture. The rest keeps its shape and stays in the 16:9 middle.
+    const float half_height = std::tan(mem_read<float>(variable(kCamera) + kAngle) / 2.0f) * std::abs(seen[2]);
+    const bool whole = mem_read<float>(effect + kEffectSize) > 0.9f * 2.0f * half_height * kScreen;
+    const float more[3] = {whole ? wider * g_game_options.wider : wider, wider, wider};
+    for (int i = 0; i < 3; ++i) {
+        const float moved = matrix[i][0] * seen[0] * (more[0] - 1.0f) + matrix[i][1] * seen[1] * (more[1] - 1.0f);
+        mem_write<float>(effect + kEffectPlace + 4 * i, place[i] + moved);
+        mem_write<float>(effect + kEffectSize + 4 * i, mem_read<float>(effect + kEffectSize + 4 * i) * more[i]);
+    }
+    mem_write<float>(effect + kRadius, mem_read<float>(effect + kRadius) * more[0]);
 }
 
 float shadow_reach(u64 shadows, int zone) { return mem_read<float>(shadows + kShadowEnds + 4 * zone) * shadow_growth(shadows, zone); }

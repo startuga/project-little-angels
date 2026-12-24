@@ -29,6 +29,9 @@ float seen_angle(float original);  // For what has to agree with the main camera
 
 float picture_shape(float original);  // Width divided by height. Only that of the screen changes, not that of a round light.
 void picture_to_interface(u64 point);  // From pixels of the picture to those of the interface, which is in its 16:9 middle
+// An effect that moves with the camera, such as the colour of the water, was made for the original picture. It gets the same
+// place and size in the picture as before.
+void keep_in_picture(u64 effect);
 
 // An object that looks that many times larger, or a limit that many times farther, keeps its detail that many times farther
 inline float object_reach(float original) { return original * g_game_options.object_distance; }
