@@ -47,6 +47,8 @@ constexpr GamePatch kPatches[] = {
     {0x988f50, 0xb9001e8a, false, "shadow_edges(ctx.x[24], ctx.x[20] + 0x14ULL);"},
     // The main loop: how long to show each picture and how far to move the game
     {0x99146c, 0xb7280168, true, "if (((ctx.x[8] >> 37) & 1ULL) != 0 && !scenes_at_60()) goto L_991498;"},
+    // After it measures how long the last step took, unless it wants a fixed one
+    {0x9914c0, 0xaa1403e0, false, "if (u32(ctx.x[28]) != 0) keep_scene_time();"},
     // What is done only in the first picture of a shot
     {0xb54f24, 0x1e201001, false, "ctx.v[1].set_scalar_zero<float>(scene_step(ctx.v[1].f32_at(0)));"},
     // Slow motion until a button is pressed: it counts two sixtieths a picture, except in a kind of scene that is at 60

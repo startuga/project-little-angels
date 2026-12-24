@@ -149,6 +149,14 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         s.anisotropy = times;
         return true;
     }
+    if (is("video", "frame_rate")) {
+        u32 rate = kFrameRates[0];
+        if (same_text(value, "unlimited")) rate = *std::rbegin(kFrameRates);
+        else if (!same_text(value, "original") && !parse_number<u32>(value, 1, 1000, rate)) return false;
+        if (std::ranges::find(kFrameRates, rate) == std::end(kFrameRates)) return false;
+        s.frame_rate = rate;
+        return true;
+    }
     if (is("video", "cutscene_fps")) {
         const bool original = value == "30" || same_text(value, "original");
         if (!original && value != "60") return false;
@@ -228,6 +236,12 @@ object_distance = original
 ; Anisotropic filtering, which keeps floors and walls sharp when seen from the side: original, 2x, 4x, 8x or 16x.
 ; If something looks wrong, go back to original.
 anisotropic_filtering = original
+; Pictures per second on the screen: original (60), 90, 120, 144, 165, 240, 360 or unlimited. The game keeps its 60 steps
+; per second and with them its speed. The pictures between two steps show everything on its way from one to the other, so
+; the screen is up to one step behind. Interface, sparks and smoke stay at 60, and cutscenes only get more with
+; cutscene_fps = 60. With vsync on there are never more than the monitor can show. If something looks wrong, go back to
+; original.
+frame_rate = original
 ; Pictures per second of the cutscenes: original (30) or 60. The few that are recorded movies stay at 30.
 ; If something looks wrong, go back to original.
 cutscene_fps = original

@@ -23,6 +23,7 @@ inline constexpr u32 kShadowSize = 1024, kMaxShadowScale = 8;  // From the origi
 inline constexpr u32 kMaxShadowDistance = 4;                    // Times the original
 inline constexpr u32 kObjectDistances[] = {1, 2, 4, 8, 1000};  // Times the original. The last one, "max", is as good as no limit.
 inline constexpr u32 kAnisotropies[] = {1, 2, 4, 8, 16};
+inline constexpr u32 kFrameRates[] = {60, 90, 120, 144, 165, 240, 360, 0};  // The last one is as many as the graphics card can draw
 inline constexpr u32 kFieldsOfView[] = {50, 55, 60, 65, 70};  // Degrees from top to bottom
 
 // What the user can change in the settings file. The defaults keep the game as it is on the console.
@@ -43,6 +44,7 @@ struct Settings {
     u32 shadow_distance = 1;
     u32 object_distance = kObjectDistances[0];
     u32 anisotropy = kAnisotropies[0];
+    u32 frame_rate = kFrameRates[0];
     bool cutscenes_60fps = false;  // The original draws them at 30
     u32 field_of_view = kFieldsOfView[0];
     u32 monitor = 1;  // 1 = main monitor

@@ -386,6 +386,36 @@ void test_scenes_at_60() {
     expect(state(true, true, false) && scene_base_step(2) == 1 && scene_step(2.0f) == 1.0f, "Scenes at 60");
     mem_write<float>(kClock + 0xc8, 2.0f);
     expect(scene_base_step(2) == 2 && scene_step(2.0f) == 2.0f, "A computer that only reaches 30 gets the original steps");
+
+    // Moves the scene for each time in sixtieths, and returns how far it went
+    const auto moved = [](std::initializer_list<float> times, int repeat = 1) {
+        double sum = 0;
+        for (int i = 0; i < repeat; ++i) {
+            for (const float t : times) {
+                mem_write<float>(kClock + 0xc8, 7.0f);
+                mem_write<float>(kClock + 0xe0, t / 60.0f);
+                keep_scene_time();
+                sum += mem_read<float>(kClock + 0xc8);
+            }
+        }
+        return sum;
+    };
+    const auto near = [](double a, double b) { return std::abs(a - b) < 0.01; };
+    mem_write<float>(kClock + 0xdc, 60.0f);
+    state(false, true, false);
+    expect(moved({1.2f}) == 7.0, "Original: the step stays as the game measured it");
+    state(true, false, false);
+    expect(moved({1.2f}) == 7.0, "The same outside of the scenes");
+    state(true, true, false);
+    expect(moved({40.0f}) == 7.0, "And in the first step of a scene, which counts what was before it");
+    expect(near(moved({1.1f}), 1.1) && near(moved({0.9f}), 1.0) && near(moved({1.1f, 0.9f}, 5000), 10000.0), "Early and late steps together last what they took");
+    expect(near(moved({4.0f / 3.0f}, 300), 400.0 - 0.1), "At 45 pictures the scene keeps its speed");
+    expect(near(moved({6.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f}), 11.0), "It makes up for a late picture");
+    expect(near(moved({60.0f}), 2.0) && near(moved({1.0f}, 100), 115.0), "But not for a long stop");
+    moved({0.1f}, 1000);
+    expect(near(moved({2.0f}, 100), 197.0), "Nor does it wait for long when it is ahead");
+    state(true, false, false);
+    moved({1.0f});
     g_game_options = {};
     g_image_base = old_base;
     mem_release_arena();

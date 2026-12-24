@@ -117,6 +117,8 @@ add_library(b2_gfx STATIC
     src/gfx/astc_decoder.cpp
     src/gfx/maxwell_shader.cpp
     src/gfx/nvn_vulkan.cpp
+    src/gfx/picture_motion.cpp
+    src/gfx/picture_presenter.cpp
     src/gfx/shader_parts.cpp
     src/gfx/image_memory.cpp
     src/gfx/texture_convert.cpp

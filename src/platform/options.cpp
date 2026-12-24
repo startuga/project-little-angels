@@ -100,6 +100,12 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     for (const u32 v : kAnisotropies) filters.push_back({as_times(v), v == 1 ? "Original" : as_times(v)});
     add("video", "anisotropic_filtering", "Anisotropic Filtering", "Keeps floors and walls sharp in the distance. If something looks wrong, go back to Original.",
         std::move(filters), as_times(s.anisotropy));
+    const auto as_rate = [](u32 v) { return v == kFrameRates[0] ? std::string("original") : v == 0 ? std::string("unlimited") : std::to_string(v); };
+    std::vector<Choice> rates;
+    for (const u32 v : kFrameRates) rates.push_back({as_rate(v), std::to_string(v) + " fps"});
+    rates.front().label = "Original (60 fps)";
+    rates.back().label = "Unlimited";
+    add("video", "frame_rate", "Frame Rate", "Smoother movement while playing. If something looks wrong, go back to Original.", std::move(rates), as_rate(s.frame_rate));
     add("video", "cutscene_fps", "Cutscenes", "Smoother cutscenes, except recorded movies. If something looks wrong, go back to Original.",
         {{"original", "Original (30 fps)"}, {"60", "60 fps"}}, s.cutscenes_60fps ? "60" : "original");
     std::vector<Choice> views;

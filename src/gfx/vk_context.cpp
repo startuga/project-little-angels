@@ -397,7 +397,7 @@ bool VkContext::create_swapchain(u32 w, u32 h, std::string& err) {
         if (pm_cnt > 0) vkGetPhysicalDeviceSurfacePresentModesKHR(phys_dev_, surface_, &pm_cnt, pms.data());
         const auto has = [&](VkPresentModeKHR pm) { return std::find(pms.begin(), pms.end(), pm) != pms.end(); };
         if (!cfg_.vsync && has(VK_PRESENT_MODE_IMMEDIATE_KHR)) chosen_present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-        else if (has(VK_PRESENT_MODE_MAILBOX_KHR)) chosen_present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+        else if (!shows_every_picture() && has(VK_PRESENT_MODE_MAILBOX_KHR)) chosen_present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
     }
 
     auto sci = vk_init<VkSwapchainCreateInfoKHR>(VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
@@ -426,6 +426,9 @@ bool VkContext::create_swapchain(u32 w, u32 h, std::string& err) {
         return false;
     }
 
+    ++swapchain_serial_;
+    read_refresh_rate();
+
     u32 real_cnt = 0;
     vkGetSwapchainImagesKHR(device_, swapchain_, &real_cnt, nullptr);
     swapchain_images_.resize(real_cnt);
@@ -444,6 +447,11 @@ bool VkContext::create_swapchain(u32 w, u32 h, std::string& err) {
         }
     }
     return true;
+}
+
+void VkContext::read_refresh_rate() {
+    const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_));
+    refresh_rate_ = mode ? mode->refresh_rate : 0.0f;
 }
 
 void VkContext::destroy_swapchain() {
@@ -469,7 +477,8 @@ bool VkContext::ensure_swapchain() {
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window_, &w, &h);
 
-    vkDeviceWaitIdle(device_);
+    std::lock_guard lk(swapchain_mtx_);
+    wait_idle();
     destroy_swapchain();
     std::string err;
     if (!create_swapchain(static_cast<u32>(std::max(w, 1)), static_cast<u32>(std::max(h, 1)), err)) {
@@ -490,8 +499,11 @@ bool VkContext::confirm_close() {
         // In this mode the game minimizes when another window takes the focus, and the question would go with it
         set_window_mode(b2::platform::WindowMode::Borderless);
         // Nothing can be seen over the exclusive screen, which lasts until the swapchain goes. The next frame makes another.
-        vkDeviceWaitIdle(device_);
-        destroy_swapchain();
+        {
+            std::lock_guard lk(swapchain_mtx_);
+            wait_idle();
+            destroy_swapchain();
+        }
         paint_black(window_);  // Or what is behind the game shows through
     }
     constexpr int kQuit = 1;
@@ -523,6 +535,7 @@ bool VkContext::poll_events() {
         }
         if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && confirm_close()) return false;
         if (ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) swapchain_stale_ = true;
+        if (ev.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) read_refresh_rate();
         if (ev.type == SDL_EVENT_WINDOW_RESIZED && window_mode_ == b2::platform::WindowMode::Fullscreen) {
             // Coming back to another resolution can change the display scale, and Windows then resizes the window as well
             int w = 0, h = 0;
@@ -605,6 +618,38 @@ bool VkContext::import_host_buffer(void* ptr, VkDeviceSize size, VkBufferUsageFl
     return false;
 }
 
+void transition_raw(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, u32 levels, u32 layers, VkImageLayout old_l, VkImageLayout new_l) {
+    if (old_l == new_l) return;
+    auto b = vk_init<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+    b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    b.dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+    b.oldLayout = old_l;
+    b.newLayout = new_l;
+    b.image = img;
+    b.subresourceRange = {aspect, 0, levels, 0, layers};
+    auto dep = vk_init<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+VkResult VkContext::submit(u32 count, const VkSubmitInfo* infos, VkFence fence) {
+    std::lock_guard lk(queue_mtx_);
+    return vkQueueSubmit(gfx_queue_, count, infos, fence);
+}
+
+VkResult VkContext::present(const VkPresentInfoKHR& info) {
+    std::lock_guard lk(queue_mtx_);
+    return vkQueuePresentKHR(gfx_queue_, &info);
+}
+
+void VkContext::wait_idle() {
+    std::lock_guard lk(queue_mtx_);
+    vkDeviceWaitIdle(device_);
+}
+
 VkCommandBuffer VkContext::begin_immediate() {
     auto ai = vk_init<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
     ai.commandPool = cmd_pool_;
@@ -623,8 +668,8 @@ void VkContext::end_immediate(VkCommandBuffer cmd) {
     auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    vkQueueSubmit(gfx_queue_, 1, &si, VK_NULL_HANDLE);
-    vkQueueWaitIdle(gfx_queue_);
+    submit(1, &si, VK_NULL_HANDLE);
+    wait_idle();
     vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
 }
 

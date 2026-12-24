@@ -4,6 +4,7 @@
 #include "gfx/image_memory.hpp"
 #include "gfx/maxwell_shader.hpp"
 #include "gfx/nvn_types.hpp"
+#include "gfx/picture_presenter.hpp"
 #include "gfx/picture_scale.hpp"
 #include "gfx/shader_parts.hpp"
 #include "gfx/tegra_swizzle.hpp"
@@ -348,6 +349,7 @@ struct VkImageBacking {
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     PictureScale scale;  // Every size elsewhere is the one of the game
     bool is_gpu_written = false;
+    u64 used_in = 0;  // The last picture with this image in `layouts_before`
     ~VkImageBacking() {
         if (dev != VK_NULL_HANDLE) {
             if (image != VK_NULL_HANDLE) vkDestroyImage(dev, image, nullptr);
@@ -610,7 +612,7 @@ struct NvnVulkanEngine {
     VkContext vk;
     ImageMemory image_memory;  // Outlives the textures
     PictureScale screen_scale, shadow_scale;
-    std::vector<std::unique_ptr<VkImageBacking>> half_pictures;  // See halve_picture
+    std::vector<std::unique_ptr<VkImageBacking>> half_pictures;  // See shown_picture
     bool initialized = false;
     bool window_origin_upper_left = false;  // NVN default 0 = LOWER_LEFT
     bool depth_zero_to_one = false;         // NVN default 0 = NEAR_MINUS_ONE_TO_ONE
@@ -634,9 +636,9 @@ struct NvnVulkanEngine {
     VkImageView dummy_3d_view = VK_NULL_HANDLE;
     VkSampler dummy_sampler = VK_NULL_HANDLE;
 
-    // Per-frame dynamic ring buffer (256 MiB total: two 128 MiB slices for 2 frames-in-flight + 64 KiB guard)
-    static constexpr u32 kFramesInFlight = 2u;
-    static constexpr u64 kRingSize = 256ULL * 1024ULL * 1024ULL;
+    // Per-frame dynamic ring buffer (one 128 MiB slice for each frame in flight + 64 KiB guard)
+    static constexpr u32 kMaxFramesInFlight = 3u;
+    u32 frames_in_flight = 2u;  // 3 with `presenter`, which works on the last one until the next one is there
     static constexpr u64 kRingSliceSize = 128ULL * 1024ULL * 1024ULL;
     static constexpr u64 kRingTailGuard = 65536ULL;
     static constexpr u64 kReadbackBufSize = 12ULL * 1024ULL * 1024ULL;
@@ -672,6 +674,7 @@ struct NvnVulkanEngine {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkCommandBuffer present_cmd = VK_NULL_HANDLE;
         VkFence cmd_fence = VK_NULL_HANDLE;
+        VkFence results_fence = VK_NULL_HANDLE;  // With `presenter`: drawn once, so what the game reads from it is there
         VkFence present_fence = VK_NULL_HANDLE;
         VkCommandBuffer spare_cmd = VK_NULL_HANDLE;  // Takes turns with cmd when submit_commands uploads many textures
         VkFence spare_fence = VK_NULL_HANDLE;
@@ -689,7 +692,7 @@ struct NvnVulkanEngine {
         u64 ring_end = kRingSliceSize;
         u64 submit_serial = 0;  // Last submission that used cmd_fence
     };
-    std::array<FrameSlot, kFramesInFlight> frame_slots{};
+    std::array<FrameSlot, kMaxFramesInFlight> frame_slots{};
     u32 cur_slot = 0;
 
     // NVNsync -> the submission it was fenced after. The game waits on these before rewriting vertex data
@@ -701,6 +704,15 @@ struct NvnVulkanEngine {
     std::unordered_map<u64, SyncPoint> syncs;
     SyncPoint last_submit{};
     std::vector<VkSemaphore> render_done_sems;
+    // Only with more pictures per second than the game: the picture is then not drawn when the game says so, but handed over
+    // with nvnQueuePresentTexture.
+    std::unique_ptr<PicturePresenter> presenter;
+    GamePicture handed_over;
+    struct LayoutBefore { VkImageBacking* backing; GamePicture::Image image; };
+    std::vector<LayoutBefore> layouts_before;
+    u64 picture_serial = 0;
+    u64 given_serial = 0;  // The last submission that `presenter` got
+
     std::chrono::steady_clock::time_point next_present_deadline{};
     bool has_present_deadline = false;
 
@@ -812,6 +824,7 @@ struct NvnVulkanEngine {
     u64 prof_flushes = 0;
     u64 prof_draws_prev = 0;
     u64 prof_ring_bytes = 0;
+    u64 prof_shown_prev = 0, prof_early_prev = 0;
     double prof_submit_ms = 0.0;
     double prof_wait_ms = 0.0;
     double prof_tex_ms = 0.0;
@@ -839,6 +852,7 @@ struct NvnVulkanEngine {
         vcfg.fullscreen_height = cfg.fullscreen_height;
         vcfg.monitor = cfg.monitor;
         vcfg.vsync = cfg.vsync;
+        vcfg.every_picture = cfg.frame_rate != kGameFrameRate;
         vcfg.headless = cfg.headless;
         vcfg.enable_validation = cfg.vk_validation;
 
@@ -950,22 +964,23 @@ struct NvnVulkanEngine {
             need(vkAllocateDescriptorSets(dev, &dsai, &bindless_set), "texture list");
         }
 
-        // 5. Per-slot UBO DescriptorPools (2 frames in flight)
+        // 5. Per-slot UBO DescriptorPools
+        if (cfg.frame_rate != kGameFrameRate) frames_in_flight = kMaxFramesInFlight;
         {
             VkDescriptorPoolSize sz{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768u * 15u};
             auto dpci = vk_init<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
             dpci.maxSets = 32768u;
             dpci.poolSizeCount = 1;
             dpci.pPoolSizes = &sz;
-            for (u32 s = 0; s < kFramesInFlight; ++s) {
+            for (u32 s = 0; s < frames_in_flight; ++s) {
                 need(vkCreateDescriptorPool(dev, &dpci, nullptr, &frame_slots[s].ubo_pool), "uniform buffer list");
             }
         }
 
-        // 6. Dynamic Ring Buffer (64 MiB + 64 KiB tail guard)
+        // 6. Dynamic Ring Buffer
         {
             auto bci = vk_init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
-            bci.size = kRingSize + kRingTailGuard;
+            bci.size = frames_in_flight * kRingSliceSize + kRingTailGuard;
             bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                         VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                         VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -1113,7 +1128,7 @@ struct NvnVulkanEngine {
             vkUpdateDescriptorSets(dev, 5, writes, 0, nullptr);
         }
 
-        // 8. Frame command buffers, readback staging buffers & synchronization objects (2 frames in flight)
+        // 8. Frame command buffers, readback staging buffers & synchronization objects
         {
             auto cbai = vk_init<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
             cbai.commandPool = vk.command_pool();
@@ -1124,20 +1139,21 @@ struct NvnVulkanEngine {
             fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
             auto sci = vk_init<VkSemaphoreCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
 
-            for (u32 s = 0; s < kFramesInFlight; ++s) {
+            for (u32 s = 0; s < frames_in_flight; ++s) {
                 vkAllocateCommandBuffers(dev, &cbai, &frame_slots[s].cmd);
                 vkAllocateCommandBuffers(dev, &cbai, &frame_slots[s].present_cmd);
                 vkAllocateCommandBuffers(dev, &cbai, &frame_slots[s].spare_cmd);
                 vkCreateFence(dev, &fci, nullptr, &frame_slots[s].cmd_fence);
+                vkCreateFence(dev, &fci, nullptr, &frame_slots[s].results_fence);
                 vkCreateFence(dev, &fci, nullptr, &frame_slots[s].present_fence);
                 vkCreateFence(dev, &fci, nullptr, &frame_slots[s].spare_fence);
                 vkCreateSemaphore(dev, &sci, nullptr, &frame_slots[s].img_avail_sem);
-                frame_slots[s].ring_base = (s == 0u) ? 65536ULL : kRingSliceSize;
+                frame_slots[s].ring_base = (s == 0u) ? 65536ULL : s * kRingSliceSize;
                 frame_slots[s].ring_end = (s + 1u) * kRingSliceSize;
 
                 // Per-slot host-cached readback buffer for zero-stall GPU->CPU Downsample/CopyT2T readbacks!
                 auto rbci = vk_init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
-                rbci.size = kReadbackBufSize;
+                rbci.size = kReadbackBufSize + kMaxOcclusionQueries * sizeof(u64);  // The counts come last, see copy_sample_counts
                 rbci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
                 rbci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
                 vkCreateBuffer(dev, &rbci, nullptr, &frame_slots[s].readback_buf);
@@ -1178,10 +1194,17 @@ struct NvnVulkanEngine {
             shader_parts.start(vk.device(), pipeline_layout, std::max(1u, std::thread::hardware_concurrency() / 2));
         }
 
+        if (cfg.frame_rate != kGameFrameRate) {
+            presenter = std::make_unique<PicturePresenter>(vk, ring_buf, cfg.frame_rate, cfg.headless);
+            if (!presenter->ready()) presenter.reset();
+            std::fprintf(stderr, "[b2_gfx] Frame rate: %s\n", !presenter ? "60, no memory for more" : cfg.frame_rate == 0 ? "no limit" : std::to_string(cfg.frame_rate).c_str());
+        }
+
         initialized = true;
     }
 
     void shutdown() {
+
         std::lock_guard<std::mutex> lk(mtx);
         shutdown_unlocked();
     }
@@ -1189,7 +1212,9 @@ struct NvnVulkanEngine {
     void shutdown_unlocked() {
         if (!initialized) return;
         VkDevice dev = vk.device();
-        vkDeviceWaitIdle(dev);
+        close_pictures();
+        presenter.reset();
+        vk.wait_idle();
 
         for (auto& [_, p] : pipeline_cache) vkDestroyPipeline(dev, p, nullptr);
         pipeline_cache.clear();
@@ -1220,6 +1245,7 @@ struct NvnVulkanEngine {
         for (auto& fs : frame_slots) {
             if (fs.img_avail_sem) vkDestroySemaphore(dev, fs.img_avail_sem, nullptr);
             if (fs.cmd_fence) vkDestroyFence(dev, fs.cmd_fence, nullptr);
+            if (fs.results_fence) vkDestroyFence(dev, fs.results_fence, nullptr);
             if (fs.present_fence) vkDestroyFence(dev, fs.present_fence, nullptr);
             if (fs.spare_fence) vkDestroyFence(dev, fs.spare_fence, nullptr);
             if (fs.ubo_pool) vkDestroyDescriptorPool(dev, fs.ubo_pool, nullptr);
@@ -1255,24 +1281,6 @@ struct NvnVulkanEngine {
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
-    static void transition_raw(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect,
-                               u32 levels, u32 layers, VkImageLayout old_l, VkImageLayout new_l) {
-        if (old_l == new_l) return;
-        auto b = vk_init<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
-        b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
-        b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        b.dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
-        b.oldLayout = old_l;
-        b.newLayout = new_l;
-        b.image = img;
-        b.subresourceRange = {aspect, 0, levels, 0, layers};
-        auto dep = vk_init<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
-        dep.imageMemoryBarrierCount = 1;
-        dep.pImageMemoryBarriers = &b;
-        vkCmdPipelineBarrier2(cmd, &dep);
-    }
-
     static VkImageAspectFlags tex_aspect(const NvnTexture& t) {
         if (t.is_depth && t.is_stencil) return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         if (t.is_depth) return VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -1284,6 +1292,10 @@ struct NvnVulkanEngine {
         if (!t.backing || t.backing->image == VK_NULL_HANDLE) return;
         const VkImageLayout old_l = t.backing->layout;
         if (old_l == new_l && !force_barrier) return;
+        if (presenter && t.backing->used_in != picture_serial) {
+            t.backing->used_in = picture_serial;
+            layouts_before.push_back({t.backing.get(), {t.backing->image, tex_aspect(t), t.levels, t.array_layers, old_l, old_l}});
+        }
         if (old_l == new_l) {
             auto b = vk_init<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
             b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -1304,12 +1316,56 @@ struct NvnVulkanEngine {
         t.backing->layout = new_l;
     }
 
+    // The last pictures stay open to be drawn again until the next ones are there. This draws them for the last time. Needed
+    // before anything they use is changed or destroyed, and before other work that has to come after them.
+    void close_pictures() {
+        if (!presenter) return;
+        presenter->finish();
+        if (handed_over.draws == VK_NULL_HANDLE) return;
+        auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &handed_over.draws;
+        if (const VkResult r = vk.submit(1, &si, handed_over.done); r != VK_SUCCESS) {
+            std::fprintf(stderr, "[b2_gfx] ERROR: vkQueueSubmit (early) failed: %d\n", static_cast<int>(r));
+        }
+        vk.submit(0, nullptr, handed_over.drawn_once);
+        handed_over = {};
+    }
+
+    void wait_idle() {
+        close_pictures();
+        vk.wait_idle();
+    }
+
+    VkResult wait_for_fence(VkFence fence, u64 timeout_ns = UINT64_MAX) {
+        if (presenter) presenter->wait_until_given(fence);
+        return vkWaitForFences(vk.device(), 1, &fence, VK_TRUE, timeout_ns);
+    }
+
+    bool is_finished(const FrameSlot& slot) {
+        return !(presenter && presenter->holds(slot.cmd_fence)) && vkGetFenceStatus(vk.device(), slot.cmd_fence) == VK_SUCCESS;
+    }
+
+    VkResult wait_for(const FrameSlot& slot, u64 timeout_ns) {
+        if (slot.submit_serial + 2 > given_serial) close_pictures();  // Only the last two can be open
+        return wait_for_fence(slot.cmd_fence, timeout_ns);
+    }
+
+    // For what the game reads from a picture, which can then still be drawn again
+    void wait_for_results(const FrameSlot& slot) {
+        if (handed_over.done == slot.cmd_fence) close_pictures();
+        wait_for_fence(presenter ? slot.results_fence : slot.cmd_fence);
+    }
+
     // Sum occlusion query results. Only valid after the submission that recorded them has completed.
     u64 sum_sample_queries(const FrameSlot& slot, u32 first, u32 count) {
         u64 total = 0;
         for (u32 q = first; q < first + count; ++q) {
             u64 samples = 0;
-            if (vkGetQueryPoolResults(vk.device(), slot.query_pool, q, 1, sizeof(samples), &samples, sizeof(samples),
+            if (presenter) {
+                std::memcpy(&samples, slot.readback_mapped + kReadbackBufSize + q * sizeof(u64), sizeof(samples));
+                total += slot.query_scales[q].game_samples(samples);
+            } else if (vkGetQueryPoolResults(vk.device(), slot.query_pool, q, 1, sizeof(samples), &samples, sizeof(samples),
                                       VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
                 total += slot.query_scales[q].game_samples(samples);
             }
@@ -1370,9 +1426,9 @@ struct NvnVulkanEngine {
     }
 
     // Two frames may write the same address: deliver their results oldest first, so that the newest one stays.
-    std::array<FrameSlot*, kFramesInFlight> slots_oldest_first() {
-        std::array<FrameSlot*, kFramesInFlight> slots{};
-        for (u32 i = 0; i < kFramesInFlight; ++i) slots[i] = &frame_slots[i];
+    std::array<FrameSlot*, kMaxFramesInFlight> slots_oldest_first() {
+        std::array<FrameSlot*, kMaxFramesInFlight> slots{};
+        for (u32 i = 0; i < kMaxFramesInFlight; ++i) slots[i] = &frame_slots[i];
         std::sort(slots.begin(), slots.end(), [](const FrameSlot* a, const FrameSlot* b) { return a->submit_serial < b->submit_serial; });
         return slots;
     }
@@ -2219,6 +2275,10 @@ struct NvnVulkanEngine {
         const auto t_sub_start = SteadyClock::now();
         ++prof_submits;
         VkDevice dev = vk.device();
+        if (handed_over.draws != VK_NULL_HANDLE) close_pictures();  // Two submissions for one picture
+        ++picture_serial;
+        layouts_before.clear();
+        std::shared_ptr<PictureValues> values = presenter ? presenter->spare_values() : nullptr;
         FrameSlot& slot = frame_slots[cur_slot];
         VkCommandBuffer frame_cmd = slot.cmd;
         VkFence frame_fence = slot.cmd_fence;
@@ -2227,17 +2287,21 @@ struct NvnVulkanEngine {
         ring_slice_end = slot.ring_end;
 
         const auto t_w0 = SteadyClock::now();
-        vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, UINT64_MAX);
+        wait_for_fence(frame_fence);
         prof_wait_ms += std::chrono::duration<double, std::milli>(SteadyClock::now() - t_w0).count();
         // Complete any GPU->CPU linear texture readbacks from this slot's finished submission (zero stall!)
         drain_slot_readbacks(slot);
         vkResetFences(dev, 1, &frame_fence);
+        if (presenter) {
+            wait_for_fence(slot.results_fence);
+            vkResetFences(dev, 1, &slot.results_fence);
+        }
         vkResetDescriptorPool(dev, frame_ubo_pool, 0);
         vkResetCommandBuffer(frame_cmd, 0);
         ring_cursor = ring_slice_base;
 
         auto bi = vk_init<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        bi.flags = presenter ? VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(frame_cmd, &bi);
 
         // Bind bindless texture/sampler set ONCE per command buffer!
@@ -2266,7 +2330,9 @@ struct NvnVulkanEngine {
                     auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
                     si.commandBufferCount = 1;
                     si.pCommandBuffers = &frame_cmd;
-                    const VkResult sr = vkQueueSubmit(vk.graphics_queue(), 1, &si, frame_fence);
+                    close_pictures();
+                    values.reset();
+                    const VkResult sr = vk.submit(1, &si, frame_fence);
                     if (sr != VK_SUCCESS) {
                         std::fprintf(stderr, "[b2_gfx] ERROR: vkQueueSubmit (tex upload) failed: %d\n", static_cast<int>(sr));
                     }
@@ -2296,6 +2362,8 @@ struct NvnVulkanEngine {
             }
             convert_texture_rows(pending_rows);
             if (split) vkWaitForFences(dev, 1, &slot.spare_fence, VK_TRUE, UINT64_MAX);  // The draws may use the whole slice
+            constexpr u64 kMuchToUpload = 8ULL << 20;  // It would be uploaded again each time the picture is drawn
+            if (ring_cursor - ring_slice_base > kMuchToUpload) values.reset();
         }
         prof_tex_ms += std::chrono::duration<double, std::milli>(SteadyClock::now() - t_tex0).count();
 
@@ -2327,6 +2395,7 @@ struct NvnVulkanEngine {
             u64 cached_c2_off = 0;
             u32 cached_mask = 0;
             VkDescriptorSet cached_ds = VK_NULL_HANDLE;
+            std::array<u32, PictureValues::kBanks> values = PictureValues::Bound{}.bank[0];  // What `values` has for each bank
         };
 
         StageBindings vs_state{}, fs_state{};
@@ -2408,6 +2477,13 @@ struct NvnVulkanEngine {
             vkCmdEndQuery(frame_cmd, slot.query_pool, query_next);
             ++query_next;
         };
+        // The game reads the counts while the picture is drawn again, and with it the queries start again
+        auto copy_sample_counts = [&]() {
+            if (!presenter || query_next == 0) return;
+            vkCmdCopyQueryPoolResults(frame_cmd, slot.query_pool, 0, query_next, slot.readback_buf, kReadbackBufSize, sizeof(u64),
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            make_copies_host_visible(frame_cmd);
+        };
 
         auto is_active_rt = [&](const NvnTexture* t) -> bool {
             if (!t || !t->backing) return false;
@@ -2422,11 +2498,14 @@ struct NvnVulkanEngine {
         auto flush_mid_submit = [&]() {
             end_rendering();
             if (counting_samples) end_sample_query();
+            copy_sample_counts();
             vkEndCommandBuffer(frame_cmd);
             auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
             si.commandBufferCount = 1;
             si.pCommandBuffers = &frame_cmd;
-            const VkResult sr = vkQueueSubmit(vk.graphics_queue(), 1, &si, frame_fence);
+            close_pictures();
+            values.reset();
+            const VkResult sr = vk.submit(1, &si, frame_fence);
             if (sr != VK_SUCCESS) {
                 std::fprintf(stderr, "[b2_gfx] ERROR: vkQueueSubmit (mid-submit flush) failed: %d\n", static_cast<int>(sr));
             }
@@ -2764,6 +2843,7 @@ struct NvnVulkanEngine {
                 for (u32 bank = 2; bank <= 16; ++bank) {
                     if (!(mask & (1u << bank))) continue;
                     u64 ring_off = 0;  // default to 64 KiB zeroed dummy block
+                    sb.values[bank] = PictureValues::kNone;
                     if (bank == 2) {
                         if (sb.tex_dirty || sb.cached_c2_off == 0) {
                             ring_off = ring_alloc(512ULL, 256ULL);
@@ -2795,6 +2875,10 @@ struct NvnVulkanEngine {
                                 std::memcpy(ring_mapped + ring_off + 4 * 16, &shift, sizeof(shift));
                             } else {
                                 ring_off = ring_upload_cached(u.gpu_addr, hptr, cpy, 256ULL);
+                                // The interface would come apart, because its parts are not drawn alike. The last bank is also
+                                // where the bones of the picture before are, for the blur of what moves.
+                                const bool stay = bank >= kInterfaceProjection && (set_idx == 1 || (mask >> kInterfaceProjection & 1u));
+                                if (values) sb.values[bank] = values->add_values(ring_off, hptr, static_cast<u32>(cpy), stay);
                             }
                         }
                     }
@@ -2852,6 +2936,24 @@ struct NvnVulkanEngine {
                 vkCmdBindVertexBuffers(frame_cmd, missing.binding, 1, &ring_buf, &zero);
             }
             return true;
+        };
+
+        // For the presenter to find the same draw in the next picture
+        const auto note_draw = [&](u64 mesh, u32 count) {
+            if (!values) return;
+            const NvnProgramStage &vs = *vs_state.prog_stage, &fs = *fs_state.prog_stage;
+            u64 kind = 0;
+            for (const u64 v : {vs.shader_hash, fs.shader_hash, cur_num_rts && cur_rts[0] ? u64{static_cast<u32>(cur_rts[0]->vk_format)} << 32 | cur_num_rts : u64{0},
+                                u64{cur_fb_w} << 32 | cur_fb_h << 8 | (cur_ds_tex ? 1u : 0u), static_cast<u64>(static_cast<i64>(vp_x) * 65536 + static_cast<i64>(vp_y)),
+                                static_cast<u64>(static_cast<i64>(vp_w)), u64{count}}) {
+                kind = (kind ^ (v + 0x9E3779B97F4A7C15ULL + (kind << 6) + (kind >> 2))) * 0xBF58476D1CE4E5B9ULL;
+            }
+            PictureValues::Bound bound;
+            for (u32 bank = 3; bank < PictureValues::kBanks; ++bank) {
+                if (vs.compiled.cbuf_mask >> bank & 1u) bound.bank[0][bank] = vs_state.values[bank];
+                if (fs.compiled.cbuf_mask >> bank & 1u) bound.bank[1][bank] = fs_state.values[bank];
+            }
+            values->add_draw(kind, mesh, count <= 6, bound, vs.compiled.cbuf_rows, fs.compiled.cbuf_rows);
         };
 
         // Replay all submitted command handles in order
@@ -3303,6 +3405,7 @@ struct NvnVulkanEngine {
                         VkPipeline pipe = VK_NULL_HANDLE;
                         if (prepare_draw(c.u0, pipe)) {
                             vkCmdDraw(frame_cmd, c.u2, 1, c.u1, 0);
+                            note_draw(c.u1, c.u2);
                             draw_count.fetch_add(1, std::memory_order_relaxed);
                         }
                         break;
@@ -3327,6 +3430,7 @@ struct NvnVulkanEngine {
                                     vkCmdBindIndexBuffer(frame_cmd, ring_buf, roff, itype);
                                 }
                                 vkCmdDrawIndexed(frame_cmd, c.u2, 1, 0, c.i[0], 0);
+                                note_draw(c.a0 ^ u64{static_cast<u32>(c.i[0])} << 32, c.u2);
                                 draw_count.fetch_add(1, std::memory_order_relaxed);
                             }
                         }
@@ -3338,15 +3442,28 @@ struct NvnVulkanEngine {
 
         end_rendering();
         if (counting_samples) end_sample_query();
+        copy_sample_counts();
         vkEndCommandBuffer(frame_cmd);
 
-        auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &frame_cmd;
-        const VkResult sr = vkQueueSubmit(vk.graphics_queue(), 1, &si, frame_fence);
-        if (sr != VK_SUCCESS) {
-            std::fprintf(stderr, "[b2_gfx] ERROR: vkQueueSubmit failed: %d (ring_cursor=%llu, ubo_sets=%u)\n",
-                         static_cast<int>(sr), static_cast<unsigned long long>(ring_cursor), ubo_sets_used);
+        if (presenter) {
+            handed_over.draws = frame_cmd;
+            handed_over.done = frame_fence;
+            handed_over.drawn_once = slot.results_fence;
+            handed_over.values = std::move(values);
+            for (const LayoutBefore& b : layouts_before) {
+                if (b.image.first == VK_IMAGE_LAYOUT_UNDEFINED || b.image.first == b.backing->layout) continue;
+                handed_over.images.push_back(b.image);
+                handed_over.images.back().last = b.backing->layout;
+            }
+        } else {
+            auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &frame_cmd;
+            const VkResult sr = vk.submit(1, &si, frame_fence);
+            if (sr != VK_SUCCESS) {
+                std::fprintf(stderr, "[b2_gfx] ERROR: vkQueueSubmit failed: %d (ring_cursor=%llu, ubo_sets=%u)\n",
+                             static_cast<int>(sr), static_cast<unsigned long long>(ring_cursor), ubo_sets_used);
+            }
         }
         last_submit = {cur_slot, last_submit.serial + 1u};
         slot.submit_serial = last_submit.serial;
@@ -3355,39 +3472,34 @@ struct NvnVulkanEngine {
         prof_submit_ms += std::chrono::duration<double, std::milli>(SteadyClock::now() - t_sub_start).count();
     }
 
-    // Copies the finished frame to a picture of half its size, ready to be read. A blit reads only 4 pixels for each one it
-    // writes, so in a window less than half as large as the internal resolution it would leave most of them out. `step` is how
-    // many times the frame was halved before.
-    VkImage halve_picture(VkCommandBuffer cmd, VkImage src, VkFormat format, VkExtent2D size, usize step) {
-        const VkExtent2D half{size.width / 2, size.height / 2};
-        if (step == half_pictures.size()) {
-            auto bk = std::make_unique<VkImageBacking>();
-            auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
-            ici.imageType = VK_IMAGE_TYPE_2D;
-            ici.format = format;
-            ici.extent = {half.width, half.height, 1};
-            ici.mipLevels = ici.arrayLayers = 1;
-            ici.samples = VK_SAMPLE_COUNT_1_BIT;
-            ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-            if (vkCreateImage(vk.device(), &ici, nullptr, &bk->image) != VK_SUCCESS) return VK_NULL_HANDLE;
-            bk->dev = vk.device();
-            bk->pool = &image_memory;
-            VkMemoryRequirements req{};
-            vkGetImageMemoryRequirements(bk->dev, bk->image, &req);
-            bk->memory = image_memory.allocate(vk, req, false);
-            if (bk->memory.memory == VK_NULL_HANDLE) return VK_NULL_HANDLE;
-            vkBindImageMemory(bk->dev, bk->image, bk->memory.memory, bk->memory.offset);
-            half_pictures.push_back(std::move(bk));
+    // The finished frame as it goes to the window, with what it takes to make it smaller there
+    ShownPicture shown_picture(const NvnTexture& t) {
+        ShownPicture p{t.image, t.vk_format, scaled_rect(t.backing->scale, 0, 0, t.width, t.height).extent, {}};
+        if (t.backing->scale == PictureScale{} || vk.is_headless()) return p;
+        const u32 steps = halvings(p.size, vk.swapchain_extent());
+        for (u32 step = 0; step < steps; ++step) {
+            if (step == half_pictures.size()) {
+                auto bk = std::make_unique<VkImageBacking>();
+                auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+                ici.imageType = VK_IMAGE_TYPE_2D;
+                ici.format = p.format;
+                ici.extent = {p.size.width >> (step + 1), p.size.height >> (step + 1), 1};
+                ici.mipLevels = ici.arrayLayers = 1;
+                ici.samples = VK_SAMPLE_COUNT_1_BIT;
+                ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                if (vkCreateImage(vk.device(), &ici, nullptr, &bk->image) != VK_SUCCESS) return p;
+                bk->dev = vk.device();
+                bk->pool = &image_memory;
+                VkMemoryRequirements req{};
+                vkGetImageMemoryRequirements(bk->dev, bk->image, &req);
+                bk->memory = image_memory.allocate(vk, req, false);
+                if (bk->memory.memory == VK_NULL_HANDLE) return p;
+                vkBindImageMemory(bk->dev, bk->image, bk->memory.memory, bk->memory.offset);
+                half_pictures.push_back(std::move(bk));
+            }
+            p.halves.push_back(half_pictures[step]->image);
         }
-        const VkImage image = half_pictures[step]->image;
-        transition_raw(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkImageBlit bl{};
-        bl.srcSubresource = bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        bl.srcOffsets[1] = {static_cast<i32>(size.width), static_cast<i32>(size.height), 1};
-        bl.dstOffsets[1] = {static_cast<i32>(half.width), static_cast<i32>(half.height), 1};
-        vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
-        transition_raw(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        return image;
+        return p;
     }
 
     // Blits the finished frame to the window, keeping its aspect ratio. Skips the frame while minimized.
@@ -3416,8 +3528,6 @@ struct NvnVulkanEngine {
             vkCreateSemaphore(dev, &sci, nullptr, &sem);
             render_done_sems.push_back(sem);
         }
-        VkImage sw_img = vk.swapchain_images()[img_idx];
-        const VkExtent2D ext = vk.swapchain_extent();
 
         vkResetFences(dev, 1, &slot.present_fence);
         vkResetCommandBuffer(slot.present_cmd, 0);
@@ -3425,42 +3535,8 @@ struct NvnVulkanEngine {
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(slot.present_cmd, &bi);
 
-        VkExtent2D size = scaled_rect(src.backing->scale, 0, 0, src.width, src.height).extent;
-        const double scale = std::min(static_cast<double>(ext.width) / size.width, static_cast<double>(ext.height) / size.height);
-        const i32 out_w = std::clamp(static_cast<i32>(std::lround(size.width * scale)), 1, static_cast<i32>(ext.width));
-        const i32 out_h = std::clamp(static_cast<i32>(std::lround(size.height * scale)), 1, static_cast<i32>(ext.height));
-        const i32 out_x = (static_cast<i32>(ext.width) - out_w) / 2;
-        const i32 out_y = (static_cast<i32>(ext.height) - out_h) / 2;
-
         transition_tex(slot.present_cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        VkImage picture = src.image;
-        for (usize step = 0; src.backing->scale != PictureScale{} && size.width > 2u * static_cast<u32>(out_w); ++step) {
-            const VkImage half = halve_picture(slot.present_cmd, picture, src.vk_format, size, step);
-            if (half == VK_NULL_HANDLE) break;
-            picture = half;
-            size = {size.width / 2, size.height / 2};
-        }
-        VkImageLayout sw_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (out_w < static_cast<i32>(ext.width) || out_h < static_cast<i32>(ext.height)) {  // Black bars, even if only 1 pixel wide
-            transition_raw(slot.present_cmd, sw_img, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, sw_layout, VK_IMAGE_LAYOUT_GENERAL);
-            sw_layout = VK_IMAGE_LAYOUT_GENERAL;
-            const VkClearColorValue black{};
-            const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            vkCmdClearColorImage(slot.present_cmd, sw_img, sw_layout, &black, 1, &whole);
-        }
-        transition_raw(slot.present_cmd, sw_img, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, sw_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-
-        VkImageBlit bl{};
-        bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        bl.srcOffsets[1] = {static_cast<i32>(size.width), static_cast<i32>(size.height), 1};
-        bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        bl.dstOffsets[0] = {out_x, out_y, 0};
-        bl.dstOffsets[1] = {out_x + out_w, out_y + out_h, 1};
-        vkCmdBlitImage(slot.present_cmd, picture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       sw_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
-
-        transition_raw(slot.present_cmd, sw_img, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        copy_to_window(slot.present_cmd, shown_picture(src), vk.swapchain_images()[img_idx], vk.swapchain_extent());
         vkEndCommandBuffer(slot.present_cmd);
 
         VkSemaphore done_sem = render_done_sems[img_idx];
@@ -3473,7 +3549,7 @@ struct NvnVulkanEngine {
         si.pCommandBuffers = &slot.present_cmd;
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &done_sem;
-        vkQueueSubmit(vk.graphics_queue(), 1, &si, slot.present_fence);
+        vk.submit(1, &si, slot.present_fence);
 
         VkSwapchainKHR sc = vk.swapchain();
         auto pi = vk_init<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
@@ -3482,8 +3558,21 @@ struct NvnVulkanEngine {
         pi.swapchainCount = 1;
         pi.pSwapchains = &sc;
         pi.pImageIndices = &img_idx;
-        const VkResult pr = vkQueuePresentKHR(vk.graphics_queue(), &pi);
+        const VkResult pr = vk.present(pi);
         if (ar == VK_SUBOPTIMAL_KHR || pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_OUT_OF_DATE_KHR) vk.mark_swapchain_stale();
+    }
+
+    // The same with more pictures per second than the game: another thread draws and shows it
+    void hand_over_picture(const NvnTexture* src, u32 steps) {
+        vk.ensure_swapchain();
+        GamePicture picture = std::exchange(handed_over, {});
+        if (picture.draws != VK_NULL_HANDLE) given_serial = last_submit.serial;
+        picture.steps = steps;
+        if (src && src->backing->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            picture.shown = shown_picture(*src);
+            picture.shown_layout = src->backing->layout;
+        }
+        presenter->add(std::move(picture));
     }
 
     // -------------------------------------------------------------------------
@@ -3519,8 +3608,9 @@ struct NvnVulkanEngine {
         if (wit != windows.end() && wit->second.present_interval >= 1u) {
             present_interval = std::min(wit->second.present_interval, 2u);
         }
+        if (presenter) hand_over_picture(src_tex, present_interval);
         if (initialized && !vk.is_headless()) {
-            if (src_tex) present_to_window(*src_tex);
+            if (src_tex && !presenter) present_to_window(*src_tex);
             if (!vk.poll_events()) {
                 std::fprintf(stderr, "[b2_gfx] Exiting at frame %llu.\n",
                              static_cast<unsigned long long>(f));
@@ -3554,7 +3644,7 @@ struct NvnVulkanEngine {
         }
 
         // Rotate to the next in-flight frame slot
-        cur_slot = (cur_slot + 1u) % kFramesInFlight;
+        cur_slot = (cur_slot + 1u) % frames_in_flight;
 
         // Publish latest keyboard + mouse + gamepad + scripted inputs for nn::hid!
         b2::platform::input_end_frame(f, vk.window());
@@ -3573,6 +3663,13 @@ struct NvnVulkanEngine {
                          "[b2_gfx] FRAME #%llu | %.1f FPS (%.1f ms/f, sub=%.1f ms, draws=%.0f/f, pipes=%zu)\n",
                          static_cast<unsigned long long>(f), fps, ms_per_f,
                          prof_submit_ms / nf, dpf, pipeline_cache.size());
+            if (presenter) {
+                const u64 shown = presenter->shown(), early = presenter->finished_early();
+                std::fprintf(stderr, "[b2_gfx]   shown: %.1f FPS, %llu pictures closed early\n", static_cast<double>(shown - prof_shown_prev) * 1000.0 / std::max(wall_ms, 0.001),
+                             static_cast<unsigned long long>(early - prof_early_prev));
+                prof_shown_prev = shown;
+                prof_early_prev = early;
+            }
             std::fflush(stderr);
             prof_window_start = t_pres1;
             prof_frames = 0;
@@ -3651,8 +3748,8 @@ struct NvnVulkanEngine {
         const VkExtent2D size = scaled_rect(t.backing->scale, 0, 0, t.width, t.height).extent;
         const u64 bytes = static_cast<u64>(size.width) * size.height * 4ULL;
         const u64 roff = 65536ULL;  // safe after device idle
-        if (bytes == 0 || bytes > kRingSize - roff) return;
-        vkDeviceWaitIdle(vk.device());
+        if (bytes == 0 || bytes > frames_in_flight * kRingSliceSize - roff) return;
+        wait_idle();
 
         VkCommandBuffer cmd = vk.begin_immediate();
         transition_tex(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -3763,7 +3860,7 @@ void nvn_mp_finalize(CpuContext& ctx) {
     auto it = g_eng.pools.find(ctx.x[0]);
     if (it != g_eng.pools.end()) {
         if (it->second.vk_buf) {
-            vkDeviceWaitIdle(g_eng.vk.device());
+            g_eng.wait_idle();
             vkDestroyBuffer(g_eng.vk.device(), it->second.vk_buf, nullptr);
             vkFreeMemory(g_eng.vk.device(), it->second.vk_mem, nullptr);
         }
@@ -3840,7 +3937,7 @@ void nvn_mp_invalidate_range(CpuContext& ctx) {
             if (pc.dst_cpu_va < req_end && pc.dst_cpu_va + NvnVulkanEngine::kNvnCounterReportSize > req_start) overlap = true;
         }
         if (overlap) {
-            vkWaitForFences(g_eng.vk.device(), 1, &fs->cmd_fence, VK_TRUE, UINT64_MAX);
+            g_eng.wait_for_results(*fs);
             g_eng.drain_slot_readbacks(*fs);
         }
     }
@@ -3929,7 +4026,7 @@ void nvn_tex_init(CpuContext& ctx) {
 
     auto old = g_eng.textures.find(tex_va);
     if (old != g_eng.textures.end()) {
-        vkDeviceWaitIdle(g_eng.vk.device());
+        g_eng.wait_idle();
         auto old_pt = g_eng.pool_textures.find(old->second.pool_va);
         if (old_pt != g_eng.pool_textures.end()) {
             auto& v = old_pt->second;
@@ -3984,7 +4081,7 @@ void nvn_tex_finalize(CpuContext& ctx) {
     std::lock_guard<std::mutex> lk(g_eng.mtx);
     auto it = g_eng.textures.find(ctx.x[0]);
     if (it != g_eng.textures.end()) {
-        vkDeviceWaitIdle(g_eng.vk.device());
+        g_eng.wait_idle();
         auto pt = g_eng.pool_textures.find(it->second.pool_va);
         if (pt != g_eng.pool_textures.end()) {
             auto& v = pt->second;
@@ -4135,6 +4232,7 @@ void nvn_tex_pool_register(CpuContext& ctx) {
     const u32 dst_binding = NvnVulkanEngine::binding_for_view_type(vtype);
     const u32 old_binding = g_eng.bound_tex_binding[slot];
     const bool had_old = (g_eng.bound_tex_slots[slot] != nullptr);
+    if (had_old && g_eng.bound_tex_views[slot] != iv) g_eng.close_pictures();
 
     g_eng.bound_tex_slots[slot] = &t;
     g_eng.bound_tex_views[slot] = iv;
@@ -4177,6 +4275,7 @@ void nvn_smp_pool_register(CpuContext& ctx) {
 
     auto it = g_eng.samplers.find(smp_va);
     if (it == g_eng.samplers.end() || it->second.sampler == VK_NULL_HANDLE) return;
+    if (g_eng.bound_smp_slots[slot] != g_eng.dummy_sampler && g_eng.bound_smp_slots[slot] != it->second.sampler) g_eng.close_pictures();
     g_eng.bound_smp_slots[slot] = it->second.sampler;
     g_eng.sharp_slots[slot] = it->second.sharp_slot;
     g_eng.write_sampler_slot(slot, it->second.sampler);
@@ -4273,7 +4372,7 @@ void nvn_queue_present(CpuContext& ctx) {
 void nvn_queue_finish(CpuContext&) {
     std::lock_guard<std::mutex> lk(g_eng.mtx);
     if (!g_eng.initialized) return;
-    vkDeviceWaitIdle(g_eng.vk.device());
+    g_eng.wait_idle();
     for (auto* fs : g_eng.slots_oldest_first()) g_eng.drain_slot_readbacks(*fs);
 }
 void nvn_queue_fence_sync(CpuContext& ctx) {
@@ -4287,10 +4386,9 @@ void nvn_sync_wait(CpuContext& ctx) {
     ctx.x[0] = 0;  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     if (!g_eng.initialized || it == g_eng.syncs.end()) return;
     const auto& slot = g_eng.frame_slots[it->second.slot];
-    VkDevice dev = g_eng.vk.device();
     // A different serial means that the slot was reused since: submit_commands already waited for this submission
-    if (slot.submit_serial == it->second.serial && vkGetFenceStatus(dev, slot.cmd_fence) != VK_SUCCESS) {
-        const VkResult r = vkWaitForFences(dev, 1, &slot.cmd_fence, VK_TRUE, timeout_ns);
+    if (slot.submit_serial == it->second.serial && !g_eng.is_finished(slot)) {
+        const VkResult r = g_eng.wait_for(slot, timeout_ns);
         ctx.x[0] = (r == VK_SUCCESS) ? 1 : (r == VK_TIMEOUT) ? 2 : 3;  // CONDITION_SATISFIED : TIMEOUT_EXPIRED : FAILED
         if (r != VK_SUCCESS) return;
     }

@@ -8,6 +8,8 @@
 #endif
 #include <volk.h>
 
+#include <atomic>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -23,6 +25,9 @@ constexpr T vk_init(VkStructureType st) {
     return s;
 }
 
+// Everything after it waits for everything before it
+void transition_raw(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, u32 levels, u32 layers, VkImageLayout old_l, VkImageLayout new_l);
+
 struct VkContextConfig {
     u32 width = 1280;
     u32 height = 720;
@@ -31,6 +36,7 @@ struct VkContextConfig {
     u32 fullscreen_height = 0;
     u32 monitor = 1;  // 1 = main monitor
     bool vsync = true;
+    bool every_picture = false;  // With vsync, none is left out when they come faster than the screen takes them
     bool headless = false;
     bool enable_validation = false;
     std::string title = "Bayonetta 2 — Static Recompilation (Vulkan 1.3)";
@@ -57,9 +63,13 @@ public:
     VkInstance instance() const { return instance_; }
     VkPhysicalDevice physical_device() const { return phys_dev_; }
     VkDevice device() const { return device_; }
-    VkQueue graphics_queue() const { return gfx_queue_; }
     u32 graphics_queue_family() const { return gfx_queue_family_; }
     VkCommandPool command_pool() const { return cmd_pool_; }
+
+    // The only ways to use the queue. Any thread can.
+    VkResult submit(u32 count, const VkSubmitInfo* infos, VkFence fence);
+    VkResult present(const VkPresentInfoKHR& info);
+    void wait_idle();
 
     VkSwapchainKHR swapchain() const { return swapchain_; }
     VkFormat swapchain_format() const { return swapchain_format_; }
@@ -89,6 +99,12 @@ public:
     // Makes the swapchain match the window, recreating it if a resize made it stale. False while minimized.
     bool ensure_swapchain();
     void mark_swapchain_stale() { swapchain_stale_ = true; }
+    // For a thread other than the one of the window, which holds it while it uses the swapchain
+    std::mutex& swapchain_mutex() { return swapchain_mtx_; }
+    bool can_show() const { return swapchain_ != VK_NULL_HANDLE && !swapchain_stale_; }
+    u32 swapchain_serial() const { return swapchain_serial_; }  // Another number for each swapchain, from 1 on
+    bool shows_every_picture() const { return cfg_.vsync && cfg_.every_picture; }
+    float refresh_rate() const { return refresh_rate_; }  // Of the monitor with the window. 0 if it is not known.
 
     // One-shot command buffer helper for uploads/transitions
     VkCommandBuffer begin_immediate();
@@ -124,8 +140,12 @@ private:
     VkFormat swapchain_format_ = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D swapchain_extent_{1280, 720};
     bool confirm_close();
+    void read_refresh_rate();
 
-    bool swapchain_stale_ = false;
+    std::atomic<bool> swapchain_stale_ = false;
+    std::atomic<float> refresh_rate_ = 0.0f;
+    u32 swapchain_serial_ = 0;
+    std::mutex queue_mtx_, swapchain_mtx_;
     std::vector<VkImage> swapchain_images_;
     std::vector<VkImageView> swapchain_views_;
 

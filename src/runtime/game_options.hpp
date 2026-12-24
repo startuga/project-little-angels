@@ -21,6 +21,7 @@ bool scene_running_now();  // Drawn by the game, not a recorded movie: those alw
 inline bool scenes_at_60() { return g_game_options.scenes_60fps && scene_running_now(); }
 u32 scene_base_step(u32 original);  // Sixtieths a picture lasts: 2 too when the computer only reaches 30 fps
 float scene_step(float original);  // Sixtieths the game moves in this picture. More than 1 when the computer is too slow.
+void keep_scene_time();  // Changes the step the game has just measured, so that all of them together last what the sound does
 
 // Angles in radians, from the one the game wants to the one that is shown
 float camera_angle(u64 camera, float original);  // For each camera in each picture. The main one goes first.

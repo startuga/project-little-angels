@@ -4,6 +4,8 @@
 #include "gfx/maxwell_shader.hpp"
 #include "gfx/nvn_types.hpp"
 #include "gfx/nvn_vulkan.hpp"
+#include "gfx/picture_motion.hpp"
+#include "gfx/picture_presenter.hpp"
 #include "gfx/picture_scale.hpp"
 #include "gfx/shader_parts.hpp"
 #include "gfx/tegra_swizzle.hpp"
@@ -1319,6 +1321,257 @@ void test_gpu_caps() {
     CHECK(no_gpu_message({}).find("no Vulkan driver") != std::string::npos);
 }
 
+// A turn around the vertical axis and a place, as the rows of a matrix
+std::array<float, 16> placed(float degrees, float x, float y, float z) {
+    const float a = degrees * 3.14159265f / 180.0f;
+    return {std::cos(a), 0, std::sin(a), x, 0, 1, 0, y, -std::sin(a), 0, std::cos(a), z, 0, 0, 0, 1};
+}
+
+void test_picture_motion() {
+    using b2::gfx::PictureMotion;
+    using b2::gfx::PictureValues;
+    constexpr b2::u32 kCamera = 3, kObject = 4, kColour = 5, kFloats = 20;
+    struct Thing {
+        b2::u64 kind, mesh;
+        std::array<float, 16> matrix;
+        std::array<float, 4> colour{1, 1, 1, 1};
+        std::array<float, 4> unread{};
+        bool stay = false;
+    };
+    // Each thing has its matrix, a row that its shader does not read, and a colour. The place of its values changes with `base`.
+    const auto picture = [&](const std::array<float, 16>& camera, const std::vector<Thing>& things, b2::u64 base) {
+        PictureValues p;
+        PictureValues::Bound bound;
+        const auto bytes = [](const auto& a) { return reinterpret_cast<const b2::u8*>(a.data()); };
+        bound.bank[0][kCamera] = p.add_values(base, bytes(camera), 64, false);
+        CHECK(p.add_values(base, bytes(camera), 64, false) == bound.bank[0][kCamera]);
+        PictureValues::Rows vertex{}, fragment{};
+        vertex[kCamera] = vertex[kObject] = 0xF;
+        fragment[kColour] = 1;
+        for (const Thing& t : things) {
+            base += 256;
+            std::array<float, kFloats> values;
+            std::copy(t.matrix.begin(), t.matrix.end(), values.begin());
+            std::copy(t.unread.begin(), t.unread.end(), values.begin() + 16);
+            bound.bank[0][kObject] = p.add_values(base, bytes(values), sizeof(values), t.stay);
+            base += 256;
+            bound.bank[1][kColour] = p.add_values(base, bytes(t.colour), 16, false);
+            p.add_draw(t.kind, t.mesh, false, bound, vertex, fragment);
+        }
+        return p;
+    };
+    const auto at_moment = [](const PictureMotion& m, b2::u64 place, float moment) {
+        std::vector<b2::u8> all(m.bytes());
+        m.write(moment, all.data());
+        for (const auto& b : m.blocks()) {
+            if (b.place != place) continue;
+            std::vector<float> values(b.size / 4);
+            std::memcpy(values.data(), all.data() + b.offset, b.size);
+            return values;
+        }
+        return std::vector<float>{};
+    };
+    const auto near = [](float a, float b) { return std::abs(a - b) < 1e-4f; };
+    const auto camera = placed(30, 1, 2, 3);
+    PictureMotion m;
+
+    // Three equal things that move, given in another order in the second picture and one of them from other memory
+    const std::array<float, 4> red{1, 0, 0, 1}, blue{0, 0, 1, 1}, noise{4, 5, 6, 7};
+    const auto before = picture(camera, {{7, 1, placed(0, 0, 0, 0), red}, {7, 1, placed(0, 10, 0, 0)}, {7, 2, placed(0, 20, 0, 0)}}, 0);
+    const auto now = picture(camera, {{7, 1, placed(0, 10.5f, 0, 0), blue}, {7, 1, placed(0, 0.5f, 0, 0), red, noise}, {7, 9, placed(10, 20, 1, 0)}}, 65536);
+    CHECK(m.match(before, now));
+    CHECK(m.blocks().size() == 3 && m.bytes() == 3 * kFloats * 4);  // Neither the camera nor any colour
+    const auto first = at_moment(m, 65536 + 256, 0.5f), second = at_moment(m, 65536 + 3 * 256, 0.25f), third = at_moment(m, 65536 + 5 * 256, 0.0f);
+    CHECK(first.size() == kFloats && near(first[3], 10.25f));
+    CHECK(second.size() == kFloats && near(second[3], 0.125f) && second[16] == 4 && second[19] == 7);
+    CHECK(third.size() == kFloats && near(third[0], 1) && near(third[2], 0) && near(third[7], 0) && near(third[3], 20));
+    const auto end = at_moment(m, 65536 + 5 * 256, 1.0f);
+    const auto exact = placed(10, 20, 1, 0);
+    CHECK(end.size() == kFloats && std::equal(exact.begin(), exact.end(), end.begin()));
+
+    // The camera moves, or it goes elsewhere
+    const auto still = std::vector<Thing>{{7, 1, placed(0, 0, 0, 0)}};
+    CHECK(!m.match(picture(camera, still, 0), picture(camera, still, 65536)) && m.blocks().empty());
+    CHECK(m.match(picture(camera, still, 0), picture(placed(34, 1, 2, 3), still, 65536)) && m.blocks().size() == 1 && m.blocks()[0].place == 65536);
+    CHECK(!m.match(picture(camera, still, 0), picture(placed(45, 1, 2, 3), still, 65536)));
+    CHECK(!m.match(picture(camera, still, 0), picture(placed(30, 1, 2, 9), still, 65536)));
+    CHECK(!m.match(PictureValues{}, picture(camera, still, 0)));
+
+    // What has nothing between: it was somewhere else, it belongs to the interface, it is not a matrix, it is new
+    CHECK(!m.match(picture(camera, still, 0), picture(camera, {{7, 1, placed(0, 30, 0, 0)}}, 65536)));
+    CHECK(!m.match(picture(camera, still, 0), picture(camera, {{7, 1, placed(90, 0, 0, 0)}}, 65536)));
+    CHECK(!m.match(picture(camera, {{7, 1, placed(0, 0, 0, 0), red, {}, true}}, 0), picture(camera, {{7, 1, placed(0, 1, 0, 0), red, {}, true}}, 65536)));
+    const std::array<float, 16> numbers{1, 1, 0, 3, 1, 1.1f, 0, 0, 5, 5, 5, 0, 0, 0, 2, 0};
+    auto more = numbers;
+    more[3] = 4;
+    CHECK(!m.match(picture(camera, {{7, 1, numbers}}, 0), picture(camera, {{7, 1, more}}, 65536)));
+    CHECK(!m.match(picture(camera, still, 0), picture(camera, {{8, 1, placed(0, 1, 0, 0)}}, 65536)));
+
+    // Of equal things in a row, those that stay are still, whatever comes into view first or leaves
+    const auto row = [](std::initializer_list<float> places) {
+        std::vector<Thing> things;
+        for (const float x : places) things.push_back({7, 1, placed(0, x, 0, 0)});
+        return things;
+    };
+    CHECK(!m.match(picture(camera, row({0, 2, 4}), 0), picture(camera, row({-2, 0, 2, 4}), 65536)));
+    CHECK(!m.match(picture(camera, row({0, 2, 4, 6}), 0), picture(camera, row({-2, 0, 2, 4}), 65536)));
+    CHECK(m.match(picture(camera, row({0, 2, 4, 6}), 0), picture(camera, row({-2, 0.1f, 2.1f, 4.1f}), 65536)) && m.blocks().size() == 3);
+    CHECK(!m.match(picture(camera, {{7, 1, placed(0, 0, 0, 0)}, {7, 2, placed(0, 5, 0, 0)}}, 0),
+                   picture(camera, {{7, 3, placed(0, 1, 0, 0)}, {7, 1, placed(0, 0, 0, 0)}}, 65536)));
+
+    // The same when all are given as the camera sees them, and it turns by as much as there is from one to the next
+    for (const auto& [first_turn, second_turn] : {std::pair(30.0f, 34.0f), std::pair(34.0f, 30.0f)}) {
+        const auto seen = [](float turn, float x) {
+            auto view = placed(turn, 1, 2, 3);
+            const auto middle = placed(32, 0, 0, 0);
+            const float place[] = {57 * middle[8] + x * middle[0], 57 * middle[10] + x * middle[2]};
+            for (b2::u32 r = 0; r < 12; r += 4) view[r + 3] += view[r] * place[0] + view[r + 2] * place[1];
+            return view;
+        };
+        for (const float side : {4.0f, -4.0f}) {
+            std::vector<Thing> were, are{{7, 1, seen(second_turn, 3 * side)}};
+            for (int i = -2; i <= 2; ++i) were.push_back({7, 1, seen(first_turn, static_cast<float>(i) * side)});
+            for (int i = -1; i <= 2; ++i) are.push_back({7, 1, seen(second_turn, static_cast<float>(i) * side)});
+            CHECK(m.match(picture(placed(first_turn, 1, 2, 3), were, 0), picture(placed(second_turn, 1, 2, 3), are, 65536)));
+            CHECK(m.blocks().size() == 5);  // The camera and four of them
+            for (b2::u32 i = 1; i < are.size(); ++i) {
+                const auto v = at_moment(m, 65536 + 256 * (2 * i + 1), 0.0f);
+                CHECK(v.size() == kFloats && near(v[3], were[i].matrix[3]) && near(v[11], were[i].matrix[11]));
+            }
+        }
+    }
+
+    // After a cut, nothing goes from the first picture to the second one, and then all goes on
+    const auto cut = picture(placed(90, 1, 2, 3), row({0}), 65536), next = picture(placed(90, 1, 2, 3), row({0.1f}), 0),
+               then = picture(placed(90, 1, 2, 3), row({0.2f}), 65536);
+    CHECK(!m.match(picture(camera, still, 0), cut) && !m.match(cut, next) && m.match(next, then));
+
+    // Used again after another picture
+    PictureValues again = now;
+    again.clear();
+    CHECK(!m.match(before, again));
+}
+
+// The bones of a character, in a list, and the rectangles of the effects
+void test_picture_motion_of_lists() {
+    using b2::gfx::PictureMotion;
+    using b2::gfx::PictureValues;
+    constexpr b2::u32 kCamera = 3, kBones = 5, kFlat = 7;
+    using Values = std::vector<float>;
+    const auto picture = [](b2::u32 bank, const std::vector<Values>& things, b2::u64 base) {
+        PictureValues p;
+        PictureValues::Bound bound;
+        PictureValues::Rows vertex{};
+        vertex[kCamera] = 0xF;
+        vertex[bank] = bank == kBones ? ~0ull : 0xF;
+        const auto camera = placed(30, 1, 2, 3);
+        bound.bank[0][kCamera] = p.add_values(base, reinterpret_cast<const b2::u8*>(camera.data()), 64, false);
+        for (const Values& v : things) {
+            base += 4096;
+            bound.bank[0][bank] = p.add_values(base, reinterpret_cast<const b2::u8*>(v.data()), static_cast<b2::u32>(v.size() * 4), false);
+            p.add_draw(7, bank, bank == kFlat, bound, vertex, {});
+        }
+        return p;
+    };
+    const auto halfway = [](const PictureMotion& m) {
+        std::vector<b2::u8> all(m.bytes());
+        m.write(0.5f, all.data());
+        Values values(all.size() / 4);
+        std::memcpy(values.data(), all.data(), all.size());
+        return values;
+    };
+
+    // Five bones in a place for 32 rows, the second of them stretched, and after them what was there from something else
+    const auto bones = [](float x, float rest) {
+        Values v(32 * 4, rest);
+        for (b2::u32 i = 0; i < 5; ++i) {
+            auto m = placed(static_cast<float>(i) * 40.0f, x + static_cast<float>(i), 1, 2);
+            if (i == 1) m = {1, 0.9f, 0.9f, x + 1, 0.9f, 1, 0.9f, 1, 0.9f, 0.9f, 1, 2};
+            std::copy_n(m.begin(), 12, v.begin() + i * 12);
+        }
+        return v;
+    };
+    PictureMotion m;
+    CHECK(m.match(picture(kBones, {bones(0, 3)}, 0), picture(kBones, {bones(0.5f, 4)}, 65536)));
+    const Values between = halfway(m);
+    CHECK(between.size() == 32 * 4);
+    for (b2::u32 i = 0; i < 5 && between.size() == 32 * 4; ++i) CHECK(std::abs(between[i * 12 + 3] - (0.25f + static_cast<float>(i))) < 1e-4f);
+    CHECK(between.size() == 32 * 4 && between.back() == 4);
+
+    // Two boats of one bone each, in places for 16 rows where the rest is what was there from other things
+    const auto boat = [&](float x, float rest) {
+        Values v(16 * 4, rest);
+        const auto matrix = placed(0, x, 0, 0);
+        std::copy_n(matrix.begin(), 12, v.begin());
+        return v;
+    };
+    CHECK(m.match(picture(kBones, {boat(0, 1), boat(5, 2)}, 0), picture(kBones, {boat(0.2f, 2), boat(5.2f, 1)}, 65536)));
+    if (const Values v = halfway(m); v.size() == 2 * 16 * 4) {
+        CHECK(std::abs(v[3] - 0.1f) < 1e-4f && std::abs(v[16 * 4 + 3] - 5.1f) < 1e-4f);
+    } else {
+        CHECK(false);
+    }
+
+    // It goes far in each step, or it is put elsewhere at once
+    const auto goes = [&](float first, float second, float third) {
+        const auto a = picture(kBones, {bones(first, 3)}, 0), b = picture(kBones, {bones(second, 3)}, 65536), c = picture(kBones, {bones(third, 3)}, 0);
+        m.match(a, b);
+        return m.match(b, c);
+    };
+    CHECK(goes(0, 3, 6) && goes(0, 3, 5) && goes(0, 0, 0.3f));
+    CHECK(!goes(0, 0, 3) && !goes(0, 0.1f, -3));
+
+    // Clouds over a map: two in each list, with a colour after each. One starts again on the other side, and goes on from there.
+    const auto clouds = [](float first, float second, float colour) {
+        Values v(16 * 4, colour);
+        for (const auto& [row, x] : {std::pair(0, first), std::pair(7, second)}) {
+            const auto matrix = placed(0, x, -300, 0);
+            std::copy_n(matrix.begin(), 12, v.begin() + row * 4);
+        }
+        return v;
+    };
+    const std::array<PictureValues, 4> sky{picture(kBones, {clouds(1, 0.5f, 0.1f), clouds(0.2f, 0.7f, 0.1f)}, 0), picture(kBones, {clouds(1.01f, 0.51f, 0.2f), clouds(0.21f, 0.71f, 0.1f)}, 65536),
+                                           picture(kBones, {clouds(0, 0.52f, 0.3f), clouds(0.22f, 0.72f, 0.1f)}, 0), picture(kBones, {clouds(0.01f, 0.53f, 0.4f), clouds(0.23f, 0.73f, 0.1f)}, 65536)};
+    for (b2::u32 i = 1; i < sky.size(); ++i) {
+        CHECK(m.match(sky[i - 1], sky[i]) && m.blocks().size() == 2);
+        const Values v = halfway(m);
+        if (v.size() != 2 * 16 * 4) continue;
+        const float x[] = {i == 1 ? 1.005f : i == 2 ? 0.0f : 0.005f, 0.495f + 0.01f * static_cast<float>(i)};
+        CHECK(std::abs(v[3] - x[0]) < 1e-4f && std::abs(v[7 * 4 + 3] - x[1]) < 1e-4f);
+        CHECK(std::abs(v[3 * 4] - 0.1f * static_cast<float>(i + 1)) < 1e-6f);
+    }
+
+    // The same start, when nothing is known of the step before because that picture came late
+    const auto late = picture(kBones, {clouds(1.01f, 0.51f, 0.2f)}, 65536), start = picture(kBones, {clouds(0, 0.52f, 0.3f)}, 0);
+    CHECK(m.match(late, start));
+    if (const Values v = halfway(m); v.size() == 16 * 4) {
+        CHECK(v[3] == 0.0f && std::abs(v[7 * 4 + 3] - 0.515f) < 1e-4f);
+    } else {
+        CHECK(false);
+    }
+
+    // Between two rectangles that move appears another, which was nowhere before
+    const auto flat = [](float x, float y) { return Values{1, 0, 0, x, 0, 1, 0, y, 0, 0, 1, 10, 0, 0, 1, 10}; };
+    CHECK(m.match(picture(kFlat, {flat(-5, 0), flat(5, 0)}, 0), picture(kFlat, {flat(0, 1), flat(-4.5f, 0), flat(4.5f, 0)}, 65536)));
+    CHECK(m.blocks().size() == 2 && m.blocks()[0].place == 65536 + 2 * 4096 && m.blocks()[1].place == 65536 + 3 * 4096);
+    CHECK(!m.match(picture(kFlat, {flat(-5, 0)}, 0), picture(kFlat, {flat(5, 0)}, 65536)));
+
+    // One that is drawn twice in the same place
+    CHECK(m.match(picture(kFlat, {flat(1, 0), flat(1, 0)}, 0), picture(kFlat, {flat(1.2f, 0), flat(1.2f, 0)}, 65536)) && m.blocks().size() == 2);
+}
+
+void test_place_in_window() {
+    using b2::gfx::halvings;
+    using b2::gfx::place_in_window;
+    const auto is = [](VkRect2D r, int x, int y, unsigned w, unsigned h) { return r.offset.x == x && r.offset.y == y && r.extent.width == w && r.extent.height == h; };
+    CHECK(is(place_in_window({1280, 720}, {1920, 1080}), 0, 0, 1920, 1080));
+    CHECK(is(place_in_window({1280, 720}, {1920, 1200}), 0, 60, 1920, 1080));
+    CHECK(is(place_in_window({1280, 720}, {3440, 1440}), 440, 0, 2560, 1440));
+    CHECK(is(place_in_window({3840, 2160}, {1, 1}), 0, 0, 1, 1));
+    CHECK(halvings({1280, 720}, {1920, 1080}) == 0 && halvings({3840, 2160}, {1920, 1080}) == 0);
+    CHECK(halvings({7680, 4320}, {1920, 1080}) == 1 && halvings({7680, 4320}, {1280, 720}) == 2);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1330,6 +1583,9 @@ int main(int argc, char** argv) {
         test_texture_convert();
         test_gpu_caps();
         test_picture_scale();
+        test_picture_motion();
+        test_picture_motion_of_lists();
+        test_place_in_window();
         test_sync_wait_delivers_counters();
         test_vk_headless_context();
     }

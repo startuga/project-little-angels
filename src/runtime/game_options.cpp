@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <numbers>
+#include <utility>
 
 namespace b2::rt {
 
@@ -17,7 +18,7 @@ namespace {
 constexpr u64 kFlags = 0x18668e0;  // u64. Bit 37: a scene or a movie is running
 constexpr u64 kCamera = 0x18668f0;  // The main one: its place is a vector at 0x170, what it looks at another at 0x180
 constexpr u64 kMovie = 0x18694b0;  // u32. Not 0: it is a movie
-constexpr u64 kClock = 0x1867708;  // The step of the game is a float at 0xc8
+constexpr u64 kClock = 0x1867708;  // The step of the game is a float at 0xc8. At 0xdc, sixtieths in a second; at 0xe0, seconds since the last step
 
 u64 variable(u64 pointer) { return mem_read<u64>(g_image_base + pointer); }
 
@@ -76,6 +77,25 @@ bool scene_running_now() {
 }
 
 float scene_step(float original) { return scenes_at_60() ? mem_read<float>(variable(kClock) + 0xc8) : original; }
+
+// A step of the game is never shorter than a sixtieth, but some come a little sooner and others a little later. Without this
+// only the late ones would count, and in a long scene the picture would get more and more ahead of the sound.
+void keep_scene_time() {
+    static float behind = 0;  // Sixtieths that the scene still has to move. Less than 0: it is ahead.
+    static bool was_scene = false;
+    const bool scene = scenes_at_60();
+    if (!std::exchange(was_scene, scene) || !scene) {  // The time before the first picture is not of the scene
+        behind = 0;
+        return;
+    }
+    // Ahead: what a late picture and those that make up for it can be. Behind: a quarter of a second, more than that is loading.
+    constexpr float kMostAhead = 3.0f, kMostBehind = 15.0f;
+    const u64 clock = variable(kClock);
+    const float wanted = behind + mem_read<float>(clock + 0xe0) * mem_read<float>(clock + 0xdc);
+    const float step = std::clamp(wanted, 1.0f, 2.0f);
+    behind = std::clamp(wanted - step, -kMostAhead, kMostBehind);
+    mem_write<float>(clock + 0xc8, step);
+}
 
 u32 scene_base_step(u32 original) {
     if (!scenes_at_60()) return original;
