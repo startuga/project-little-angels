@@ -125,6 +125,7 @@ Launcher::Launcher(SDL_Window* window, fs::path program)
         installed = line;
     }
     if (!installed.empty() && fs::exists(installed / install::kGameProgram, ec)) game_ = installed;
+    read_settings();
     show_menu(Entry::Play);
     if (game_.empty() && !can_install_) {
         tell("Nothing to start", "This folder has neither the game nor what is needed to install it.\nExtract the whole installer first.");
@@ -160,22 +161,28 @@ int Launcher::rows() const {
 void Launcher::press(Action action) {
     if (*dialog_open_) return;  // Windows takes a moment to block this window
     if (message_) {
-        if (message_->question && (action == Action::Left || action == Action::Right)) message_->yes = action == Action::Left;
+        if (message_->question && (action == Action::Left || action == Action::Right)) {
+            if (message_->yes != (action == Action::Left)) sound_.play(Effect::Move);
+            message_->yes = action == Action::Left;
+        }
         if (action != Action::Ok && action != Action::Back) return;
+        sound_.play(action == Action::Ok ? Effect::Enter : Effect::Back);
         const Message message = *message_;
         message_.reset();
         if (message.accepted && action == Action::Ok && (message.yes || !message.question)) (this->*message.accepted)();
         else quit_after_ = false;
         return;
     }
-    if (const int count = rows(); count > 0) {
+    if (const int count = rows(), before = selected_; count > 0) {
         if (action == Action::Up) selected_ = (selected_ + count - 1) % count;
         if (action == Action::Down) selected_ = (selected_ + 1) % count;
+        if (action == Action::Back && screen_ == Screen::Menu) selected_ = count - 1;  // Quit is the last one
+        if (selected_ != before) sound_.play(Effect::Move);
     }
     switch (screen_) {
         case Screen::Menu:
-            if (action == Action::Back) selected_ = rows() - 1;  // Quit is the last one
             if (action != Action::Ok) break;
+            sound_.play(entries_[static_cast<usize>(selected_)] == Entry::Quit ? Effect::Back : Effect::Enter);
             switch (entries_[static_cast<usize>(selected_)]) {
                 case Entry::Play: play(); break;
                 case Entry::Options: open_options(); break;
@@ -185,18 +192,26 @@ void Launcher::press(Action action) {
             }
             break;
         case Screen::Install:
-            if (action == Action::Back) show_menu(Entry::Install);
-            if (action != Action::Ok) break;
+            if (action == Action::Back) {
+                sound_.play(Effect::Back);
+                show_menu(Entry::Install);
+            }
+            if (action != Action::Ok || (selected_ == kSlots && !can_start())) break;
+            sound_.play(Effect::Enter);
             if (selected_ < kSlots) choose_file(static_cast<Slot>(selected_));
-            else if (can_start() && !warn_about_gpu()) start_installation();
+            else if (!warn_about_gpu()) start_installation();
             break;
         case Screen::Options:
             if (action == Action::Left) change_option(-1);
             if (action == Action::Right || action == Action::Ok) change_option(1);
-            if (action == Action::Back && save_options()) show_menu(Entry::Options);
+            if (action == Action::Back) {
+                sound_.play(Effect::Back);
+                if (save_options()) show_menu(Entry::Options);
+            }
             break;
         case Screen::Progress:
             if (action == Action::Back && !installation_->cancel) {
+                sound_.play(Effect::Back);
                 const bool extracting = installation_->step == install::InstallStep::Extract, rebuild = installation_->rebuild;
                 message_ = {.title = rebuild ? "Stop the rebuild?" : "Stop the installation?",
                             .text = rebuild      ? "The installed game stays as it was."
@@ -218,9 +233,12 @@ void Launcher::select(const Spot& spot) {
 void Launcher::point(float x, float y) {
     // The main menu turns towards the selection: following the mouse would move the entry away from it
     if (screen_ == Screen::Menu && !message_) return;
+    const auto chosen = [&] { return std::pair(selected_, message_ && message_->yes); };
+    const auto before = chosen();
     for (const Spot& s : spots_) {
         if (s.box.contains(x, y)) select(s);
     }
+    if (chosen() != before) sound_.play(Effect::Move);
 }
 
 void Launcher::click(float x, float y) {
@@ -411,6 +429,7 @@ void Launcher::installation_ended() {
     }
     game_ = done->destination;
     std::ofstream(remember_file()) << game_.string() << "\n";
+    read_settings();
     show_menu(Entry::Play);
     if (done->rebuild) {
         tell("The game is rebuilt", game_.string() + "\n\nIt has the version of this launcher now. Your saves and options are as they were.");
@@ -422,8 +441,12 @@ void Launcher::installation_ended() {
 
 // ---- Options ----
 
+void Launcher::read_settings() {
+    if (!game_.empty()) settings_ = std::make_unique<platform::SettingsFile>(game_ / install::kSettingsFile);
+}
+
 void Launcher::open_options() {
-    settings_ = std::make_unique<platform::SettingsFile>(game_ / install::kSettingsFile);
+    read_settings();
     screen_ = Screen::Options;
     selected_ = 0;
     change_option(0);
@@ -434,6 +457,7 @@ void Launcher::change_option(int direction) {
         const platform::Option& o = options_[static_cast<usize>(selected_)];
         const usize count = o.choices.size();
         const usize next = (o.current + (direction > 0 ? 1 : count - 1)) % count;
+        sound_.play(Effect::Move);
         settings_->set(o.section, o.key, o.choices[next].value);
     }
     // The list is made again, because the resolutions depend on the monitor
@@ -496,9 +520,18 @@ void Launcher::watch_game() {
     tell("The game closed", "It ended before showing its window. The reason may be in\n" + (game_ / kLogFile).string());
 }
 
+// The background is only heard while this window is used, not while something else is done during a long installation
+void Launcher::update_sound() {
+    const platform::Settings s = settings_ ? settings_->values() : platform::Settings{};
+    const float volume = s.mute ? 0.0f : static_cast<float>(s.volume) / 100;
+    const bool used = *dialog_open_ || (SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    sound_.set_levels(s.launcher_ambience && used && screen_ != Screen::Starting ? volume : 0, s.launcher_menu_sounds ? volume : 0);
+}
+
 void Launcher::update(double seconds) {
     const float elapsed = static_cast<float>(std::min(seconds - seconds_, 0.1));
     seconds_ = seconds;
+    update_sound();
     if (screen_ == Screen::Progress && installation_->ended) installation_ended();
     if (screen_ == Screen::Starting) watch_game();
     // Not behind a file dialog: what is chosen there may bring another message, which would take the place of this one

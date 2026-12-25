@@ -135,8 +135,8 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     std::ranges::sort(percents);
     std::vector<Choice> volumes;
     for (const u32 v : percents) volumes.push_back({std::to_string(v), std::to_string(v) + "%"});
-    add("audio", "volume", "Volume", "Volume of the whole game.", std::move(volumes), std::to_string(s.volume));
-    add("audio", "mute", "Mute", "Plays without any sound.", on_off, as_switch(s.mute));
+    add("audio", "volume", "Volume", "Volume of the whole game, and of this launcher.", std::move(volumes), std::to_string(s.volume));
+    add("audio", "mute", "Mute", "No sound at all, in the game and in this launcher.", on_off, as_switch(s.mute));
     std::vector<float> speeds = {s.mouse_sensitivity};
     for (float v = 0.25f; v <= 10; v += v < 3 ? 0.25f : 1.0f) {
         if (v != s.mouse_sensitivity) speeds.push_back(v);
@@ -146,6 +146,9 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     for (const float v : speeds) speed_choices.push_back({written(v), written(v)});
     add("mouse", "sensitivity", "Mouse Sensitivity", "Speed of the camera with the mouse.", std::move(speed_choices), written(s.mouse_sensitivity));
     add("mouse", "invert_y", "Invert Mouse", "Swaps up and down in the camera.", on_off, as_switch(s.invert_mouse_y));
+
+    add("launcher", "ambience", "Launcher Ambience", "The quiet sound behind the menus of this launcher.", on_off, as_switch(s.launcher_ambience));
+    add("launcher", "menu_sounds", "Launcher Menu Sounds", "The sounds of moving and choosing in this launcher.", on_off, as_switch(s.launcher_menu_sounds));
     return out;
 }
 

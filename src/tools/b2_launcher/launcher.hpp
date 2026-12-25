@@ -3,6 +3,7 @@
 #include "canvas.hpp"
 #include "install/installer.hpp"
 #include "platform/options.hpp"
+#include "sound.hpp"
 
 #include <array>
 #include <filesystem>
@@ -64,6 +65,8 @@ private:
     void open_install();
     bool warn_about_gpu();
     void open_options();
+    void read_settings();
+    void update_sound();
     void change_option(int direction);
     bool save_options();
     void ask_for(const SDL_DialogFileFilter* kind, std::function<void(const std::filesystem::path&)> chosen);
@@ -111,9 +114,11 @@ private:
     std::optional<std::string> gpu_problem_;  // Empty text when a card of this PC can run the game
     bool gpu_warned_ = false;
 
-    std::unique_ptr<platform::SettingsFile> settings_;
+    std::unique_ptr<platform::SettingsFile> settings_;  // Of the installed game
     std::vector<platform::Option> options_;
     u32 monitors_ = 1;
+
+    Sound sound_;
 
     void* game_process_ = nullptr;
     unsigned long game_id_ = 0;

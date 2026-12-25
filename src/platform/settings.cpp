@@ -174,6 +174,8 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
     if (is("video", "vsync")) return parse_switch(value, s.vsync);
     if (is("audio", "volume")) return parse_number<u32>(value, 0, 100, s.volume);
     if (is("audio", "mute")) return parse_switch(value, s.mute);
+    if (is("launcher", "ambience")) return parse_switch(value, s.launcher_ambience);
+    if (is("launcher", "menu_sounds")) return parse_switch(value, s.launcher_menu_sounds);
     if (is("mouse", "sensitivity")) return parse_number<float>(value, 0.1f, 20.0f, s.mouse_sensitivity);
     if (is("mouse", "invert_y")) return parse_switch(value, s.invert_mouse_y);
     known = false;
@@ -262,6 +264,11 @@ mute = off
 ; 0.1 to 20
 sensitivity = 1.0
 invert_y = off
+
+[launcher]
+; Sounds of b2_launcher.exe: the quiet one behind its menus, and those of moving and choosing. Both follow volume and mute.
+ambience = on
+menu_sounds = on
 )";
 }
 

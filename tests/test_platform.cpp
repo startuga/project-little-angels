@@ -193,7 +193,7 @@ void test_settings_text() {
                                 "internal_resolution = 3840x2160\nshadow_resolution = 4X\nanisotropic_filtering = 16x\ncutscene_fps = 60\nfield_of_view = 65\naspect_ratio = Screen\n"
                                 "shadow_distance = 3x\nobject_distance = Max\nframe_rate = Unlimited\n"
                                 "monitor = 2\nvsync = no\n[audio]\n; volume = 5\nvolume = 35\nmute = on\n"
-                                "[mouse]\nsensitivity = 2.5\ninvert_y = TRUE", problems);
+                                "[mouse]\nsensitivity = 2.5\ninvert_y = TRUE\n[launcher]\nambience = off\nmenu_sounds = off", problems);
     CHECK(problems.empty());
     CHECK(s.main_file == "C:\\Jogos\\Ação; #1 = (En,Ja)\\main");
     CHECK(s.language == "zh-Hant");
@@ -203,6 +203,7 @@ void test_settings_text() {
     CHECK(s.shadow_distance == 3 && s.object_distance == 1000 && s.frame_rate == 0);
     CHECK(kAspectRatios[s.aspect_ratio].name == "screen" && kAspectRatios[s.aspect_ratio].width == 0);
     CHECK(s.volume == 35 && s.mute && s.mouse_sensitivity == 2.5f && s.invert_mouse_y);
+    CHECK(!s.launcher_ambience && !s.launcher_menu_sounds);
 
     // Nonsense keeps the default and is reported
     s = parse_settings("[video]\nmode = big\nwindow_size = 0x0\nfullscreen_size = 1920\nmonitor = -1\nvsync =\n"
@@ -340,7 +341,7 @@ void test_options() {
     const std::vector<ScreenSize> modes = {{640, 480}, {1920, 1080}, {1280, 1024}, {1920, 1080}, {3840, 2160}, {1366, 768}};
     const auto list = [&](const Settings& s) { return list_options(s, 2, {2560, 1440}, modes); };
     const std::vector<Option> options = list(Settings{});
-    CHECK(options.size() == 19);
+    CHECK(options.size() == 21);
     for (std::size_t i = 0; i < options.size(); ++i) {
         CHECK(options[i].choices.size() >= 2);
         for (std::size_t c = 0; c < options[i].choices.size(); ++c) {

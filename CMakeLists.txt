@@ -173,6 +173,8 @@ add_executable(b2_launcher WIN32
     src/tools/b2_launcher/main.cpp
     src/tools/b2_launcher/launcher.cpp
     src/tools/b2_launcher/canvas.cpp
+    src/tools/b2_launcher/sound.cpp
+    src/tools/b2_launcher/synth.cpp
     src/tools/b2_launcher/launcher.rc
 )
 target_link_libraries(b2_launcher PRIVATE b2_install b2_gfx b2_platform b2_common b2_warnings d2d1 d3d11 dxgi dwrite dxguid)
@@ -246,6 +248,14 @@ add_executable(b2_install_tests
 )
 target_link_libraries(b2_install_tests PRIVATE b2_install b2_common b2_warnings)
 add_test(NAME b2_install_tests COMMAND b2_install_tests)
+
+add_executable(b2_launcher_tests
+    tests/test_launcher_sound.cpp
+    src/tools/b2_launcher/synth.cpp
+)
+target_include_directories(b2_launcher_tests PRIVATE src)
+target_link_libraries(b2_launcher_tests PRIVATE b2_common b2_warnings)
+add_test(NAME b2_launcher_tests COMMAND b2_launcher_tests)
 
 add_executable(b2_fs_tests
     tests/test_hle_fs.cpp

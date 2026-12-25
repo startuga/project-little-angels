@@ -52,6 +52,8 @@ struct Settings {
 
     u32 volume = 100;  // Percent
     bool mute = false;
+    bool launcher_ambience = true;  // The launcher has its own sounds. They follow the volume too.
+    bool launcher_menu_sounds = true;
 
     float mouse_sensitivity = 1.0f;
     bool invert_mouse_y = false;
