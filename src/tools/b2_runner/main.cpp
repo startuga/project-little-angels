@@ -104,10 +104,8 @@ static int fail(const std::string& message) {
 static void apply_settings(const b2::platform::Settings& s) {
     auto& gfx = b2::gfx::nvn_config();
     gfx.window_mode = s.window_mode;
-    gfx.window_width = s.window_width;
-    gfx.window_height = s.window_height;
-    gfx.fullscreen_width = s.fullscreen_width;
-    gfx.fullscreen_height = s.fullscreen_height;
+    gfx.width = s.resolution_width;
+    gfx.height = s.resolution_height;
     gfx.shape_width = b2::platform::kAspectRatios[s.aspect_ratio].width;
     gfx.shape_height = b2::platform::kAspectRatios[s.aspect_ratio].height;
     gfx.internal_height = s.internal_height;

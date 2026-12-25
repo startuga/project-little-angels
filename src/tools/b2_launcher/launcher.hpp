@@ -44,7 +44,7 @@ public:
 
 private:
     enum class Screen { Menu, Install, Options, Progress, Starting };
-    enum class Entry { Play, Install, Rebuild, Options, Quit };
+    enum class Entry { Play, Install, Rebuild, Options, Quit, GameOptions, LauncherOptions };
     enum Slot { kXci, kUpdate, kKeys, kFolder, kSlots };
     struct Installation;
     struct GpuCheck;
@@ -61,10 +61,10 @@ private:
     };
 
     void select(const Spot& spot);
-    void show_menu(Entry selected);
+    void show_menu(Entry selected);  // The one that has this entry
     void open_install();
     bool warn_about_gpu();
-    void open_options();
+    void open_options(Entry page);
     void read_settings();
     void update_sound();
     void change_option(int direction);
@@ -84,6 +84,7 @@ private:
 
     bool can_start() const;
     int rows() const;
+    bool in_main_menu() const { return entries_.back() == Entry::Quit; }  // Not in the one behind OPTIONS
     void draw_menu(Canvas& canvas);
     void draw_install(Canvas& canvas);
     void draw_options(Canvas& canvas);
@@ -115,7 +116,8 @@ private:
     bool gpu_warned_ = false;
 
     std::unique_ptr<platform::SettingsFile> settings_;  // Of the installed game
-    std::vector<platform::Option> options_;
+    Entry options_page_ = Entry::GameOptions;
+    std::vector<platform::Option> options_;  // Of this page
     u32 monitors_ = 1;
 
     Sound sound_;

@@ -29,11 +29,9 @@ constexpr T vk_init(VkStructureType st) {
 void transition_raw(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, u32 levels, u32 layers, VkImageLayout old_l, VkImageLayout new_l);
 
 struct VkContextConfig {
-    u32 width = 1280;
-    u32 height = 720;
     b2::platform::WindowMode window_mode = b2::platform::WindowMode::Window;
-    u32 fullscreen_width = 0;  // 0 = the monitor's own resolution
-    u32 fullscreen_height = 0;
+    u32 width = 0;  // Of the window, or of the monitor in fullscreen mode; 0 = automatic
+    u32 height = 0;
     u32 monitor = 1;  // 1 = main monitor
     bool vsync = true;
     bool every_picture = false;  // With vsync, none is left out when they come faster than the screen takes them

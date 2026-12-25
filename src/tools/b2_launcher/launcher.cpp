@@ -138,9 +138,13 @@ Launcher::~Launcher() {
 
 void Launcher::show_menu(Entry selected) {
     entries_.clear();
-    if (!game_.empty()) entries_.insert(entries_.end(), {Entry::Play, Entry::Options});
-    if (can_install_) entries_.insert(entries_.end(), {Entry::Install, Entry::Rebuild});
-    entries_.push_back(Entry::Quit);
+    if (selected == Entry::GameOptions || selected == Entry::LauncherOptions) {
+        entries_ = {Entry::GameOptions, Entry::LauncherOptions};
+    } else {
+        if (!game_.empty()) entries_.insert(entries_.end(), {Entry::Play, Entry::Options});
+        if (can_install_) entries_.insert(entries_.end(), {Entry::Install, Entry::Rebuild});
+        entries_.push_back(Entry::Quit);
+    }
     screen_ = Screen::Menu;
     const auto it = std::ranges::find(entries_, selected);
     selected_ = it == entries_.end() ? 0 : static_cast<int>(it - entries_.begin());
@@ -176,16 +180,22 @@ void Launcher::press(Action action) {
     if (const int count = rows(), before = selected_; count > 0) {
         if (action == Action::Up) selected_ = (selected_ + count - 1) % count;
         if (action == Action::Down) selected_ = (selected_ + 1) % count;
-        if (action == Action::Back && screen_ == Screen::Menu) selected_ = count - 1;  // Quit is the last one
+        if (action == Action::Back && screen_ == Screen::Menu && in_main_menu()) selected_ = count - 1;  // Quit is the last one
         if (selected_ != before) sound_.play(Effect::Move);
     }
     switch (screen_) {
         case Screen::Menu:
+            if (action == Action::Back && !in_main_menu()) {
+                sound_.play(Effect::Back);
+                show_menu(Entry::Options);
+            }
             if (action != Action::Ok) break;
             sound_.play(entries_[static_cast<usize>(selected_)] == Entry::Quit ? Effect::Back : Effect::Enter);
             switch (entries_[static_cast<usize>(selected_)]) {
                 case Entry::Play: play(); break;
-                case Entry::Options: open_options(); break;
+                case Entry::Options: show_menu(Entry::GameOptions); break;
+                case Entry::GameOptions:
+                case Entry::LauncherOptions: open_options(entries_[static_cast<usize>(selected_)]); break;
                 case Entry::Install: open_install(); break;
                 case Entry::Rebuild: open_rebuild(); break;
                 case Entry::Quit: finished_ = true; break;
@@ -206,7 +216,7 @@ void Launcher::press(Action action) {
             if (action == Action::Right || action == Action::Ok) change_option(1);
             if (action == Action::Back) {
                 sound_.play(Effect::Back);
-                if (save_options()) show_menu(Entry::Options);
+                if (save_options()) show_menu(options_page_);
             }
             break;
         case Screen::Progress:
@@ -445,8 +455,9 @@ void Launcher::read_settings() {
     if (!game_.empty()) settings_ = std::make_unique<platform::SettingsFile>(game_ / install::kSettingsFile);
 }
 
-void Launcher::open_options() {
+void Launcher::open_options(Entry page) {
     read_settings();
+    options_page_ = page;
     screen_ = Screen::Options;
     selected_ = 0;
     change_option(0);
@@ -456,6 +467,7 @@ void Launcher::change_option(int direction) {
     if (direction != 0) {
         const platform::Option& o = options_[static_cast<usize>(selected_)];
         const usize count = o.choices.size();
+        if (count == 1) return;
         const usize next = (o.current + (direction > 0 ? 1 : count - 1)) % count;
         sound_.play(Effect::Move);
         settings_->set(o.section, o.key, o.choices[next].value);
@@ -470,6 +482,7 @@ void Launcher::change_option(int direction) {
         SDL_free(displays);
     }
     options_ = platform::list_options(s, monitors_, {static_cast<u32>(area.w), static_cast<u32>(area.h)}, monitor_modes(area));
+    std::erase_if(options_, [&](const platform::Option& o) { return (o.section == "launcher") != (options_page_ == Entry::LauncherOptions); });
 }
 
 bool Launcher::save_options() {
@@ -568,6 +581,8 @@ void Launcher::draw_menu(Canvas& canvas) {
             case Entry::Options: return "OPTIONS";
             case Entry::Install: return "INSTALL";
             case Entry::Rebuild: return "REBUILD";
+            case Entry::GameOptions: return "GAME";
+            case Entry::LauncherOptions: return "LAUNCHER";
             default: return "QUIT";
         }
     };
@@ -587,7 +602,9 @@ void Launcher::draw_menu(Canvas& canvas) {
     const auto help = [&]() -> std::string {
         switch (entries_[static_cast<usize>(selected_)]) {
             case Entry::Play: return "Play Bayonetta 2.";
-            case Entry::Options: return "Change the screen, the language, the sound and the mouse.";
+            case Entry::Options: return "Options of the game and of this launcher.";
+            case Entry::GameOptions: return "Change the screen, the language, the sound and the mouse of the game.";
+            case Entry::LauncherOptions: return "Change the sounds of this launcher.";
             case Entry::Install: return game_.empty() ? "Install the game from your own dumps." : "Install the game again or in another folder.";
             case Entry::Rebuild: return game_.empty() ? "Bring an installed game to this version: choose its folder." : "Bring the installed game to this version, without the dumps.";
             default: return "Close the launcher.";
@@ -628,7 +645,7 @@ void Launcher::draw_install(Canvas& canvas) {
 
 void Launcher::draw_options(Canvas& canvas) {
     canvas.magic_circle(kWidth / 2, 355, 560, 0.30f);
-    canvas.page_title("OPTIONS");
+    canvas.page_title(options_page_ == Entry::LauncherOptions ? "LAUNCHER OPTIONS" : "GAME OPTIONS");
     constexpr float kTop = 112, kBottom = 582;
     constexpr float kGap = 6;  // Between the rows. The tails of the letters may use it.
     const float step = std::min(44.0f, (kBottom - kTop) / static_cast<float>(options_.size())), row_height = step - kGap;
@@ -640,12 +657,13 @@ void Launcher::draw_options(Canvas& canvas) {
         const Rect box{kRowLeft, kTop + step * static_cast<float>(i), kRowWidth, row_height};
         const float middle = box.y + row_height / 2;
         const Rect left{box.x + 560, box.y, 50, row_height}, right{box.x + 960, box.y, 50, row_height};
+        const bool fixed = o.choices.size() == 1;
         canvas.row(box, on);
         canvas.text(o.label, {box.x + 90, box.y - kGap / 2, 450, step}, {.size = letters, .color = on ? kBright : kDim, .spacing = 0.8f, .shorten = true});
         canvas.text(o.choices[o.current].label, {left.x + 50, box.y - kGap / 2, right.x - left.x - 50, step},
-                    {.size = letters, .color = on ? kBright : Color{0.58f, 0.80f, 0.92f, 1}, .align = Align::Center, .shorten = true});
+                    {.size = letters, .color = on == fixed ? Color{0.58f, 0.80f, 0.92f, 1} : on ? kBright : kDim, .align = Align::Center, .shorten = true});
         spots_.push_back({box, index, std::nullopt});
-        if (!on) continue;
+        if (!on || fixed) continue;
         canvas.arrow(left.x + 25, middle, false, 1);
         canvas.arrow(right.x + 25, middle, true, 1);
         spots_.push_back({left, index, Action::Left});
@@ -696,11 +714,13 @@ void Launcher::draw_hints(Canvas& canvas, const Buttons& buttons) {
         if (message_->question) hints.push_back({"Back", buttons.back, Action::Back});
         hints.push_back({"OK", buttons.ok, Action::Ok});
     } else if (screen_ == Screen::Menu) {
+        if (!in_main_menu()) hints.push_back({"Back", buttons.back, Action::Back});
         hints.push_back({"OK", buttons.ok, Action::Ok});
     } else if (screen_ == Screen::Install) {
         hints = {{"Back", buttons.back, Action::Back}, {selected_ == kSlots ? "Install" : "Choose", buttons.ok, Action::Ok}};
     } else if (screen_ == Screen::Options) {
-        hints = {{"Back", buttons.back, Action::Back}, {"Change", buttons.ok, Action::Ok}};
+        hints.push_back({"Back", buttons.back, Action::Back});
+        if (options_[static_cast<usize>(selected_)].choices.size() > 1) hints.push_back({"Change", buttons.ok, Action::Ok});
     } else if (screen_ == Screen::Progress && !installation_->cancel) {
         hints = {{"Stop", buttons.back, Action::Back}};
     }

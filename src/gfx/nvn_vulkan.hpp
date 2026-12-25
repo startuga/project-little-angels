@@ -11,11 +11,9 @@ namespace b2::gfx {
 inline constexpr u32 kGameFrameRate = 60;
 
 struct NvnBackendConfig {
-    u32 window_width = 1280;
-    u32 window_height = 720;
     b2::platform::WindowMode window_mode = b2::platform::WindowMode::Window;
-    u32 fullscreen_width = 0;   // 0 = the monitor's own resolution
-    u32 fullscreen_height = 0;
+    u32 width = 0;              // Of the window, or of the monitor in fullscreen mode; 0 = automatic
+    u32 height = 0;
     u32 monitor = 1;            // 1 = main monitor
     bool vsync = true;
     u32 internal_height = 720;  // The game draws at 1280x720; more is sharper

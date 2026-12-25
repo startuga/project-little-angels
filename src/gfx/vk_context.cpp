@@ -61,22 +61,33 @@ void paint_black(SDL_Window* window) {
 VkContext::~VkContext() { shutdown(); }
 
 bool VkContext::create_window(std::string& err) {
+    using namespace b2::platform;
+    SDL_DisplayID display = SDL_GetPrimaryDisplay();
+    int num_displays = 0;
+    if (SDL_DisplayID* displays = SDL_GetDisplays(&num_displays)) {
+        if (cfg_.monitor >= 1 && cfg_.monitor <= static_cast<u32>(num_displays)) display = displays[cfg_.monitor - 1];
+        else std::fprintf(stderr, "[b2_gfx] WARNING: there is no monitor %u, using the main one.\n", cfg_.monitor);
+        SDL_free(displays);
+    }
+    int w = kWindowWidth, h = kWindowHeight;
+    if (cfg_.width != 0 && cfg_.window_mode != WindowMode::Fullscreen) {
+        const int wanted_w = static_cast<int>(cfg_.width), wanted_h = static_cast<int>(cfg_.height);
+        const SDL_DisplayMode* desktop = SDL_GetDesktopDisplayMode(display);
+        if (desktop && (wanted_w > desktop->w || wanted_h > desktop->h)) {
+            std::fprintf(stderr, "[b2_gfx] WARNING: a window of %dx%d does not fit in the monitor, using %dx%d.\n", wanted_w, wanted_h, w, h);
+        } else {
+            w = wanted_w;
+            h = wanted_h;
+        }
+    }
     // Hidden until it is in place, in the right mode and with a graphics card that can draw in it
-    window_ = SDL_CreateWindow(cfg_.title.c_str(), static_cast<int>(cfg_.width), static_cast<int>(cfg_.height),
-                               SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN);
+    window_ = SDL_CreateWindow(cfg_.title.c_str(), w, h, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN);
     if (!window_) {
         err = std::string("SDL_CreateWindow failed: ") + SDL_GetError();
         return false;
     }
-    int num_displays = 0;
-    if (SDL_DisplayID* displays = SDL_GetDisplays(&num_displays)) {
-        const bool found = cfg_.monitor >= 1 && cfg_.monitor <= static_cast<u32>(num_displays);
-        if (!found) std::fprintf(stderr, "[b2_gfx] WARNING: there is no monitor %u, using the main one.\n", cfg_.monitor);
-        const SDL_DisplayID display = found ? displays[cfg_.monitor - 1] : SDL_GetPrimaryDisplay();
-        const int centered = static_cast<int>(SDL_WINDOWPOS_CENTERED_DISPLAY(display));
-        SDL_SetWindowPosition(window_, centered, centered);
-        SDL_free(displays);
-    }
+    const int centered = static_cast<int>(SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+    SDL_SetWindowPosition(window_, centered, centered);
     set_window_mode(cfg_.window_mode);
     return true;
 }
@@ -105,13 +116,16 @@ void VkContext::set_window_mode(b2::platform::WindowMode mode) {
         const SDL_DisplayID display = SDL_GetDisplayForWindow(window_);
         const SDL_DisplayMode* desktop = SDL_GetDesktopDisplayMode(display);
         if (mode == WindowMode::Fullscreen && desktop) {
-            const int w = cfg_.fullscreen_width ? static_cast<int>(cfg_.fullscreen_width) : desktop->w;
-            const int h = cfg_.fullscreen_height ? static_cast<int>(cfg_.fullscreen_height) : desktop->h;
-            if (SDL_GetClosestFullscreenDisplayMode(display, w, h, 0.0f, false, &closest)) wanted = &closest;
-            if (!wanted || wanted->w != w || wanted->h != h) {
-                std::fprintf(stderr, "[b2_gfx] WARNING: the monitor has no %dx%d mode, using %dx%d.\n", w, h,
-                             wanted ? wanted->w : desktop->w, wanted ? wanted->h : desktop->h);
+            const auto find = [&](int w, int h) {
+                if (SDL_GetClosestFullscreenDisplayMode(display, w, h, 0.0f, false, &closest) && closest.w == w && closest.h == h) wanted = &closest;
+            };
+            if (cfg_.width != 0) {
+                find(static_cast<int>(cfg_.width), static_cast<int>(cfg_.height));
+                if (!wanted) {
+                    std::fprintf(stderr, "[b2_gfx] WARNING: the monitor has no %ux%u mode, using %dx%d.\n", cfg_.width, cfg_.height, desktop->w, desktop->h);
+                }
             }
+            if (!wanted) find(desktop->w, desktop->h);
         }
         ok = SDL_SetWindowFullscreenMode(window_, wanted) && SDL_SetWindowFullscreen(window_, true);
         SDL_HideCursor();
@@ -301,7 +315,9 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
 
     if (!headless_) {
         SDL_ShowWindow(window_);
-        if (!create_swapchain(cfg.width, cfg.height, err)) return false;
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(window_, &w, &h);
+        if (!create_swapchain(static_cast<u32>(std::max(w, 1)), static_cast<u32>(std::max(h, 1)), err)) return false;
     }
     b2::platform::input_init(window_);
 

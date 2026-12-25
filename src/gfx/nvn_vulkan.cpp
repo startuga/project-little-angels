@@ -845,11 +845,9 @@ struct NvnVulkanEngine {
         if (initialized) return;
         const auto& cfg = nvn_config();
         VkContextConfig vcfg{};
-        vcfg.width = cfg.window_width;
-        vcfg.height = cfg.window_height;
         vcfg.window_mode = cfg.window_mode;
-        vcfg.fullscreen_width = cfg.fullscreen_width;
-        vcfg.fullscreen_height = cfg.fullscreen_height;
+        vcfg.width = cfg.width;
+        vcfg.height = cfg.height;
         vcfg.monitor = cfg.monitor;
         vcfg.vsync = cfg.vsync;
         vcfg.every_picture = cfg.frame_rate != kGameFrameRate;

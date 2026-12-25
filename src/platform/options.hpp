@@ -23,7 +23,7 @@ struct Choice {
 struct Option {
     std::string_view section, key;  // In the settings file
     std::string_view label, help;
-    std::vector<Choice> choices;
+    std::vector<Choice> choices;  // Only one when another option leaves nothing to choose
     usize current = 0;  // What the settings have now. It is always one of the choices, also when the user wrote it by hand.
 };
 

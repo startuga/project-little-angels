@@ -189,7 +189,7 @@ void test_settings_text() {
     CHECK(problems.empty());
 
     Settings s = parse_settings("\xEF\xBB\xBF[game]\r\nmain = C:\\Jogos\\Ação; #1 = (En,Ja)\\main\r\nlanguage=ZH-hant\r\n"
-                                "[Video]\n  Mode =  Fullscreen \nwindow_size = 1920 x 1080\nfullscreen_size=2560x1440\n"
+                                "[Video]\n  Mode =  Fullscreen \nresolution = 2560 x 1440\n"
                                 "internal_resolution = 3840x2160\nshadow_resolution = 4X\nanisotropic_filtering = 16x\ncutscene_fps = 60\nfield_of_view = 65\naspect_ratio = Screen\n"
                                 "shadow_distance = 3x\nobject_distance = Max\nframe_rate = Unlimited\n"
                                 "monitor = 2\nvsync = no\n[audio]\n; volume = 5\nvolume = 35\nmute = on\n"
@@ -198,7 +198,7 @@ void test_settings_text() {
     CHECK(s.main_file == "C:\\Jogos\\Ação; #1 = (En,Ja)\\main");
     CHECK(s.language == "zh-Hant");
     CHECK(s.window_mode == WindowMode::Fullscreen && s.monitor == 2 && !s.vsync);
-    CHECK(s.window_width == 1920 && s.window_height == 1080 && s.fullscreen_width == 2560 && s.fullscreen_height == 1440);
+    CHECK(s.resolution_width == 2560 && s.resolution_height == 1440);
     CHECK(s.internal_height == 2160 && s.shadow_scale == 4 && s.anisotropy == 16 && s.cutscenes_60fps && s.field_of_view == 65);
     CHECK(s.shadow_distance == 3 && s.object_distance == 1000 && s.frame_rate == 0);
     CHECK(kAspectRatios[s.aspect_ratio].name == "screen" && kAspectRatios[s.aspect_ratio].width == 0);
@@ -206,7 +206,7 @@ void test_settings_text() {
     CHECK(!s.launcher_ambience && !s.launcher_menu_sounds);
 
     // Nonsense keeps the default and is reported
-    s = parse_settings("[video]\nmode = big\nwindow_size = 0x0\nfullscreen_size = 1920\nmonitor = -1\nvsync =\n"
+    s = parse_settings("[video]\nmode = big\nresolution = 0x0\nresolution = 1920\nmonitor = -1\nvsync =\n"
                        "[audio]\nvolume = 101\nvolume = 5O\n[mouse]\nsensitivity = nan\n[game]\nlanguage = pt\ncheats = on\nmain",
                        problems);
     CHECK(s == Settings{});
@@ -330,6 +330,29 @@ void test_settings_file() {
     }
     CHECK(SettingsFile(file).values().volume == 50);
     CHECK(read().find("\r\r") == std::string::npos);
+
+    // Files of older versions have two sizes. The one of the mode stays, and nothing else changes.
+    const auto adopted = [&](const std::string& mode, const std::string& window, const std::string& screen) {
+        std::ofstream(file, std::ios::binary) << "[video]\r\n; mine\r\nmode = " << mode << "\r\nwindow_size = " << window
+                                              << "\r\n; Resolution of the monitor in fullscreen mode: auto keeps the one it has, or for example 1920x1080\r\n"
+                                              << "fullscreen_size = " << screen << "\r\n; 1 is the main monitor\r\nmonitor = 2\r\n[audio]\r\nvolume = 20";
+        SettingsFile s(file);
+        s.save();
+        const std::string now = read();
+        CHECK(now.starts_with("[video]\r\n; mine\r\nmode = " + mode + "\r\n; What it is for depends on mode."));
+        CHECK(now.ends_with("\r\n; 1 is the main monitor\r\nmonitor = 2\r\n[audio]\r\nvolume = 20"));
+        CHECK(now.find("_size") == std::string::npos && now.find("; Resolution of") == std::string::npos);
+        SettingsFile again(file);
+        CHECK(again.values() == s.values());
+        again.save();
+        CHECK(read() == now);
+        return std::to_string(s.values().resolution_width) + "x" + std::to_string(s.values().resolution_height);
+    };
+    CHECK(adopted("borderless", "1920x1080", "1366x768") == "1920x1080");
+    CHECK(adopted("window", "1600x900", "auto") == "1600x900");
+    CHECK(adopted("fullscreen", "1600x900", "2560x1440") == "2560x1440");
+    CHECK(adopted("fullscreen", "1600x900", "auto") == "0x0");
+    CHECK(adopted("window", "1280x720", "2560x1440") == "0x0");  // It was not chosen: every file had it
     fs::remove_all(dir);
 }
 
@@ -341,7 +364,7 @@ void test_options() {
     const std::vector<ScreenSize> modes = {{640, 480}, {1920, 1080}, {1280, 1024}, {1920, 1080}, {3840, 2160}, {1366, 768}};
     const auto list = [&](const Settings& s) { return list_options(s, 2, {2560, 1440}, modes); };
     const std::vector<Option> options = list(Settings{});
-    CHECK(options.size() == 21);
+    CHECK(options.size() == 20);
     for (std::size_t i = 0; i < options.size(); ++i) {
         CHECK(options[i].choices.size() >= 2);
         for (std::size_t c = 0; c < options[i].choices.size(); ++c) {
@@ -354,42 +377,73 @@ void test_options() {
             CHECK(after.choices.size() == options[i].choices.size());
         }
     }
-    // The window fits in the monitor, and the monitor only offers what it can show in the shape of the game
-    CHECK(options[1].choices.back().value == "2560x1440");
-    CHECK(options[2].choices.size() == 4);
-    CHECK(options[2].choices[1].value == "1366x768");
-    for (const int i : {3, 4, 5, 6, 7, 8, 9, 10, 11}) CHECK(options[i].current == 0 && options[i].choices[0].value == "original");  // What the game has on the console
-    CHECK(options[3].choices.size() == 4 && options[3].choices[1].value == "21:9" && options[3].choices.back().value == "screen");
-    CHECK(options[4].choices.size() == 8 && options[4].choices.back().value == "7680x4320");
-    CHECK(options[5].choices[0].label == "Original (1024)" && options[5].choices.back().label == "8x (8192)");
-    CHECK(options[6].choices.size() == 4 && options[6].choices.back().value == "4x");
-    CHECK(options[7].choices.size() == 5 && options[7].choices[1].value == "2x" && options[7].choices.back().value == "max");
-    CHECK(options[8].choices.size() == 5 && options[8].choices.back().value == "16x");
-    CHECK(options[9].choices.size() == 8 && options[9].choices[2].value == "120" && options[9].choices.back().value == "unlimited");
-    CHECK(options[10].choices.size() == 2 && options[10].choices.back().value == "60");
-    CHECK(options[11].choices.size() == 5 && options[11].choices[0].label == "Original (50°)" && options[11].choices.back().value == "70");
-
-    // The driver can offer sizes above the one of the monitor (DSR), some of them not exactly 16:9
-    const std::vector<Option> dsr = list_options(Settings{}, 1, {3840, 2160}, {{3840, 2160}, {4096, 2160}, {5431, 3055}, {7680, 4320}});
-    CHECK(dsr[2].choices.size() == 4 && dsr[2].choices[2].value == "5431x3055" && dsr[2].choices[3].value == "7680x4320");
-
-    const std::vector<Option> ultrawide = list_options(Settings{}, 1, {3440, 1440}, {{1920, 1080}, {2560, 1080}, {2560, 1600}, {3440, 1440}});
-    CHECK(ultrawide[1].choices.back().value == "3440x1440");
-    CHECK(ultrawide[2].choices.size() == 4 && ultrawide[2].choices[2].value == "2560x1080" && ultrawide[2].choices[3].value == "3440x1440");
+    for (const int i : {2, 3, 4, 5, 6, 7, 8, 9, 10}) CHECK(options[i].current == 0 && options[i].choices[0].value == "original");  // What the game has on the console
+    CHECK(options[2].choices.size() == 4 && options[2].choices[1].value == "21:9" && options[2].choices.back().value == "screen");
+    CHECK(options[3].choices.size() == 8 && options[3].choices.back().value == "7680x4320");
+    CHECK(options[4].choices[0].label == "Original (1024)" && options[4].choices.back().label == "8x (8192)");
+    CHECK(options[5].choices.size() == 4 && options[5].choices.back().value == "4x");
+    CHECK(options[6].choices.size() == 5 && options[6].choices[1].value == "2x" && options[6].choices.back().value == "max");
+    CHECK(options[7].choices.size() == 5 && options[7].choices.back().value == "16x");
+    CHECK(options[8].choices.size() == 8 && options[8].choices[2].value == "120" && options[8].choices.back().value == "unlimited");
+    CHECK(options[9].choices.size() == 2 && options[9].choices.back().value == "60");
+    CHECK(options[10].choices.size() == 5 && options[10].choices[0].label == "Original (50°)" && options[10].choices.back().value == "70");
 
     // Values written by hand stay selected
     Settings odd;
-    odd.window_width = 1500;
-    odd.window_height = 850;
+    odd.resolution_width = 1500;
+    odd.resolution_height = 850;
     odd.monitor = 3;
     odd.volume = 37;
     odd.mouse_sensitivity = 1.1f;
     const std::vector<Option> custom = list(odd);
     CHECK(custom[1].choices[custom[1].current].value == "1500x850");
-    CHECK(custom[12].choices[custom[12].current].value == "3");
-    CHECK(custom[15].choices[custom[15].current].value == "37");
-    CHECK(custom[17].choices[custom[17].current].value == "1.1");
-    CHECK(custom[15].choices[custom[15].current - 1].value == "35");
+    CHECK(custom[11].choices[custom[11].current].value == "3");
+    CHECK(custom[14].choices[custom[14].current].value == "37");
+    CHECK(custom[16].choices[custom[16].current].value == "1.1");
+    CHECK(custom[14].choices[custom[14].current - 1].value == "35");
+}
+
+// One resolution: of the window, or of the monitor in fullscreen mode
+void test_resolution_option() {
+    using namespace b2::platform;
+    const auto list = [](WindowMode mode, ScreenSize wanted, ScreenSize desktop, const std::vector<ScreenSize>& modes) {
+        Settings s;
+        s.window_mode = mode;
+        s.resolution_width = wanted.width;
+        s.resolution_height = wanted.height;
+        return list_options(s, 1, desktop, modes)[1];
+    };
+    const auto chosen = [](const Option& o) { return o.choices[o.current].value + " " + o.choices[o.current].label; };
+    const std::vector<ScreenSize> modes = {{640, 480}, {1920, 1080}, {1280, 1024}, {1920, 1080}, {2560, 1440}, {1366, 768}, {1920, 1200}};
+    const ScreenSize desktop{2560, 1440};
+    using enum WindowMode;
+
+    // The window fits in the monitor, and the monitor only offers what it can show in the shape of the game
+    Option o = list(Window, {}, desktop, modes);
+    CHECK(o.key == "resolution" && chosen(o) == "auto Automatic (1280 x 720)" && o.choices.back().value == "2560x1440");
+    o = list(Fullscreen, {}, desktop, modes);
+    CHECK(chosen(o) == "auto Automatic (2560 x 1440)" && o.choices.size() == 4 && o.choices[1].value == "1366x768");
+
+    // The same one goes from mode to mode while the mode can use it. Otherwise it counts as automatic, but is not forgotten.
+    for (const WindowMode mode : {Window, Fullscreen}) CHECK(chosen(list(mode, {1920, 1080}, desktop, modes)) == "1920x1080 1920 x 1080");
+    CHECK(chosen(list(Window, {1600, 900}, desktop, modes)) == "1600x900 1600 x 900");
+    CHECK(chosen(list(Fullscreen, {1600, 900}, desktop, modes)) == "auto Automatic (2560 x 1440)");
+    CHECK(chosen(list(Window, {3840, 2160}, desktop, modes)) == "auto Automatic (1280 x 720)");
+    CHECK(chosen(list(Fullscreen, {1920, 1200}, desktop, modes)) == "1920x1200 1920 x 1200");  // Written by hand
+    for (const ScreenSize wanted : {ScreenSize{}, {1920, 1080}, {7680, 4320}}) {
+        o = list(Borderless, wanted, desktop, modes);
+        CHECK(o.choices.size() == 1 && o.choices[0].label == "2560 x 1440");
+        CHECK(o.choices[0].value == (wanted.width == 0 ? "auto" : std::to_string(wanted.width) + "x" + std::to_string(wanted.height)));
+    }
+
+    // The driver can offer sizes above the one of the monitor (DSR), some of them not exactly 16:9
+    o = list(Fullscreen, {7680, 4320}, {3840, 2160}, {{3840, 2160}, {4096, 2160}, {5431, 3055}, {7680, 4320}});
+    CHECK(o.choices.size() == 4 && o.choices[2].value == "5431x3055" && chosen(o) == "7680x4320 7680 x 4320");
+
+    const std::vector<ScreenSize> ultrawide = {{1920, 1080}, {2560, 1080}, {2560, 1600}, {3440, 1440}};
+    CHECK(list(Window, {}, {3440, 1440}, ultrawide).choices.back().value == "3440x1440");
+    o = list(Fullscreen, {}, {3440, 1440}, ultrawide);
+    CHECK(o.choices.size() == 4 && o.choices[2].value == "2560x1080" && o.choices[3].value == "3440x1440");
 }
 
 int main() {
@@ -403,6 +457,7 @@ int main() {
     test_changing_one_setting();
     test_settings_file();
     test_options();
+    test_resolution_option();
     if (g_fails == 0) {
         std::printf("[b2_platform_tests] ALL PASSED!\n");
         return 0;

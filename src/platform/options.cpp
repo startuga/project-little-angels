@@ -9,16 +9,7 @@ namespace b2::platform {
 namespace {
 
 std::string written(ScreenSize s) { return std::to_string(s.width) + "x" + std::to_string(s.height); }
-
-std::vector<Choice> size_choices(std::vector<ScreenSize> sizes, ScreenSize current) {
-    if (current.width != 0) sizes.push_back(current);
-    std::ranges::sort(sizes);
-    const auto repeated = std::ranges::unique(sizes);
-    sizes.erase(repeated.begin(), repeated.end());
-    std::vector<Choice> out;
-    for (const ScreenSize s : sizes) out.push_back({written(s), std::to_string(s.width) + " x " + std::to_string(s.height)});
-    return out;
-}
+std::string shown(ScreenSize s) { return std::to_string(s.width) + " x " + std::to_string(s.height); }
 
 std::string written(float v) {
     char text[32];
@@ -29,6 +20,29 @@ std::string written(float v) {
 bool is_wide(ScreenSize s) {  // 16:9, the shape of the picture of the game, or from 21:9 on; 1366x768 counts too
     const float shape = static_cast<float>(s.width) / static_cast<float>(s.height);
     return (shape > 1.76f && shape < 1.79f) || shape > 2.3f;
+}
+
+// What the one resolution can be in this mode. One that this mode cannot use stays in the settings for the others, and here
+// it counts as automatic, as in the game.
+std::vector<Choice> resolutions(const Settings& s, ScreenSize desktop, const std::vector<ScreenSize>& modes) {
+    const ScreenSize wanted{s.resolution_width, s.resolution_height};
+    if (s.window_mode == WindowMode::Borderless) return {{wanted.width == 0 ? "auto" : written(wanted), shown(desktop)}};
+    const bool window = s.window_mode == WindowMode::Window;
+    std::vector<ScreenSize> sizes;
+    if (window) {
+        for (const ScreenSize size : {ScreenSize{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3200, 1800}, {3840, 2160},
+                                      {1720, 720}, {2560, 1080}, {3440, 1440}, {3840, 1080}, {5120, 1440}, wanted}) {  // The second line is for wider pictures
+            if (size.width != 0 && size.width <= desktop.width && size.height <= desktop.height) sizes.push_back(size);
+        }
+    } else {
+        std::ranges::copy_if(modes, std::back_inserter(sizes), [&](ScreenSize m) { return m == wanted || (m.height >= 720 && is_wide(m)); });
+    }
+    std::ranges::sort(sizes);
+    const auto repeated = std::ranges::unique(sizes);
+    sizes.erase(repeated.begin(), repeated.end());
+    std::vector<Choice> out = {{"auto", "Automatic (" + shown(window ? ScreenSize{kWindowWidth, kWindowHeight} : desktop) + ")"}};
+    for (const ScreenSize size : sizes) out.push_back({written(size), shown(size)});
+    return out;
 }
 
 }  // namespace
@@ -48,21 +62,10 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     add("video", "mode", "Screen Mode", "Alt+Enter switches between the window and the full screen while playing.",
         {{"window", "Window"}, {"borderless", "Borderless"}, {"fullscreen", "Fullscreen"}}, kModes[static_cast<usize>(s.window_mode)]);
 
-    std::vector<ScreenSize> windows;
-    for (const ScreenSize size : {ScreenSize{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3200, 1800}, {3840, 2160},
-                                  {1720, 720}, {2560, 1080}, {3440, 1440}, {3840, 1080}, {5120, 1440}}) {  // For wider pictures
-        if (size.width <= desktop.width && size.height <= desktop.height) windows.push_back(size);
-    }
-    const ScreenSize window{s.window_width, s.window_height};
-    add("video", "window_size", "Window Size", "Size of the picture in window mode.", size_choices(windows, window), written(window));
-
-    std::vector<ScreenSize> screens;
-    std::ranges::copy_if(modes, std::back_inserter(screens), [](ScreenSize m) { return m.height >= 720 && is_wide(m); });
-    const ScreenSize screen{s.fullscreen_width, s.fullscreen_height};
-    std::vector<Choice> screen_choices = size_choices(screens, screen);
-    screen_choices.insert(screen_choices.begin(), {"auto", "Automatic"});
-    add("video", "fullscreen_size", "Fullscreen Resolution", "Resolution of the monitor in fullscreen mode. Automatic keeps the one it has.",
-        std::move(screen_choices), screen.width == 0 ? "auto" : written(screen));
+    constexpr std::string_view kResolutionHelp[] = {"Size of the window.", "Borderless always has the resolution of the monitor.",
+                                                    "The monitor changes to it while playing. Automatic keeps the one it has."};
+    add("video", "resolution", "Resolution", kResolutionHelp[static_cast<usize>(s.window_mode)], resolutions(s, desktop, modes),
+        written({s.resolution_width, s.resolution_height}));
 
     std::vector<Choice> shapes;
     for (const AspectRatio& r : kAspectRatios) shapes.push_back({std::string(r.name), std::string(r.label)});
@@ -147,8 +150,9 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     add("mouse", "sensitivity", "Mouse Sensitivity", "Speed of the camera with the mouse.", std::move(speed_choices), written(s.mouse_sensitivity));
     add("mouse", "invert_y", "Invert Mouse", "Swaps up and down in the camera.", on_off, as_switch(s.invert_mouse_y));
 
-    add("launcher", "ambience", "Launcher Ambience", "The quiet sound behind the menus of this launcher.", on_off, as_switch(s.launcher_ambience));
-    add("launcher", "menu_sounds", "Launcher Menu Sounds", "The sounds of moving and choosing in this launcher.", on_off, as_switch(s.launcher_menu_sounds));
+    // The launcher shows this section on a page of its own
+    add("launcher", "ambience", "Ambience", "The quiet sound behind the menus of this launcher.", on_off, as_switch(s.launcher_ambience));
+    add("launcher", "menu_sounds", "Menu Sounds", "The sounds of moving and choosing in this launcher.", on_off, as_switch(s.launcher_menu_sounds));
     return out;
 }
 

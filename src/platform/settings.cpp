@@ -105,10 +105,9 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         return true;
     }
     if (is("video", "mode")) return parse_window_mode(value, s.window_mode);
-    if (is("video", "window_size")) return parse_size(value, s.window_width, s.window_height);
-    if (is("video", "fullscreen_size")) {
-        if (!same_text(value, "auto")) return parse_size(value, s.fullscreen_width, s.fullscreen_height);
-        s.fullscreen_width = s.fullscreen_height = 0;
+    if (is("video", "resolution")) {
+        if (!same_text(value, "auto")) return parse_size(value, s.resolution_width, s.resolution_height);
+        s.resolution_width = s.resolution_height = 0;
         return true;
     }
     if (is("video", "aspect_ratio")) {
@@ -182,6 +181,39 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
     return false;
 }
 
+constexpr std::string_view kAboutResolution =
+    "; What it is for depends on mode. window: the size of the window. fullscreen: the resolution the monitor changes to.\n"
+    "; borderless: the monitor keeps its own, and this is only the size of the window after Alt+Enter.\n"
+    "; auto is 1280x720 for the window and the own resolution of the monitor for fullscreen, or for example 1920x1080.\n"
+    "; What the monitor cannot show counts as auto.\n";
+
+// Files of before 2026-12-25 have one resolution for the window and another for fullscreen. The one of their mode stays.
+std::string with_one_resolution(std::string text) {
+    std::string_view section, mode, window, screen;
+    std::string out;
+    std::size_t place = std::string::npos;
+    bool done = false;
+    for_each_line(text, [&](const Line& line, std::size_t start, std::size_t end) {
+        if (!line.section.empty()) section = line.section;
+        const auto is = [&](std::string_view key) { return same_text(section, "video") && same_text(line.key, key); };
+        if (is("mode")) mode = line.value;
+        done |= is("resolution");
+        const std::string_view raw = std::string_view(text).substr(start, end - start + 1);
+        if (is("window_size")) window = line.value;
+        else if (is("fullscreen_size")) screen = line.value;
+        else if (!raw.starts_with("; Resolution of the monitor in fullscreen mode:")) {
+            out += raw;
+            return;
+        }
+        place = std::min(place, out.size());
+    });
+    if (window.empty() && screen.empty()) return text;
+    std::string_view kept = same_text(mode, "fullscreen") ? screen : window;
+    if (kept.empty() || kept == "1280x720") kept = "auto";
+    if (!done) out.insert(place, std::string(kAboutResolution) + "resolution = " + std::string(kept) + "\n");
+    return out;
+}
+
 }  // namespace
 
 bool parse_window_mode(std::string_view text, WindowMode& mode) {
@@ -197,7 +229,7 @@ bool is_game_language(std::string_view code) {
 }
 
 std::string default_settings_text() {
-    return R"(; Bayonetta 2 settings. Changes take effect the next time the game starts.
+    return std::string(R"(; Bayonetta 2 settings. Changes take effect the next time the game starts.
 ; Delete this file to go back to the default values.
 
 [game]
@@ -213,9 +245,7 @@ language = en-US
 ; window, borderless or fullscreen. Alt+Enter switches between the window and the full screen.
 ; borderless switches at once; fullscreen can take over a second when it changes the resolution of the monitor.
 mode = window
-window_size = 1280x720
-; Resolution of the monitor in fullscreen mode: auto keeps the one it has, or for example 1920x1080
-fullscreen_size = auto
+)").append(kAboutResolution) + R"(resolution = auto
 ; Shape of the picture: original (16:9), 21:9, 32:9 or screen. The wider ones show more at the sides, with the
 ; interface in the middle and black bars beside the few recorded movies. screen takes the shape that the window or
 ; the monitor has when the game starts, up to 32:9. If something looks wrong, go back to original.
@@ -317,6 +347,9 @@ SettingsFile::SettingsFile(std::filesystem::path path) : path_(std::move(path)) 
         text_.assign(std::istreambuf_iterator<char>(in), {});
         writable_ = in.good() || in.eof();
         std::erase(text_, '\r');  // save() writes them again
+        const std::string as_read = text_;
+        text_ = with_one_resolution(std::move(text_));
+        changed_ = text_ != as_read;
     } else {
         text_ = default_settings_text();
         changed_ = true;

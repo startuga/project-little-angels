@@ -447,7 +447,9 @@ void Canvas::page_title(std::string_view text) {
 
     const std::wstring w = wide(text);
     const auto layout = d.layout(w, {.size = 34, .spacing = 2.0f, .shorten = true}, 700, 70);
-    layout->SetFontSize(48, {0, 1});
+    for (UINT32 i = 0; i < w.size(); ++i) {
+        if (i == 0 || w[i - 1] == L' ') layout->SetFontSize(48, {i, 1});
+    }
     const auto letters = [&] { d.dc->DrawTextLayout({84, 28}, layout.Get(), d.solid({0.72f, 0.94f, 1.0f, 1}).Get()); };
     d.blurred(d.record(letters).Get(), 5);
     letters();
