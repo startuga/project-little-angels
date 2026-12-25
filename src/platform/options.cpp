@@ -109,8 +109,8 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     rates.front().label = "Original (60 fps)";
     rates.back().label = "Unlimited";
     add("video", "frame_rate", "Frame Rate", "Smoother movement while playing. If something looks wrong, go back to Original.", std::move(rates), as_rate(s.frame_rate));
-    add("video", "cutscene_fps", "Cutscenes", "Smoother cutscenes, except recorded movies. If something looks wrong, go back to Original.",
-        {{"original", "Original (30 fps)"}, {"60", "60 fps"}}, s.cutscenes_60fps ? "60" : "original");
+    add("video", "cutscene_fps", "Cutscene Frame Rate", "Recorded movies always stay at 30 fps. If something looks wrong, go back to Original.",
+        {{"original", "Original (30 fps)"}, {"60", "Same as Gameplay"}}, s.cutscenes_60fps ? "60" : "original");  // frame_rate adds to the 60 here too
     std::vector<Choice> views;
     for (const u32 v : kFieldsOfView) {
         const std::string degrees = std::to_string(v);

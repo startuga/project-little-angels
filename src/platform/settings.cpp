@@ -277,8 +277,8 @@ anisotropic_filtering = original
 ; cutscene_fps = 60. With vsync on there are never more than the monitor can show. If something looks wrong, go back to
 ; original.
 frame_rate = original
-; Pictures per second of the cutscenes: original (30) or 60. The few that are recorded movies stay at 30.
-; If something looks wrong, go back to original.
+; Pictures per second of the cutscenes: original (30) or 60. With 60 they also get the ones that frame_rate adds, so they
+; have as many as while playing. The few that are recorded movies stay at 30. If something looks wrong, go back to original.
 cutscene_fps = original
 ; Field of view while playing, in degrees from top to bottom: original (50), 55, 60, 65 or 70. The larger ones show
 ; more around the character. Cutscenes and menus keep their own. If something looks wrong, go back to original.
