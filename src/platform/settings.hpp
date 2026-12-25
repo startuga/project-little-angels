@@ -17,6 +17,12 @@ struct AspectRatio {
 };
 inline constexpr AspectRatio kAspectRatios[] = {
     {"original", "Original (16:9)", 16, 9}, {"21:9", "21:9", 64, 27}, {"32:9", "32:9", 32, 9}, {"screen", "Same as the Screen", 0, 0}};
+struct SoundOutput {
+    std::string_view name, label;
+    u32 channels;  // For which the game mixes its sound. 0 = as many as Windows plays.
+};
+inline constexpr SoundOutput kSoundOutputs[] = {{"original", "Original (5.1)", 6}, {"windows", "Same as Windows", 0}, {"mono", "Mono", 1}, {"stereo", "Stereo", 2},
+                                                {"2.1", "2.1", 3}, {"4.0", "4.0", 4}, {"7.1", "7.1", 8}};
 // Heights the game can draw at. The first one is the original. The width is that of 16:9, and more with other shapes.
 inline constexpr u32 kInternalHeights[] = {720, 1080, 1440, 1620, 2160, 2880, 3240, 4320};
 inline constexpr u32 kWindowWidth = 1280, kWindowHeight = 720;  // Unless another resolution is chosen for it
@@ -51,6 +57,7 @@ struct Settings {
 
     u32 volume = 100;  // Percent
     bool mute = false;
+    u32 sound_output = 0;  // Which one of kSoundOutputs
     bool launcher_ambience = true;  // The launcher has its own sounds. They follow the volume too.
     bool launcher_menu_sounds = true;
     bool launcher_borders = true;

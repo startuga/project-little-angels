@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <vector>
 
 namespace b2::platform {
 
@@ -12,12 +13,24 @@ AudioConfig& audio_config() {
     return cfg;
 }
 
+u32 channels_to_mix() {
+    if (audio_config().channels != 0) return audio_config().channels;
+    u32 channels = 6;
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        SDL_AudioSpec device{};
+        if (SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &device, nullptr)) channels = static_cast<u32>(std::clamp(device.channels, 1, 8));
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    }
+    // With 5 and 7 the game and Windows do not mean the same speakers, so SDL reduces the next larger one
+    return channels == 5 ? 6 : channels == 7 ? 8 : channels;
+}
+
 HostAudioOut::~HostAudioOut() { close(); }
 
 bool HostAudioOut::open(u32 sample_rate, u32 channels) {
     close();
     sample_rate_ = sample_rate ? sample_rate : 48000u;
-    channels_ = (channels >= 1u && channels <= 6u) ? channels : 2u;
+    channels_ = (channels >= 1u && channels <= 8u) ? channels : 2u;
 
     if (audio_config().muted) {
         open_ = true;
@@ -91,6 +104,13 @@ void HostAudioOut::set_volume(float vol) {
 
 void HostAudioOut::submit_pcm_s16(const void* data, std::size_t bytes) {
     if (!stream_ || !data || bytes == 0 || audio_config().muted) return;
+    std::vector<i16> both;
+    if (audio_config().channels == 1 && channels_ == 2) {  // The movies are never less than stereo
+        const auto* samples = static_cast<const i16*>(data);
+        both.assign(samples, samples + bytes / sizeof(i16));
+        for (std::size_t i = 0; i + 1 < both.size(); i += 2) both[i] = both[i + 1] = static_cast<i16>((both[i] + both[i + 1]) / 2);
+        data = both.data();
+    }
     SDL_PutAudioStreamData(static_cast<SDL_AudioStream*>(stream_), data, static_cast<int>(bytes));
 }
 

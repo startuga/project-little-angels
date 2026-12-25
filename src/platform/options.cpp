@@ -140,6 +140,10 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     for (const u32 v : percents) volumes.push_back({std::to_string(v), std::to_string(v) + "%"});
     add("audio", "volume", "Volume", "Volume of the whole game, and of this launcher.", std::move(volumes), std::to_string(s.volume));
     add("audio", "mute", "Mute", "No sound at all, in the game and in this launcher.", on_off, as_switch(s.mute));
+    std::vector<Choice> outputs;
+    for (const SoundOutput& o : kSoundOutputs) outputs.push_back({std::string(o.name), std::string(o.label)});
+    add("audio", "output", "Sound Output", "The speakers the game mixes its sound for. If something sounds wrong, go back to Original.",
+        std::move(outputs), kSoundOutputs[s.sound_output].name);
     std::vector<float> speeds = {s.mouse_sensitivity};
     for (float v = 0.25f; v <= 10; v += v < 3 ? 0.25f : 1.0f) {
         if (v != s.mouse_sensitivity) speeds.push_back(v);

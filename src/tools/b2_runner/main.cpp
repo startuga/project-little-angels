@@ -126,6 +126,7 @@ static void apply_settings(const b2::platform::Settings& s) {
     auto& audio = b2::platform::audio_config();
     audio.master_volume = static_cast<float>(s.volume) / 100.0f;
     audio.muted = s.mute;
+    audio.channels = b2::platform::kSoundOutputs[s.sound_output].channels;
     auto& input = b2::platform::input_config();
     input.mouse_sensitivity = s.mouse_sensitivity;
     input.invert_mouse_y = s.invert_mouse_y;

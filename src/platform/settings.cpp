@@ -173,6 +173,12 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
     if (is("video", "vsync")) return parse_switch(value, s.vsync);
     if (is("audio", "volume")) return parse_number<u32>(value, 0, 100, s.volume);
     if (is("audio", "mute")) return parse_switch(value, s.mute);
+    if (is("audio", "output")) {
+        const auto it = std::ranges::find_if(kSoundOutputs, [&](const SoundOutput& o) { return same_text(o.name, value); });
+        if (it == std::end(kSoundOutputs)) return false;
+        s.sound_output = static_cast<u32>(it - kSoundOutputs);
+        return true;
+    }
     if (is("launcher", "ambience")) return parse_switch(value, s.launcher_ambience);
     if (is("launcher", "menu_sounds")) return parse_switch(value, s.launcher_menu_sounds);
     if (is("launcher", "borders")) return parse_switch(value, s.launcher_borders);
@@ -293,6 +299,10 @@ vsync = on
 ; 0 to 100
 volume = 100
 mute = off
+; The speakers the game mixes its sound for: original (5.1), windows, mono, stereo, 2.1, 4.0 or 7.1. windows takes those
+; that are chosen in the sound settings of Windows. With more speakers than Windows has, the sound is put together again
+; for the ones it has. If something sounds wrong, go back to original.
+output = original
 
 [mouse]
 ; 0.1 to 20

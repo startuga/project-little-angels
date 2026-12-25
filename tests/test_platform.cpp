@@ -192,7 +192,7 @@ void test_settings_text() {
                                 "[Video]\n  Mode =  Fullscreen \nresolution = 2560 x 1440\n"
                                 "internal_resolution = 3840x2160\nshadow_resolution = 4X\nanisotropic_filtering = 16x\ncutscene_fps = 60\nfield_of_view = 65\naspect_ratio = Screen\n"
                                 "shadow_distance = 3x\nobject_distance = Max\nframe_rate = Unlimited\n"
-                                "monitor = 2\nvsync = no\n[audio]\n; volume = 5\nvolume = 35\nmute = on\n"
+                                "monitor = 2\nvsync = no\n[audio]\n; volume = 5\nvolume = 35\nmute = on\noutput = Stereo\n"
                                 "[mouse]\nsensitivity = 2.5\ninvert_y = TRUE\n[launcher]\nambience = off\nmenu_sounds = off\nborders = off\n"
                                 "[log]\nfile = off\nperformance = off\ngame_calls = off", problems);
     CHECK(problems.empty());
@@ -204,6 +204,7 @@ void test_settings_text() {
     CHECK(s.shadow_distance == 3 && s.object_distance == 1000 && s.frame_rate == 0);
     CHECK(kAspectRatios[s.aspect_ratio].name == "screen" && kAspectRatios[s.aspect_ratio].width == 0);
     CHECK(s.volume == 35 && s.mute && s.mouse_sensitivity == 2.5f && s.invert_mouse_y);
+    CHECK(kSoundOutputs[s.sound_output].channels == 2 && kSoundOutputs[Settings{}.sound_output].channels == 6);
     CHECK(!s.launcher_ambience && !s.launcher_menu_sounds && !s.launcher_borders);
     CHECK(!s.log && !s.log_performance && !s.log_game_calls);
 
@@ -366,7 +367,7 @@ void test_options() {
     const std::vector<ScreenSize> modes = {{640, 480}, {1920, 1080}, {1280, 1024}, {1920, 1080}, {3840, 2160}, {1366, 768}};
     const auto list = [&](const Settings& s) { return list_options(s, 2, {2560, 1440}, modes); };
     const std::vector<Option> options = list(Settings{});
-    CHECK(options.size() == 24);
+    CHECK(options.size() == 25);
     for (std::size_t i = 0; i < options.size(); ++i) {
         CHECK(options[i].choices.size() >= 2);
         for (std::size_t c = 0; c < options[i].choices.size(); ++c) {
@@ -389,6 +390,7 @@ void test_options() {
     CHECK(options[8].choices.size() == 8 && options[8].choices[2].value == "120" && options[8].choices.back().value == "unlimited");
     CHECK(options[9].choices.size() == 2 && options[9].choices.back().value == "60");
     CHECK(options[10].choices.size() == 5 && options[10].choices[0].label == "Original (50°)" && options[10].choices.back().value == "70");
+    CHECK(options[16].key == "output" && options[16].current == 0 && options[16].choices.size() == 7 && options[16].choices[0].label == "Original (5.1)");
 
     // Values written by hand stay selected
     Settings odd;
@@ -401,16 +403,16 @@ void test_options() {
     CHECK(custom[1].choices[custom[1].current].value == "1500x850");
     CHECK(custom[11].choices[custom[11].current].value == "3");
     CHECK(custom[14].choices[custom[14].current].value == "37");
-    CHECK(custom[16].choices[custom[16].current].value == "1.1");
+    CHECK(custom[17].choices[custom[17].current].value == "1.1");
     CHECK(custom[14].choices[custom[14].current - 1].value == "35");
 
     // Without a log there is nothing to choose for its parts, but what was chosen is not forgotten
     Settings no_log;
     no_log.log = no_log.log_performance = false;
     const std::vector<Option> parts = list(no_log);
-    CHECK(parts[21].key == "file" && parts[21].choices.size() == 2 && parts[21].choices[parts[21].current].value == "off");
-    CHECK(parts[22].choices.size() == 1 && parts[22].choices[0].value == "off" && parts[22].choices[0].label == "Off");
-    CHECK(parts[23].choices.size() == 1 && parts[23].choices[0].value == "on" && parts[23].choices[0].label == "Off");
+    CHECK(parts[22].key == "file" && parts[22].choices.size() == 2 && parts[22].choices[parts[22].current].value == "off");
+    CHECK(parts[23].choices.size() == 1 && parts[23].choices[0].value == "off" && parts[23].choices[0].label == "Off");
+    CHECK(parts[24].choices.size() == 1 && parts[24].choices[0].value == "on" && parts[24].choices[0].label == "Off");
 }
 
 // One resolution: of the window, or of the monitor in fullscreen mode

@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+using b2::u16;
 using b2::rt::CpuContext;
 using b2::rt::u32;
 using b2::rt::u64;
@@ -119,6 +120,30 @@ void test_silent_audio_keeps_time(bool muted, const char* what) {
     b2::platform::audio_config().muted = true;
 }
 
+// The game mixes for the number of channels it is told. Its movie player stops working with other numbers than 2 and 6.
+void test_sound_output() {
+    b2::platform::audio_config().muted = true;
+    std::fill(g_mem.begin(), g_mem.end(), u8{0});
+    b2::rt::mem_write<u32>(0x3000, 48000);
+    const auto channels = [](u32 chosen, u64 out, u16 asked) {
+        b2::platform::audio_config().channels = chosen;
+        b2::rt::mem_write<u16>(0x3004, asked);
+        CpuContext open{}, count{};
+        open.x[0] = count.x[0] = out;
+        open.x[2] = 0x3000;
+        b2::hle::find_import(kOpen)(open);
+        b2::hle::find_import("_ZN2nn5audio23GetAudioOutChannelCountEPKNS0_8AudioOutE")(count);
+        return count.x[0];
+    };
+    constexpr u64 kGame = 0x10d2da80, kMovies = 0xb000000;
+    for (const u32 n : {1, 2, 3, 4, 6, 8}) {
+        expect(channels(n, kGame, 6) == n, "the game mixes for the chosen speakers");
+        expect(channels(n, kGame, 2) == 2, "a sound asked for in stereo stays so");
+        expect(channels(n, kMovies, 6) == (n <= 2 ? 2 : 6), "the movie player gets a number that it takes");
+    }
+    b2::platform::audio_config().channels = 6;
+}
+
 }  // namespace
 
 int main() {
@@ -129,6 +154,7 @@ int main() {
     test_no_phantom_touch();
     test_motion_sensor_disconnected();
     SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+    test_sound_output();
     test_closed_audio_forgets_its_buffers(true);
     test_closed_audio_forgets_its_buffers(false);
     test_silent_audio_keeps_time(true, "muted sound keeps the right pace");

@@ -2,6 +2,7 @@
 
 #include "platform/host_audio.hpp"
 #include "platform/host_input.hpp"
+#include "runtime/image_loader.hpp"
 #include "runtime/memory.hpp"
 
 #include <algorithm>
@@ -357,6 +358,13 @@ void hle_aud_open_default(CpuContext& ctx) {
         const u16 req_ch = mem_read<u16>(ctx.x[2] + 4);
         if (req_rate >= 8000 && req_rate <= 96000) rate = static_cast<u32>(req_rate);
         if (req_ch >= 1 && req_ch <= 6) ch = static_cast<u32>(req_ch);
+    }
+    // The game asks for 6 and then for how many it got, and mixes for those: its table goes from mono to 7.1. The movie
+    // player has an output of its own, kept in the memory of the program and not in the heap, that only takes 2 or 6.
+    if (ch == 6) {
+        const u32 wanted = b2::platform::channels_to_mix();
+        if (ctx.x[0] >= b2::rt::kHeapBase) ch = wanted;
+        else if (wanted <= 2) ch = 2;
     }
     std::lock_guard<std::mutex> lk(ao->mtx);
     ao->va = ctx.x[0];

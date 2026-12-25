@@ -39,7 +39,8 @@ mas é toda desenhada em código (`src/tools/b2_launcher/canvas.cpp`, com Direct
 também são calculados (`synth.cpp`, na mesma pasta) e nenhum vem do jogo. As opções estão em duas páginas: GAME, as do jogo, e
 LAUNCHER, onde se desligam o som de fundo, os sons de escolher, as bordas da janela (que depois se arrasta por qualquer sítio
 livre) e o log, inteiro ou por partes, e se cria ou tira um atalho no ambiente de trabalho, que abre a cópia do launcher que
-está com o jogo. O volume, na página do jogo, serve para os dois.
+está com o jogo. O volume, na página do jogo, serve para os dois. A saída de som (Sound Output) escolhe as colunas para que o
+próprio jogo mistura o som: 5.1, como na consola, ou mono, estéreo, 2.1, 4.0, 7.1 ou as que o Windows tiver.
 
 Com uma versão nova da pasta, REBUILD traduz e compila outra vez o jogo já instalado, a partir dos ficheiros que o INSTALL lá
 deixou: não pede os dumps, e os saves e as opções ficam. O launcher sabe onde está o jogo por `%APPDATA%\b2recomp\installed_to.txt`;
