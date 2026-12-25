@@ -67,6 +67,10 @@ of your console (prod.keys). None of this comes with the installer.
 Afterwards the same program starts the game and changes its options. There is a
 copy of it in the folder of the game.
 
+With a newer version of this folder, open its b2_launcher.exe and choose REBUILD.
+It brings the installed game to that version without asking for the dumps again.
+Saves and options stay.
+
 Needed: 64-bit Windows 10 or 11, a processor with FMA3 (Intel Core since 2013,
 AMD since 2012), a graphics card with Vulkan 1.3 and its newest driver, and
 16 GB of free space.

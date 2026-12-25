@@ -36,3 +36,7 @@ v1.2.0 (`.nsp`) e `prod.keys`; o jogo é traduzido e compilado no computador del
 O `b2_launcher.exe` instala o jogo, muda as opções (`b2recomp.ini`) e abre-o. Na pasta do jogo fica uma cópia dele, já sem a
 parte de instalar, e o que o jogo escreve na consola vai para `b2recomp.log`. A interface segue o estilo dos menus do jogo,
 mas é toda desenhada em código (`src/tools/b2_launcher/canvas.cpp`, com Direct2D): não usa imagens nem letras do jogo.
+
+Com uma versão nova da pasta, REBUILD traduz e compila outra vez o jogo já instalado, a partir dos ficheiros que o INSTALL lá
+deixou: não pede os dumps, e os saves e as opções ficam. O launcher sabe onde está o jogo por `%APPDATA%\b2recomp\installed_to.txt`;
+sem esse ficheiro pergunta pela pasta.

@@ -40,8 +40,16 @@ bool has_engine(const std::filesystem::path& launcher_folder);
 // Throws when that place is not suitable.
 std::filesystem::path destination_in(const std::filesystem::path& folder, const std::filesystem::path& launcher_folder);
 
+// The installed game that the user means with `folder`: there, or in the new folder that destination_in made inside it.
+// Throws when there is none.
+std::filesystem::path installed_in(const std::filesystem::path& folder);
+
 // `launcher` is the program of the launcher, with the "engine" folder next to it. A copy of it goes with the game.
 // Throws InstallError with a text for the user. An earlier installation keeps working when this fails.
 void install_game(const InstallRequest& request, const std::filesystem::path& launcher, const InstallEvents& events);
+
+// Brings the game installed in `destination` to the version of this launcher. It needs no dumps: the files that were taken
+// out of them are still there. Only the steps of InstallStep::Build, and it fails like install_game.
+void rebuild_game(const std::filesystem::path& destination, const std::filesystem::path& launcher, const InstallEvents& events);
 
 }  // namespace b2::install

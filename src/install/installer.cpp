@@ -19,6 +19,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
+constexpr const char* kNewFolder = "Bayonetta 2";  // Made inside a folder that has other files
 constexpr const char* kBuildId = "f19b2e01e1794f933a9720c1404bb6f6";  // Program of v1.2.0, the only one that was tested
 
 std::vector<u8> read_file(const fs::path& path) {
@@ -33,6 +34,16 @@ void need_space(const fs::path& folder, u64 bytes) {
         const auto gb = [](u64 b) { return std::to_string((b + 999'999'999) / 1'000'000'000) + " GB"; };
         throw InstallError("Not enough space in " + folder.string() + ": it needs " + gb(bytes) + " and has " + gb(space.available) + ".");
     }
+}
+
+NsoModule read_program(const std::vector<u8>& bytes) {
+    NsoModule program;
+    std::string error;
+    if (!parse_nso_bytes(bytes, "main", program, error)) throw InstallError("The program of the game could not be read: " + error);
+    if (program.build_id_hex() != kBuildId) {
+        throw InstallError("This is another version of the game. It has to be the v1.2.0 update (v131072).");
+    }
+    return program;
 }
 
 struct OpenedGame {
@@ -52,11 +63,7 @@ OpenedGame open_dumps(const InstallRequest& request) {
     if (main == exefs.end()) throw InstallError("The update has no program.");
     game.main = *main;
     game.main_bytes = game.package.exefs->read_all(main->offset, main->size);
-    std::string error;
-    if (!parse_nso_bytes(game.main_bytes, "main", game.program, error)) throw InstallError("The program of the game could not be read: " + error);
-    if (game.program.build_id_hex() != kBuildId) {
-        throw InstallError("This is another version of the game. It has to be the v1.2.0 update (v131072).");
-    }
+    game.program = read_program(game.main_bytes);
     return game;
 }
 
@@ -99,6 +106,72 @@ bool is_inside(const fs::path& path, const fs::path& folder) {
     return !relative.empty() && *relative.begin() != "..";
 }
 
+// The program of the game as it was taken out of the dumps. The user may have put it elsewhere and said so in the settings.
+fs::path extracted_program(const fs::path& destination) {
+    const platform::SettingsFile settings(destination / kSettingsFile);
+    const std::string& written = settings.values().main_file;
+    return written.empty() ? destination / "game" / "main" : settings.resolve(written);
+}
+
+// Whatever would stop the work after minutes is found out now
+void check_before_work(const fs::path& launcher_folder, const fs::path& destination) {
+    if (!cpu_has_fma3()) throw InstallError(kNeedsFma3);
+    if (!has_engine(launcher_folder)) throw InstallError("The \"engine\" folder is missing. Extract the whole installer first.");
+    std::error_code ec;
+    for (const fs::path& file : {destination / kGameProgram, destination / kLauncherProgram}) {
+        if (fs::exists(file, ec) && !std::ofstream(file, std::ios::binary | std::ios::app)) {
+            throw InstallError("Could not write " + file.string() + ". Close it first.");
+        }
+    }
+}
+
+// Passes the progress on, from one thread at a time, and stops the work when the user wants to
+class Reporter {
+public:
+    explicit Reporter(const InstallEvents& events) : events_(events) {}
+    void operator()(InstallStep step, u64 done, u64 total) {
+        if (events_.cancelled()) throw InstallCancelled();
+        const std::lock_guard lock(mutex_);
+        events_.progress(step, done, total);
+    }
+    const std::function<bool()>& cancelled() const { return events_.cancelled; }
+
+private:
+    const InstallEvents& events_;
+    std::mutex mutex_;
+};
+
+// Puts the compiled game and a copy of the launcher in `destination`
+void build(const NsoModule& game, const fs::path& destination, const fs::path& launcher, unsigned jobs, Reporter& report) {
+    const fs::path work = destination / "b2recomp_build_temp";
+    need_space(destination, u64{1'500'000'000});
+    try {
+        const BuildOptions options{.engine = launcher.parent_path() / "engine", .work = work, .program = destination / kGameProgram,
+                                   .jobs = jobs, .cancelled = report.cancelled()};
+        build_game(game, options, [&](usize done, usize total) { report(InstallStep::Build, done, total); });
+    } catch (...) {
+        remove_folder(work);
+        throw;
+    }
+    remove_folder(work);
+    fs::copy_file(launcher, destination / kLauncherProgram, fs::copy_options::overwrite_existing);
+}
+
+// Relative paths, so that the whole folder can be moved. What the user changed stays.
+void write_settings(const fs::path& destination) {
+    platform::SettingsFile settings(destination / kSettingsFile);
+    settings.set("game", "main", "game\\main");
+    settings.set("game", "romfs", "game\\romfs");
+    if (settings.values().save_dir.empty()) settings.set("game", "save", "savedata");
+    if (!settings.save()) throw InstallError("Could not write " + settings.path().string() + ".");
+}
+
+InstallError could_not_write(const fs::filesystem_error& e) {
+    const fs::path& path = e.path2().empty() ? e.path1() : e.path2();  // The second one is where a copy goes
+    return InstallError("Could not write " + path.string() + ".\nAnother program may be using it, or the folder may be protected: try another folder.\n\n" +
+                        e.code().message());
+}
+
 }  // namespace
 
 bool has_engine(const fs::path& launcher_folder) {
@@ -114,56 +187,42 @@ fs::path destination_in(const fs::path& folder, const fs::path& launcher_folder)
     }
     std::error_code ec;
     if (fs::exists(destination, ec) && !fs::is_empty(destination, ec) && !fs::exists(destination / kSettingsFile, ec)) {
-        destination /= "Bayonetta 2";  // Never mixed with other files
+        destination /= kNewFolder;
     }
     return destination;
 }
 
-void install_game(const InstallRequest& request, const fs::path& launcher, const InstallEvents& events) try {
-    const fs::path launcher_folder = launcher.parent_path();
-    if (!cpu_has_fma3()) throw InstallError(kNeedsFma3);
-    if (!has_engine(launcher_folder)) throw InstallError("The \"engine\" folder is missing. Extract the whole installer first.");
-    const fs::path& destination = request.destination;
-    const fs::path program = destination / kGameProgram;
+fs::path installed_in(const fs::path& folder) {
     std::error_code ec;
-    for (const fs::path& file : {program, destination / kLauncherProgram}) {  // Found out now and not after minutes of work
-        if (fs::exists(file, ec) && !std::ofstream(file, std::ios::binary | std::ios::app)) {
-            throw InstallError("Could not write " + file.string() + ". Close it first.");
-        }
+    const fs::path given = fs::absolute(folder).lexically_normal();
+    const fs::path chosen = given.has_filename() || given == given.root_path() ? given : given.parent_path();  // Without a '\' at the end
+    for (const fs::path& place : {chosen, chosen / kNewFolder}) {
+        if (fs::is_regular_file(extracted_program(place), ec)) return place;
     }
+    throw InstallError("There is no installed game in " + chosen.string() + ".\nIt is the folder that has " + kGameProgram + " and the folder \"game\".");
+}
 
-    std::mutex mutex;
-    const auto report = [&](InstallStep step, u64 done, u64 total) {
-        if (events.cancelled()) throw InstallCancelled();
-        const std::lock_guard lock(mutex);
-        events.progress(step, done, total);
-    };
+void install_game(const InstallRequest& request, const fs::path& launcher, const InstallEvents& events) try {
+    const fs::path& destination = request.destination;
+    check_before_work(launcher.parent_path(), destination);
+    Reporter report(events);
     report(InstallStep::Extract, 0, 1);
     const OpenedGame game = open_dumps(request);  // Before writing anything
     extract(game, destination / "game", [&](u64 done, u64 total) { report(InstallStep::Extract, done, total); });
-
-    const fs::path work = destination / "b2recomp_build_temp";
-    need_space(destination, u64{1'500'000'000});
-    try {
-        build_game(game.program, {.engine = launcher_folder / "engine", .work = work, .program = program, .jobs = request.jobs, .cancelled = events.cancelled},
-                   [&](usize done, usize total) { report(InstallStep::Build, done, total); });
-    } catch (...) {
-        remove_folder(work);
-        throw;
-    }
-    remove_folder(work);
-    fs::copy_file(launcher, destination / kLauncherProgram, fs::copy_options::overwrite_existing);
-
-    // Relative paths, so that the whole folder can be moved. What the user changed stays.
-    platform::SettingsFile settings(destination / kSettingsFile);
-    settings.set("game", "main", "game\\main");
-    settings.set("game", "romfs", "game\\romfs");
-    if (settings.values().save_dir.empty()) settings.set("game", "save", "savedata");
-    if (!settings.save()) throw InstallError("Could not write " + settings.path().string() + ".");
+    build(game.program, destination, launcher, request.jobs, report);
+    write_settings(destination);
 } catch (const fs::filesystem_error& e) {
-    const fs::path& path = e.path2().empty() ? e.path1() : e.path2();  // The second one is where a copy goes
-    throw InstallError("Could not write " + path.string() + ".\nAnother program may be using it, or the folder may be protected: try another folder.\n\n" +
-                       e.code().message());
+    throw could_not_write(e);
+}
+
+void rebuild_game(const fs::path& destination, const fs::path& launcher, const InstallEvents& events) try {
+    check_before_work(launcher.parent_path(), destination);
+    Reporter report(events);
+    report(InstallStep::Build, 0, 1);
+    build(read_program(read_file(extracted_program(destination))), destination, launcher, 0, report);
+    if (platform::SettingsFile(destination / kSettingsFile).values().main_file.empty()) write_settings(destination);  // The file was deleted
+} catch (const fs::filesystem_error& e) {
+    throw could_not_write(e);
 }
 
 }  // namespace b2::install

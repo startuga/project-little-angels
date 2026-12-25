@@ -301,6 +301,37 @@ void test_destination() {
     fs::remove_all(root);
 }
 
+void test_rebuild() {
+    const fs::path root = fs::temp_directory_path() / ("b2_rebuild_test ação " + std::to_string(_getpid()));
+    fs::remove_all(root);
+    const fs::path games = root / "games", game = games / "Bayonetta 2", moved = root / "moved";
+    fs::create_directories(game / "game");
+    fs::create_directories(moved);
+    CHECK(throws([&] { installed_in(game); }));  // Not extracted until the end
+    std::ofstream(game / "game" / "main") << "not a program";
+    CHECK(installed_in(game) == game);
+    CHECK(installed_in(game.string() + "\\") == game);
+    CHECK(installed_in(games) == game);  // What the user chose to install it there
+    CHECK(throws([&] { installed_in(root); }));
+    CHECK(throws([&] { installed_in(root / "nowhere"); }));
+
+    // The settings may say that the files of the game are elsewhere
+    std::ofstream(moved / kSettingsFile) << "[game]\nmain = ..\\data\\main\n";
+    CHECK(throws([&] { installed_in(moved); }));
+    fs::create_directories(root / "data");
+    std::ofstream(root / "data" / "main") << "not a program";
+    CHECK(installed_in(moved) == moved);
+
+    // When it fails, what is installed stays as it was
+    const fs::path installer = root / "installer";
+    fs::create_directories(installer / "engine" / "compiler");
+    std::ofstream(game / kGameProgram) << "old";
+    CHECK(throws([&] { rebuild_game(game, installer / kLauncherProgram, {.progress = [](InstallStep, u64, u64) {}, .cancelled = [] { return false; }}); }));
+    CHECK(open_file(game / kGameProgram)->read_all(0, 3) == std::vector<u8>({'o', 'l', 'd'}));
+    CHECK(std::distance(fs::directory_iterator(game), {}) == 2);
+    fs::remove_all(root);
+}
+
 int main() {
     test_crypto();
     test_keys();
@@ -310,6 +341,7 @@ int main() {
     test_partition();
     test_romfs();
     test_destination();
+    test_rebuild();
     if (g_failures == 0) std::printf("[b2_install_tests] ALL PASSED!\n");
     return g_failures == 0 ? 0 : 1;
 }

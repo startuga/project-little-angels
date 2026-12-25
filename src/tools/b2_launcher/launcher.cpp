@@ -18,7 +18,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char* kRememberFile = "installed_to.txt";  // Next to the installer: where it put the game
 constexpr const char* kLogFile = "b2recomp.log";
 
 constexpr Color kBright{0.72f, 0.95f, 1.0f, 1};
@@ -40,6 +39,15 @@ std::string size_text(u64 bytes) {
     else if (bytes >= 1'000'000) std::snprintf(text, sizeof(text), "%.0f MB", static_cast<double>(bytes) / 1e6);
     else std::snprintf(text, sizeof(text), "%.0f KB", std::max(static_cast<double>(bytes) / 1e3, 1.0));
     return text;
+}
+
+// Where the installer writes down where it put the game. It is with the data of the Windows user, so that the folder of a
+// newer version finds the game too, and so that a folder that is given to somebody else does not tell anything about this PC.
+fs::path remember_file() {
+    char* folder = SDL_GetPrefPath(nullptr, "b2recomp");
+    const fs::path file = folder ? fs::path(folder) / "installed_to.txt" : fs::path();
+    SDL_free(folder);
+    return file;
 }
 
 // The resolutions of the monitor that shows `area`. SDL can list them too, but it takes over a second.
@@ -87,6 +95,7 @@ struct Launcher::Installation {
     bool cancelled = false;  // This and `error` are for after `ended`
     std::string error;
     fs::path destination;
+    bool rebuild = false;  // Of a game that is already there
     std::thread thread;
 
     ~Installation() {
@@ -110,7 +119,7 @@ Launcher::Launcher(SDL_Window* window, fs::path program)
     std::error_code ec;
     fs::path installed = folder_;
     if (can_install_) {
-        std::ifstream in(folder_ / kRememberFile);
+        std::ifstream in(remember_file());
         std::string line;
         std::getline(in, line);
         installed = line;
@@ -129,7 +138,7 @@ Launcher::~Launcher() {
 void Launcher::show_menu(Entry selected) {
     entries_.clear();
     if (!game_.empty()) entries_.insert(entries_.end(), {Entry::Play, Entry::Options});
-    if (can_install_) entries_.push_back(Entry::Install);
+    if (can_install_) entries_.insert(entries_.end(), {Entry::Install, Entry::Rebuild});
     entries_.push_back(Entry::Quit);
     screen_ = Screen::Menu;
     const auto it = std::ranges::find(entries_, selected);
@@ -171,6 +180,7 @@ void Launcher::press(Action action) {
                 case Entry::Play: play(); break;
                 case Entry::Options: open_options(); break;
                 case Entry::Install: open_install(); break;
+                case Entry::Rebuild: open_rebuild(); break;
                 case Entry::Quit: finished_ = true; break;
             }
             break;
@@ -187,10 +197,11 @@ void Launcher::press(Action action) {
             break;
         case Screen::Progress:
             if (action == Action::Back && !installation_->cancel) {
-                const bool extracting = installation_->step == install::InstallStep::Extract;
-                message_ = {.title = "Stop the installation?",
-                            .text = extracting ? "What was extracted from the game until now will be deleted."
-                                               : "What was already extracted from the game stays for the next time.",
+                const bool extracting = installation_->step == install::InstallStep::Extract, rebuild = installation_->rebuild;
+                message_ = {.title = rebuild ? "Stop the rebuild?" : "Stop the installation?",
+                            .text = rebuild      ? "The installed game stays as it was."
+                                    : extracting ? "What was extracted from the game until now will be deleted."
+                                                 : "What was already extracted from the game stays for the next time.",
                             .question = true, .accepted = &Launcher::stop_installation};
             }
             break;
@@ -258,16 +269,17 @@ bool Launcher::warn_about_gpu() {
     return true;
 }
 
-void Launcher::choose_file(Slot slot) {
+// Lets the user choose a file of this kind, or a folder when no kind is given
+void Launcher::ask_for(const SDL_DialogFileFilter* kind, std::function<void(const fs::path&)> chosen) {
     struct Request {
         Launcher* launcher;
         std::weak_ptr<bool> open;  // Gone together with the launcher
-        Slot slot;
+        std::function<void(const fs::path&)> chosen;
         std::string path;
         std::string error;
     };
     // The dialog runs in another thread; what was chosen comes back through the event loop
-    const SDL_DialogFileCallback chosen = [](void* data, const char* const* files, int) {
+    const SDL_DialogFileCallback answered = [](void* data, const char* const* files, int) {
         auto* request = static_cast<Request*>(data);
         if (!files) request->error = SDL_GetError();
         else if (*files) request->path = *files;
@@ -277,14 +289,18 @@ void Launcher::choose_file(Slot slot) {
             if (!open) return;
             *open = false;
             if (!r->error.empty()) r->launcher->tell("The dialog did not open", r->error);
-            else if (!r->path.empty()) r->launcher->set_slot(r->slot, r->path);
+            else if (!r->path.empty()) r->chosen(r->path);
         }, request, false);
     };
-    static constexpr SDL_DialogFileFilter kFilters[] = {{"Cartridge dump (*.xci)", "xci"}, {"Update dump (*.nsp)", "nsp"}, {"Console keys (*.keys)", "keys"}};
-    auto* request = new Request{this, dialog_open_, slot, {}, {}};
+    auto* request = new Request{this, dialog_open_, std::move(chosen), {}, {}};
     *dialog_open_ = true;
-    if (slot == kFolder) SDL_ShowOpenFolderDialog(chosen, request, window_, nullptr, false);
-    else SDL_ShowOpenFileDialog(chosen, request, window_, &kFilters[slot], 1, nullptr, false);
+    if (kind) SDL_ShowOpenFileDialog(answered, request, window_, kind, 1, nullptr, false);
+    else SDL_ShowOpenFolderDialog(answered, request, window_, nullptr, false);
+}
+
+void Launcher::choose_file(Slot slot) {
+    static constexpr SDL_DialogFileFilter kFilters[] = {{"Cartridge dump (*.xci)", "xci"}, {"Update dump (*.nsp)", "nsp"}, {"Console keys (*.keys)", "keys"}};
+    ask_for(slot == kFolder ? nullptr : &kFilters[slot], [this, slot](const fs::path& path) { set_slot(slot, path); });
 }
 
 void Launcher::set_slot(Slot slot, const fs::path& path) {
@@ -328,17 +344,38 @@ bool Launcher::can_start() const {
 
 void Launcher::start_installation() {
     const install::InstallRequest request{.xci = slots_[kXci], .update = slots_[kUpdate], .keys = slots_[kKeys], .destination = slots_[kFolder]};
+    start_work(request.destination, false, [request, program = program_](const install::InstallEvents& events) { install::install_game(request, program, events); });
+}
+
+// The game that this launcher knows, or else the one that the user shows
+void Launcher::open_rebuild() {
+    if (!game_.empty()) start_rebuild(game_);
+    else ask_for(nullptr, [this](const fs::path& folder) { start_rebuild(folder); });
+}
+
+void Launcher::start_rebuild(const fs::path& folder) {
+    try {
+        const fs::path game = install::installed_in(folder);
+        start_work(game, true, [game, program = program_](const install::InstallEvents& events) { install::rebuild_game(game, program, events); });
+    } catch (const install::InstallError& e) {
+        tell("Nothing to rebuild", e.what());
+    }
+}
+
+void Launcher::start_work(const fs::path& destination, bool rebuild, std::function<void(const install::InstallEvents&)> work) {
     installation_ = std::make_unique<Installation>();
-    installation_->destination = request.destination;
-    installation_->thread = std::thread([state = installation_.get(), request, program = program_] {
+    installation_->destination = destination;
+    installation_->rebuild = rebuild;
+    if (rebuild) installation_->step = install::InstallStep::Build;
+    installation_->thread = std::thread([state = installation_.get(), work = std::move(work)] {
         SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);  // The computer does not go to sleep meanwhile
         try {
-            install::install_game(request, program, {
+            work({
                 .progress = [&](install::InstallStep step, u64 done, u64 total) {
-                    constexpr float kExtractPart = 0.2f;  // Compiling takes most of the time
+                    const float extract_part = state->rebuild ? 0.0f : 0.2f;  // Compiling takes most of the time
                     const float part = static_cast<float>(done) / static_cast<float>(std::max<u64>(total, 1));
                     state->step = step;
-                    state->fraction = step == install::InstallStep::Extract ? part * kExtractPart : kExtractPart + part * (1 - kExtractPart);
+                    state->fraction = step == install::InstallStep::Extract ? part * extract_part : extract_part + part * (1 - extract_part);
                 },
                 .cancelled = [&] { return state->cancel.load(); },
             });
@@ -361,16 +398,24 @@ void Launcher::installation_ended() {
     done->thread.join();
     message_.reset();
     if (quit_after_) finished_ = true;
-    screen_ = Screen::Install;
-    selected_ = kSlots;
+    if (done->rebuild) {
+        show_menu(Entry::Rebuild);
+    } else {
+        screen_ = Screen::Install;
+        selected_ = kSlots;
+    }
     if (done->cancelled) return;
     if (!done->error.empty()) {
-        tell("The game was not installed", done->error);
+        tell(done->rebuild ? "The game was not rebuilt" : "The game was not installed", done->error);
         return;
     }
     game_ = done->destination;
-    std::ofstream(folder_ / kRememberFile) << game_.string() << "\n";
+    std::ofstream(remember_file()) << game_.string() << "\n";
     show_menu(Entry::Play);
+    if (done->rebuild) {
+        tell("The game is rebuilt", game_.string() + "\n\nIt has the version of this launcher now. Your saves and options are as they were.");
+        return;
+    }
     tell("The game is installed", game_.string() + "\n\nFrom now on you can open " + std::string(install::kLauncherProgram) +
                                   " in that folder. The folder of the installer is no longer needed.");
 }
@@ -489,6 +534,7 @@ void Launcher::draw_menu(Canvas& canvas) {
             case Entry::Play: return "PLAY";
             case Entry::Options: return "OPTIONS";
             case Entry::Install: return "INSTALL";
+            case Entry::Rebuild: return "REBUILD";
             default: return "QUIT";
         }
     };
@@ -504,16 +550,13 @@ void Launcher::draw_menu(Canvas& canvas) {
         canvas.menu_entry(name(entries_[static_cast<usize>(i)]), y, size, 1 - first, opacity);
         spots_.push_back({{kWidth / 2 - 230, y - size * 0.7f, 460, size * 1.4f}, i, Action::Ok});
     };
-    for (int i = 0; i < count; ++i) {
-        const float away = shorter_way(static_cast<float>(i) - turn_, count);
-        show(i, away);
-        if (count == 4) show(i, away - std::copysign(4.0f, away));  // The one behind is seen from both sides
-    }
+    for (int i = 0; i < count; ++i) show(i, shorter_way(static_cast<float>(i) - turn_, count));
     const auto help = [&]() -> std::string {
         switch (entries_[static_cast<usize>(selected_)]) {
             case Entry::Play: return "Play Bayonetta 2.";
             case Entry::Options: return "Change the screen, the language, the sound and the mouse.";
             case Entry::Install: return game_.empty() ? "Install the game from your own dumps." : "Install the game again or in another folder.";
+            case Entry::Rebuild: return game_.empty() ? "Bring an installed game to this version: choose its folder." : "Bring the installed game to this version, without the dumps.";
             default: return "Close the launcher.";
         }
     }();

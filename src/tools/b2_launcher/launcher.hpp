@@ -6,11 +6,13 @@
 
 #include <array>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
+struct SDL_DialogFileFilter;
 struct SDL_Window;
 
 namespace b2::launcher {
@@ -41,7 +43,7 @@ public:
 
 private:
     enum class Screen { Menu, Install, Options, Progress, Starting };
-    enum class Entry { Play, Install, Options, Quit };
+    enum class Entry { Play, Install, Rebuild, Options, Quit };
     enum Slot { kXci, kUpdate, kKeys, kFolder, kSlots };
     struct Installation;
     struct GpuCheck;
@@ -64,9 +66,13 @@ private:
     void open_options();
     void change_option(int direction);
     bool save_options();
+    void ask_for(const SDL_DialogFileFilter* kind, std::function<void(const std::filesystem::path&)> chosen);
     void choose_file(Slot slot);
     void set_slot(Slot slot, const std::filesystem::path& path);
     void start_installation();
+    void open_rebuild();
+    void start_rebuild(const std::filesystem::path& folder);
+    void start_work(const std::filesystem::path& destination, bool rebuild, std::function<void(const install::InstallEvents&)> work);
     void stop_installation();
     void installation_ended();
     void play();
