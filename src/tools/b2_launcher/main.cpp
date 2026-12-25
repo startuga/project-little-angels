@@ -107,6 +107,31 @@ SDL_Window* create_window() {
     return window;
 }
 
+struct Screen {
+    SDL_Window* window;
+    const Canvas& canvas;
+    const Launcher& launcher;
+    ~Screen() { SDL_SetWindowHitTest(window, nullptr, nullptr); }  // The window lives longer than the other two
+};
+
+// Without borders the window has nothing to hold it by: its edges resize it, and what is free inside moves it
+SDL_HitTestResult part_of_window(SDL_Window* window, const SDL_Point* at, void* data) {
+    const auto& [_, canvas, launcher] = *static_cast<const Screen*>(data);
+    int width = 0, height = 0;
+    SDL_GetWindowSize(window, &width, &height);
+    const int edge = static_cast<int>(6 * SDL_GetWindowDisplayScale(window));
+    const bool left = at->x < edge, right = at->x >= width - edge, top = at->y < edge, bottom = at->y >= height - edge;
+    if (!(SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED)) {
+        if (top) return left ? SDL_HITTEST_RESIZE_TOPLEFT : right ? SDL_HITTEST_RESIZE_TOPRIGHT : SDL_HITTEST_RESIZE_TOP;
+        if (bottom) return left ? SDL_HITTEST_RESIZE_BOTTOMLEFT : right ? SDL_HITTEST_RESIZE_BOTTOMRIGHT : SDL_HITTEST_RESIZE_BOTTOM;
+        if (left) return SDL_HITTEST_RESIZE_LEFT;
+        if (right) return SDL_HITTEST_RESIZE_RIGHT;
+    }
+    const float density = SDL_GetWindowPixelDensity(window);
+    const float x = canvas.x_of(static_cast<float>(at->x) * density), y = canvas.y_of(static_cast<float>(at->y) * density);
+    return launcher.uses(x, y) ? SDL_HITTEST_NORMAL : SDL_HITTEST_DRAGGABLE;
+}
+
 void run(int argc, char** argv) {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) throw std::runtime_error(SDL_GetError());
     SDL_Window* window = create_window();
@@ -120,7 +145,8 @@ void run(int argc, char** argv) {
     Buttons buttons;
     Repeater repeater;
     const float density = SDL_GetWindowPixelDensity(window);
-    bool shown = false;
+    Screen screen{window, canvas, launcher};
+    bool shown = false, borders = true;
     while (!launcher.finished()) {
         SDL_Event ev;
         if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) SDL_WaitEventTimeout(nullptr, 100);
@@ -165,6 +191,11 @@ void run(int argc, char** argv) {
         const double now = static_cast<double>(SDL_GetTicksNS()) / 1e9;
         if (const auto action = repeater.step(held_direction(gamepads), now)) launcher.press(*action);
         launcher.update(now);
+        if (borders != launcher.borders()) {
+            borders = !borders;
+            SDL_SetWindowBordered(window, borders);
+            SDL_SetWindowHitTest(window, borders ? nullptr : part_of_window, &screen);  // With borders Windows does it
+        }
         if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) continue;
         canvas.begin(now);
         launcher.draw(canvas, buttons);

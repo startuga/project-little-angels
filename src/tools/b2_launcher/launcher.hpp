@@ -41,6 +41,8 @@ public:
     void update(double seconds);
     void draw(Canvas& canvas, const Buttons& buttons);
     bool finished() const { return finished_; }
+    bool borders() const { return !settings_ || settings_->values().launcher_borders; }  // Of the window
+    bool uses(float x, float y) const;  // Whether a click there does something
 
 private:
     enum class Screen { Menu, Install, Options, Progress, Starting };

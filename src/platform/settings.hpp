@@ -53,6 +53,7 @@ struct Settings {
     bool mute = false;
     bool launcher_ambience = true;  // The launcher has its own sounds. They follow the volume too.
     bool launcher_menu_sounds = true;
+    bool launcher_borders = true;
 
     bool log = true;  // Whether the launcher keeps what the game writes, in a file. The next two are part of it.
     bool log_performance = true;

@@ -153,6 +153,7 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     // The launcher shows these on a page of its own
     add("launcher", "ambience", "Ambience", "The quiet sound behind the menus of this launcher.", on_off, as_switch(s.launcher_ambience));
     add("launcher", "menu_sounds", "Menu Sounds", "The sounds of moving and choosing in this launcher.", on_off, as_switch(s.launcher_menu_sounds));
+    add("launcher", "borders", "Window Borders", "Of this launcher. Without them, drag any free place to move the window.", on_off, as_switch(s.launcher_borders));
     add("log", "file", "Log", "Keeps the errors of the game and more in b2recomp.log. It helps to find out what went wrong.", on_off, as_switch(s.log));
     const auto add_part = [&](std::string_view key, std::string_view label, std::string_view help, bool on) {
         add("log", key, label, help, s.log ? on_off : std::vector<Choice>{{as_switch(on), "Off"}}, as_switch(on));

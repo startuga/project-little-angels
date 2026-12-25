@@ -175,6 +175,7 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
     if (is("audio", "mute")) return parse_switch(value, s.mute);
     if (is("launcher", "ambience")) return parse_switch(value, s.launcher_ambience);
     if (is("launcher", "menu_sounds")) return parse_switch(value, s.launcher_menu_sounds);
+    if (is("launcher", "borders")) return parse_switch(value, s.launcher_borders);
     if (is("log", "file")) return parse_switch(value, s.log);
     if (is("log", "performance")) return parse_switch(value, s.log_performance);
     if (is("log", "game_calls")) return parse_switch(value, s.log_game_calls);
@@ -302,6 +303,8 @@ invert_y = off
 ; Sounds of the launcher: the quiet one behind its menus, and those of moving and choosing. Both follow volume and mute.
 ambience = on
 menu_sounds = on
+; off hides the title bar and the borders of its window, which is then moved by dragging any free place in it
+borders = on
 
 [log]
 ; With file = on, the launcher keeps what the game writes in b2recomp.log, which helps to find out what went wrong.

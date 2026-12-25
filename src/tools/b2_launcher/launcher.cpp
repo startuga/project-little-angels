@@ -254,6 +254,10 @@ void Launcher::point(float x, float y) {
     if (chosen() != before) sound_.play(Effect::Move);
 }
 
+bool Launcher::uses(float x, float y) const {
+    return std::ranges::any_of(spots_, [&](const Spot& s) { return s.box.contains(x, y); });
+}
+
 void Launcher::click(float x, float y) {
     const std::vector<Spot> spots = spots_;  // The action may change what is on the screen
     for (auto s = spots.rbegin(); s != spots.rend(); ++s) {
@@ -649,7 +653,7 @@ void Launcher::draw_menu(Canvas& canvas) {
             case Entry::Play: return "Start the game.";
             case Entry::Options: return "Options of the game and of this launcher.";
             case Entry::GameOptions: return "Change the screen, the language, the sound and the mouse of the game.";
-            case Entry::LauncherOptions: return "The sounds and the shortcut of this launcher, and the log of the game.";
+            case Entry::LauncherOptions: return "The sounds, the window and the shortcut of this launcher, and the log of the game.";
             case Entry::Install: return game_.empty() ? "Install the game from your own dumps." : "Install the game again or in another folder.";
             case Entry::Rebuild: return game_.empty() ? "Bring an installed game to this version: choose its folder." : "Bring the installed game to this version, without the dumps.";
             default: return "Close the launcher.";
