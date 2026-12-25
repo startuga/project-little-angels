@@ -1338,16 +1338,17 @@ void test_picture_motion() {
         std::array<float, 4> unread{};
         bool stay = false;
     };
-    // Each thing has its matrix, a row that its shader does not read, and a colour. The place of its values changes with `base`.
+    // Each thing has its matrix, a row that its shader does not read, and a colour of which it does not read the last value. The
+    // place of its values changes with `base`.
     const auto picture = [&](const std::array<float, 16>& camera, const std::vector<Thing>& things, b2::u64 base) {
         PictureValues p;
         PictureValues::Bound bound;
         const auto bytes = [](const auto& a) { return reinterpret_cast<const b2::u8*>(a.data()); };
         bound.bank[0][kCamera] = p.add_values(base, bytes(camera), 64, false);
         CHECK(p.add_values(base, bytes(camera), 64, false) == bound.bank[0][kCamera]);
-        PictureValues::Rows vertex{}, fragment{};
-        vertex[kCamera] = vertex[kObject] = 0xF;
-        fragment[kColour] = 1;
+        PictureValues::Reads vertex{}, fragment{};
+        vertex[kCamera] = vertex[kObject] = {0xF, 0xF, 0xF, 0xF};
+        fragment[kColour] = {1, 1, 1, 0};
         for (const Thing& t : things) {
             base += 256;
             std::array<float, kFloats> values;
@@ -1419,6 +1420,20 @@ void test_picture_motion() {
     CHECK(!m.match(picture(camera, {{7, 1, placed(0, 0, 0, 0)}, {7, 2, placed(0, 5, 0, 0)}}, 0),
                    picture(camera, {{7, 3, placed(0, 1, 0, 0)}, {7, 1, placed(0, 0, 0, 0)}}, 65536)));
 
+    // Whatever is in a value that their shaders do not read, or in one that is no place and jumps: it can look like another one's
+    for (const auto& [value, gap] : {std::pair(3, 0.01f), std::pair(0, 2.0f)}) {
+        const auto webs = [&](float x, float first, float second) {
+            std::vector<Thing> things{{7, 1, placed(0, x, 0, 0)}, {7, 1, placed(0, x + gap, 0, 0)}};
+            things[0].colour[value] = first;
+            things[1].colour[value] = second;
+            return things;
+        };
+        CHECK(!m.match(picture(camera, webs(0, 0, 640), 0), picture(camera, webs(0, 640, 0), 65536)));
+        CHECK(m.match(picture(camera, webs(0, 0, 640), 0), picture(camera, webs(gap / 10, 640, 0), 65536)) && m.blocks().size() == 2);
+        const auto v = at_moment(m, 65536 + 256, 0.0f);
+        CHECK(v.size() == kFloats && near(v[3], 0));
+    }
+
     // The same when all are given as the camera sees them, and it turns by as much as there is from one to the next
     for (const auto& [first_turn, second_turn] : {std::pair(30.0f, 34.0f), std::pair(34.0f, 30.0f)}) {
         const auto seen = [](float turn, float x) {
@@ -1461,9 +1476,9 @@ void test_picture_motion_of_lists() {
     const auto picture = [](b2::u32 bank, const std::vector<Values>& things, b2::u64 base) {
         PictureValues p;
         PictureValues::Bound bound;
-        PictureValues::Rows vertex{};
-        vertex[kCamera] = 0xF;
-        vertex[bank] = bank == kBones ? ~0ull : 0xF;
+        PictureValues::Reads vertex{};
+        vertex[kCamera].fill(0xF);
+        vertex[bank].fill(bank == kBones ? ~0ull : 0xF);
         const auto camera = placed(30, 1, 2, 3);
         bound.bank[0][kCamera] = p.add_values(base, reinterpret_cast<const b2::u8*>(camera.data()), 64, false);
         for (const Values& v : things) {
@@ -1521,33 +1536,34 @@ void test_picture_motion_of_lists() {
     CHECK(goes(0, 3, 6) && goes(0, 3, 5) && goes(0, 0, 0.3f));
     CHECK(!goes(0, 0, 3) && !goes(0, 0.1f, -3));
 
-    // Clouds over a map: two in each list, with a colour after each. One starts again on the other side, and goes on from there.
-    const auto clouds = [](float first, float second, float colour) {
-        Values v(16 * 4, colour);
-        for (const auto& [row, x] : {std::pair(0, first), std::pair(7, second)}) {
-            const auto matrix = placed(0, x, -300, 0);
+    // One bone each, going faster, and what was there is a matrix that the place of the other had in the step before
+    const auto with_rest = [](float x, float rest) {
+        Values v(16 * 4, 0.5f);
+        for (const auto& [row, at] : {std::pair(0, x), std::pair(7, rest)}) {
+            const auto matrix = placed(0, at, -300, 0);
             std::copy_n(matrix.begin(), 12, v.begin() + row * 4);
         }
         return v;
     };
-    const std::array<PictureValues, 4> sky{picture(kBones, {clouds(1, 0.5f, 0.1f), clouds(0.2f, 0.7f, 0.1f)}, 0), picture(kBones, {clouds(1.01f, 0.51f, 0.2f), clouds(0.21f, 0.71f, 0.1f)}, 65536),
-                                           picture(kBones, {clouds(0, 0.52f, 0.3f), clouds(0.22f, 0.72f, 0.1f)}, 0), picture(kBones, {clouds(0.01f, 0.53f, 0.4f), clouds(0.23f, 0.73f, 0.1f)}, 65536)};
-    for (b2::u32 i = 1; i < sky.size(); ++i) {
-        CHECK(m.match(sky[i - 1], sky[i]) && m.blocks().size() == 2);
-        const Values v = halfway(m);
-        if (v.size() != 2 * 16 * 4) continue;
-        const float x[] = {i == 1 ? 1.005f : i == 2 ? 0.0f : 0.005f, 0.495f + 0.01f * static_cast<float>(i)};
-        CHECK(std::abs(v[3] - x[0]) < 1e-4f && std::abs(v[7 * 4 + 3] - x[1]) < 1e-4f);
-        CHECK(std::abs(v[3 * 4] - 0.1f * static_cast<float>(i + 1)) < 1e-6f);
-    }
-
-    // The same start, when nothing is known of the step before because that picture came late
-    const auto late = picture(kBones, {clouds(1.01f, 0.51f, 0.2f)}, 65536), start = picture(kBones, {clouds(0, 0.52f, 0.3f)}, 0);
-    CHECK(m.match(late, start));
-    if (const Values v = halfway(m); v.size() == 16 * 4) {
-        CHECK(v[3] == 0.0f && std::abs(v[7 * 4 + 3] - 0.515f) < 1e-4f);
+    const auto slow = picture(kBones, {with_rest(0.1f, 1), with_rest(5.1f, 2)}, 65536);
+    CHECK(m.match(picture(kBones, {with_rest(0, 1), with_rest(5, 2)}, 0), slow) && m.match(slow, picture(kBones, {with_rest(0.4f, 2), with_rest(5.4f, 1)}, 0)));
+    if (const Values v = halfway(m); v.size() == 2 * 16 * 4) {
+        CHECK(std::abs(v[3] - 0.25f) < 1e-4f && std::abs(v[16 * 4 + 3] - 5.25f) < 1e-4f);
     } else {
         CHECK(false);
+    }
+
+    // Clouds over a map: one starts again on the other side, without passing by the places between, and goes on from there
+    const std::array<PictureValues, 4> sky{picture(kBones, {with_rest(1, 3), with_rest(0.2f, 3)}, 0), picture(kBones, {with_rest(1.01f, 3), with_rest(0.21f, 3)}, 65536),
+                                           picture(kBones, {with_rest(0, 3), with_rest(0.22f, 3)}, 0), picture(kBones, {with_rest(0.01f, 3), with_rest(0.23f, 3)}, 65536)};
+    for (b2::u32 i = 1; i < sky.size(); ++i) {
+        CHECK(m.match(sky[i - 1], sky[i]));
+        const Values v = halfway(m);
+        const std::size_t clouds = i == 2 ? 1 : 2;
+        CHECK(v.size() == clouds * 16 * 4);
+        if (v.size() != clouds * 16 * 4) continue;
+        CHECK(clouds == 1 || std::abs(v[3] - (i == 1 ? 1.005f : 0.005f)) < 1e-4f);
+        CHECK(std::abs(v[(clouds - 1) * 16 * 4 + 3] - (0.195f + 0.01f * static_cast<float>(i))) < 1e-4f);
     }
 
     // Between two rectangles that move appears another, which was nowhere before

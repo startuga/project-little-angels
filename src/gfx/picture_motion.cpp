@@ -56,14 +56,17 @@ View from_to(const View& before, const View& now) {
 }
 
 // How far a matrix is from what it was. One with the camera in it goes with the camera, and of a row of posts each one can be
-// where the next one was seen.
-float matrix_distance(const float* now, const float* before, const std::optional<View>& turned) {
+// where the next one was seen. `read` tells if the shaders read a value of it.
+float matrix_distance(const float* now, const float* before, const std::optional<View>& turned, const auto& read) {
     float still = 0, seen = 0;
-    for (u32 k = 0; k < 12; ++k) still += std::abs(now[k] - before[k]);
+    for (u32 k = 0; k < 12; ++k) {
+        if (read(k)) still += std::abs(now[k] - before[k]);
+    }
     if (!turned) return still;
     for (u32 r = 0; r < 12; r += 4) {
         const float* v = turned->data() + r;
         for (u32 c = 0; c < 4; ++c) {
+            if (!read(r + c)) continue;
             const float was = v[0] * before[c] + v[1] * before[4 + c] + v[2] * before[8 + c] + (c == 3 ? v[3] : 0.0f);
             seen += std::abs(now[r + c] - was);
         }
@@ -147,27 +150,13 @@ bool is_same_flat(const float* now, const float* before, u32 rows) {
 // A place for a list is a multiple of 16 rows, and what is in it after the end of the list is of something else
 u32 sure_rows(u32 rows) { return std::max(rows, 15u + kBoneRows) - 15u; }
 
-// How many rows there are from each matrix of a list to the next, or 0 if there are none. Three are the bones of something,
-// and those that are stretched do not look like a matrix. With more, each is a thing by itself, like the clouds over a map,
-// and has its colour after its matrix.
-u32 list_stride(const float* m, u32 rows) {
-    const auto matrices = [&](u32 stride) {
-        u32 n = 0;
-        for (u32 row = 0; row + kBoneRows <= rows; row += stride) {
-            const float* p = m + row * 4;
-            n += matrix_rows(p, kBoneRows) != 0 && (stride == kBoneRows || right_angles(p, p + 4, p + 8));
-        }
-        return n;
-    };
-    u32 best = kBoneRows, most = matrices(kBoneRows);
-    if (most == 0) return 0;
-    for (const u32 stride : {4u, 5u, 7u, 8u}) {  // Six would be every other bone
-        const u32 places = (rows - kBoneRows) / stride + 1, n = matrices(stride);
-        if (n < 2 || n * 2 < places || n < most || (n == most && best != kBoneRows)) continue;
-        best = stride;
-        most = n;
+// Every shader of the game that reads a list takes three rows for each number: they are the bones of something. Those that are
+// stretched do not look like a matrix.
+bool has_bones(const float* m, u32 rows) {
+    for (u32 row = 0; row + kBoneRows <= rows; row += kBoneRows) {
+        if (matrix_rows(m + row * 4, kBoneRows) != 0) return true;
     }
-    return best;
+    return false;
 }
 
 // Whether something was put in another place at once, like a cloud that starts again on the other side: it was still, or went
@@ -194,16 +183,16 @@ u32 PictureValues::add_values(u64 place, const u8* data, u32 size, bool stay) {
     const u32 first = static_cast<u32>(words_.size()), words = size / 4;
     words_.resize(first + words);
     std::memcpy(words_.data() + first, data, words * 4ull);
-    groups_.push_back({place, first, words, stay, true, 0, {}, 0});
+    groups_.push_back({place, first, words, stay, true, {}, 0, {}});
     return it->second;
 }
 
-void PictureValues::add_draw(u64 kind, u64 mesh, bool flat, const Bound& bound, const Rows& vertex_rows, const Rows& fragment_rows) {
+void PictureValues::add_draw(u64 kind, u64 mesh, bool flat, const Bound& bound, const Reads& vertex, const Reads& fragment) {
     for (u32 b = 0; b < kBanks; ++b) {
         for (u32 s = 0; s < 2; ++s) {
             const u32 g = bound.bank[s][b];
             if (g == kNone) continue;
-            groups_[g].rows |= (s == 0 ? vertex_rows : fragment_rows)[b];
+            for (u32 k = 0; k < 4; ++k) groups_[g].rows |= groups_[g].reads[k] |= (s == 0 ? vertex : fragment)[b][k];
             groups_[g].flat &= flat;
         }
     }
@@ -275,14 +264,18 @@ bool PictureMotion::match(const PictureValues& before, const PictureValues& now)
                 const u32 all = g.words / 4, rows = g.rows == ~0ull ? sure_rows(all) : std::min(all, 64u);
                 for (u32 row = 0; row < rows; ++row) {
                     if (g.rows != ~0ull && !(g.rows >> row & 1u)) continue;
-                    if (std::memcmp(before.words_.data() + g.first + row * 4, before.words_.data() + h.first + row * 4, 16) != 0) return false;
+                    for (u32 k = 0; k < 4; ++k) {
+                        if (g.reads[k] >> std::min(row, 63u) & 1u && before.words_[g.first + row * 4 + k] != before.words_[h.first + row * 4 + k]) return false;
+                    }
                 }
             }
         }
         return true;
     };
 
-    constexpr float kUnsure = 0.1f;  // More than what goes on as before changes in a step
+    // What is no matrix, like the colour or the time of an effect, can jump in each step by more than there is from a thing to
+    // the next one. It only tells apart those that are in the same place.
+    const auto no_place = [](float d) { return 0.02f * d / (1.0f + d); };
     const auto distance = [&](const Draw& a, const Draw& b, float limit) {
         float sum = 0;
         for (u32 s = 0; s < 2; ++s) {
@@ -292,19 +285,15 @@ bool PictureMotion::match(const PictureValues& before, const PictureValues& now)
                 if (i == kNone || j == kNone) return std::numeric_limits<float>::infinity();
                 const Group &g = now.groups_[i], &h = before.groups_[j];
                 if (g.words != h.words) return std::numeric_limits<float>::infinity();
-                // Of several things in a list, one that starts again somewhere says nothing, and those that go on do
-                const bool things = g.rows == ~0ull && !h.steps.empty() && h.stride > kBoneRows;
-                const u32 all = g.words / 4, sure = g.rows == ~0ull ? sure_rows(all) : all, rows = things ? all : std::min(sure, 64u);
-                const float others = std::exchange(sum, things ? 0.0f : sum);
-                float nearest = std::numeric_limits<float>::infinity();
+                const u32 all = g.words / 4, rows = std::min(g.rows == ~0ull ? sure_rows(all) : all, 64u);
                 for (u32 row = 0; row < rows; ++row) {
-                    if (things ? row % h.stride >= kBoneRows : !(g.rows >> row & 1u)) continue;
-                    if (!things && sum > limit) return sum;
+                    if (!(g.rows >> row & 1u)) continue;
+                    if (sum > limit) return sum;
                     if (g.rows != ~0ull && (starts[j] >> row & 1u)) {
                         const float *m = reinterpret_cast<const float*>(now.words_.data() + g.first + row * 4),
                                     *was = reinterpret_cast<const float*>(before.words_.data() + h.first + row * 4);
                         if (std::all_of(m, m + 12, is_value)) {
-                            sum += matrix_distance(m, was, turned);
+                            sum += matrix_distance(m, was, turned, [&](u32 k) { return (g.reads[k % 4] >> (row + k / 4) & 1u) != 0; });
                             row += 2;
                             continue;
                         }
@@ -312,18 +301,15 @@ bool PictureMotion::match(const PictureValues& before, const PictureValues& now)
                     float x[4], y[4];
                     std::memcpy(x, now.words_.data() + g.first + row * 4, sizeof(x));
                     std::memcpy(y, before.words_.data() + h.first + row * 4, sizeof(y));
-                    if (!h.steps.empty() && row % h.stride < kBoneRows && row / h.stride < h.steps.size()) {  // It goes on
-                        if (const auto& step = h.steps[row / h.stride]; !step.jump) y[3] += step.moved[row % h.stride];
+                    if (row / kBoneRows < h.steps.size()) {  // It goes on
+                        if (const auto& step = h.steps[row / kBoneRows]; !step.jump) y[3] += step.moved[row % kBoneRows];
                     }
                     for (u32 k = 0; k < 4; ++k) {
-                        if (is_value(x[k]) && is_value(y[k])) sum += std::abs(x[k] - y[k]);
-                    }
-                    if (things && row % h.stride == kBoneRows - 1) {
-                        // After the first one can be what was there from something else, which is the same by chance
-                        nearest = std::min(nearest, std::exchange(sum, 0.0f) + (row < sure ? 0.0f : kUnsure));
+                        if (!(g.reads[k] >> std::min(row, 63u) & 1u) || !is_value(x[k]) || !is_value(y[k])) continue;
+                        const float d = std::abs(x[k] - y[k]);
+                        sum += g.rows == ~0ull ? d : no_place(d);
                     }
                 }
-                if (things) sum = others + nearest;
                 if (sum > limit) return sum;
             }
         }
@@ -411,11 +397,8 @@ bool PictureMotion::match(const PictureValues& before, const PictureValues& now)
         const u32 *x = now.words_.data() + g.first, *y = before.words_.data() + h.first;
         if (g.words != h.words) continue;
         const u32 rows = g.words / 4;
-        const u32 stride = g.rows == ~0ull ? list_stride(reinterpret_cast<const float*>(x), rows) : 0;
-        if (stride != 0) {
-            g.stride = stride;
-            g.steps.resize((rows - kBoneRows) / stride + 1);
-        }
+        const bool list = g.rows == ~0ull && has_bones(reinterpret_cast<const float*>(x), rows);
+        if (list) g.steps.resize(rows / kBoneRows);
         if (std::memcmp(x, y, g.words * 4ull) == 0) continue;
         const usize at = end_.size();
         end_.resize(at + g.words);
@@ -433,29 +416,26 @@ bool PictureMotion::match(const PictureValues& before, const PictureValues& now)
                 moves |= change[k] != 0.0f;
             }
         };
-        if (stride != 0) {
+        if (list) {
             const auto is_bone = [](const float* m) { return std::all_of(m, m + kBoneRows * 4, is_value); };
-            const bool known = h.stride == stride && h.steps.size() == g.steps.size();
-            const u32 sure = std::max(sure_rows(rows) / stride, 1u);
+            const bool known = h.steps.size() == g.steps.size();
+            const u32 sure = sure_rows(rows) / kBoneRows;
             u32 seen = 0, jumps = 0;
             for (u32 i = 0; i < g.steps.size(); ++i) {
-                const float *p = a + i * stride * 4, *q = &b[i * stride * 4];
+                const float *p = a + i * kBoneRows * 4, *q = &b[i * kBoneRows * 4];
                 if (matrix_rows(p, kBoneRows) == 0 || matrix_rows(q, kBoneRows) == 0) continue;
                 auto& step = g.steps[i];
                 step.moved = {p[3] - q[3], p[7] - q[7], p[11] - q[11]};
-                // Without the step before, as after a picture that came late, one of several things was still as far as is known
-                if (known || stride > kBoneRows) step.jump = is_jump(step.moved, known ? h.steps[i].moved : std::array<float, 3>{});
+                if (known) step.jump = is_jump(step.moved, h.steps[i].moved);
                 if (i < sure) ++seen, jumps += step.jump;
             }
-            if (stride == kBoneRows) {  // All the bones jump, or none
-                for (auto& step : g.steps) step.jump = seen != 0 && jumps == seen;
-            }
+            for (auto& step : g.steps) step.jump = seen != 0 && jumps == seen;  // All the bones jump, or none
             for (u32 i = 0; i < g.steps.size(); ++i) {
-                const float *p = a + i * stride * 4, *q = &b[i * stride * 4];
-                if (!g.steps[i].jump && is_bone(p) && is_bone(q) && is_movement(p, q, kBoneRows, true)) move(i * stride, kBoneRows);
+                const float *p = a + i * kBoneRows * 4, *q = &b[i * kBoneRows * 4];
+                if (!g.steps[i].jump && is_bone(p) && is_bone(q) && is_movement(p, q, kBoneRows, true)) move(i * kBoneRows, kBoneRows);
             }
         }
-        for (u32 row = 0; stride == 0 && row < rows;) {
+        for (u32 row = 0; !list && row < rows;) {
             u32 read = 0;
             while (read < 4 && row + read < rows && (g.rows >> std::min(row + read, 63u) & 1u)) ++read;
             const u32 n = matrix_rows(a + row * 4, read);

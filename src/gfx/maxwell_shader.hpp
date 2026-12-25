@@ -34,7 +34,7 @@ struct CompiledShader {
     MaxwellStage stage = MaxwellStage::Unknown;
     std::vector<u32> spirv;
     u32 cbuf_mask = 0;       // bit B set if shader reads c[B] (for B in 2..16)
-    std::array<u64, 17> cbuf_rows{};  // bit R of c[B] set if shader reads its row R of 16 bytes, the last bit for all that follow
+    std::array<std::array<u64, 4>, 17> cbuf_reads{};  // bit R of [B][K] set if shader reads value K of row R of c[B], the last bit for all that follow
     u32 tex_used = 0;        // nonzero if shader samples bindless textures
     u32 tex_slots = 0;       // bit S set if it reads the handle of texture S, the first 32 that a draw can have bound
     u32 input_attr_mask = 0; // generic attributes 0..31 read

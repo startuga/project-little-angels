@@ -13,7 +13,7 @@ class PictureValues {
 public:
     static constexpr u32 kNone = ~0u;
     static constexpr u32 kBanks = 17;
-    using Rows = std::array<u64, kBanks>;  // As CompiledShader::cbuf_rows
+    using Reads = std::array<std::array<u64, 4>, kBanks>;  // As CompiledShader::cbuf_reads
     // What the vertex and the fragment shader have in each bank, as given by add_values()
     struct Bound {
         std::array<std::array<u32, kBanks>, 2> bank;
@@ -25,7 +25,7 @@ public:
     u32 add_values(u64 place, const u8* data, u32 size, bool stay);
     // Draws with the same `kind` can be the same thing in two pictures, and almost certainly are with the same `mesh` too. Only
     // a `flat` one, a rectangle of an effect, looks like all the others.
-    void add_draw(u64 kind, u64 mesh, bool flat, const Bound& bound, const Rows& vertex_rows, const Rows& fragment_rows);
+    void add_draw(u64 kind, u64 mesh, bool flat, const Bound& bound, const Reads& vertex, const Reads& fragment);
 
 private:
     friend class PictureMotion;
@@ -33,11 +33,12 @@ private:
         u64 place;
         u32 first, words;
         bool stay, flat;
-        u64 rows;
-        // Of each matrix of a list, in metres since the picture before. PictureMotion writes it down for the next picture.
+        // Bit R of each: whether the shaders read that value of row R. The others can be anything, and change by themselves.
+        std::array<u64, 4> reads;
+        u64 rows;  // Whether any value of the row is read
+        // Of each bone of a list, in metres since the picture before. PictureMotion writes it down for the next picture.
         struct Step { std::array<float, 3> moved; bool jump; };
         mutable std::vector<Step> steps;
-        mutable u32 stride;  // Rows from a matrix of the list to the next
     };
     struct Draw { u64 kind, mesh; bool flat; Bound bound; };
     std::vector<u32> words_;

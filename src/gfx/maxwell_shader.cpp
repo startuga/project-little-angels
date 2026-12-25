@@ -747,7 +747,7 @@ struct ShaderState {
     u32 pos_fn_vars[4]{};                   // VS gl_Position staging scalars (fn u32 vars)
 
     u32 cbuf_mask = 0;
-    std::array<u64, 17> cbuf_rows{};
+    std::array<std::array<u64, 4>, 17> cbuf_reads{};
     u32 tex_used = 0;
     u32 tex_slots = 0;
     u32 num_unsupported = 0;
@@ -802,7 +802,7 @@ struct ShaderState {
         if (bank == 0 || bank > 16) note_unsupported();
         if (bank >= 2 && bank <= 16) {
             cbuf_mask |= (1u << bank);
-            cbuf_rows[bank] |= u64{1} << std::min(woff / 4u, 63u);
+            cbuf_reads[bank][woff % 4u] |= u64{1} << std::min(woff / 4u, 63u);
         }
         return sb.load_cbuf_u32(stage_cbuf_set(), bank, woff, c1_data, c1_size);
     }
@@ -814,7 +814,7 @@ struct ShaderState {
         if (bank == 0 || bank > 16) note_unsupported();
         if (bank >= 2 && bank <= 16) {
             cbuf_mask |= (1u << bank);
-            cbuf_rows[bank] = ~u64{0};
+            cbuf_reads[bank].fill(~u64{0});
         }
         return sb.load_cbuf_u32_dyn(stage_cbuf_set(), bank, byte_off_u32);
     }
@@ -2536,7 +2536,7 @@ bool compile_maxwell_to_spirv(
 
     // Fill metadata & finalize SPIR-V words
     out.cbuf_mask = st.cbuf_mask;
-    out.cbuf_rows = st.cbuf_rows;
+    out.cbuf_reads = st.cbuf_reads;
     out.tex_used = st.tex_used;
     out.tex_slots = st.tex_slots;
     for (const auto& [loc, _] : st.in_attr_vars) {

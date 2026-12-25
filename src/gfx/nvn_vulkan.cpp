@@ -2953,7 +2953,7 @@ struct NvnVulkanEngine {
                 if (vs.compiled.cbuf_mask >> bank & 1u) bound.bank[0][bank] = vs_state.values[bank];
                 if (fs.compiled.cbuf_mask >> bank & 1u) bound.bank[1][bank] = fs_state.values[bank];
             }
-            values->add_draw(kind, mesh, count <= 6, bound, vs.compiled.cbuf_rows, fs.compiled.cbuf_rows);
+            values->add_draw(kind, mesh, count <= 6, bound, vs.compiled.cbuf_reads, fs.compiled.cbuf_reads);
         };
 
         // Replay all submitted command handles in order
