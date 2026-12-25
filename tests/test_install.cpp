@@ -290,7 +290,7 @@ void test_destination() {
     CHECK(destination_in(root / "installer 2", installer) == root / "installer 2");
     CHECK(destination_in(other / "empty", installer) == other / "empty");
     CHECK(destination_in((other / "empty").string() + "\\", installer) == other / "empty");
-    CHECK(destination_in(other, installer) == other / "Bayonetta 2");  // It has something else inside
+    CHECK(destination_in(other, installer) == other / "Project Little Angels");  // It has something else inside
     std::ofstream(other / kSettingsFile) << "\n";
     CHECK(destination_in(other, installer) == other);  // An earlier installation
 
@@ -304,7 +304,7 @@ void test_destination() {
 void test_rebuild() {
     const fs::path root = fs::temp_directory_path() / ("b2_rebuild_test ação " + std::to_string(_getpid()));
     fs::remove_all(root);
-    const fs::path games = root / "games", game = games / "Bayonetta 2", moved = root / "moved";
+    const fs::path games = root / "games", game = games / "Project Little Angels", older = root / "older", moved = root / "moved";
     fs::create_directories(game / "game");
     fs::create_directories(moved);
     CHECK(throws([&] { installed_in(game); }));  // Not extracted until the end
@@ -312,6 +312,9 @@ void test_rebuild() {
     CHECK(installed_in(game) == game);
     CHECK(installed_in(game.string() + "\\") == game);
     CHECK(installed_in(games) == game);  // What the user chose to install it there
+    fs::create_directories(older / "Bayonetta 2" / "game");
+    std::ofstream(older / "Bayonetta 2" / "game" / "main") << "not a program";
+    CHECK(installed_in(older) == older / "Bayonetta 2");  // The name that the folder had before
     CHECK(throws([&] { installed_in(root); }));
     CHECK(throws([&] { installed_in(root / "nowhere"); }));
 

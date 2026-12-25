@@ -173,13 +173,15 @@ add_executable(b2_launcher WIN32
     src/tools/b2_launcher/main.cpp
     src/tools/b2_launcher/launcher.cpp
     src/tools/b2_launcher/canvas.cpp
+    src/tools/b2_launcher/shortcut.cpp
     src/tools/b2_launcher/sound.cpp
     src/tools/b2_launcher/synth.cpp
     src/tools/b2_launcher/launcher.rc
 )
-target_link_libraries(b2_launcher PRIVATE b2_install b2_gfx b2_platform b2_common b2_warnings d2d1 d3d11 dxgi dwrite dxguid)
+target_link_libraries(b2_launcher PRIVATE b2_install b2_gfx b2_platform b2_common b2_warnings d2d1 d3d11 dxgi dwrite dxguid ole32 shell32 uuid)
+set_target_properties(b2_launcher PROPERTIES OUTPUT_NAME "Project Little Angels")
 if(MINGW)
-    target_link_options(b2_launcher PRIVATE -Wl,-Xlink=/pdbaltpath:b2_launcher.pdb)  # Without the folders of who builds it
+    target_link_options(b2_launcher PRIVATE "-Wl,-Xlink=/pdbaltpath:Project Little Angels.pdb")  # Without the folders of who builds it
 endif()
 
 # Builds build/<preset>/b2recomp-setup, the folder to give to other people. It holds nothing of the game.
@@ -250,11 +252,12 @@ target_link_libraries(b2_install_tests PRIVATE b2_install b2_common b2_warnings)
 add_test(NAME b2_install_tests COMMAND b2_install_tests)
 
 add_executable(b2_launcher_tests
-    tests/test_launcher_sound.cpp
+    tests/test_launcher.cpp
+    src/tools/b2_launcher/shortcut.cpp
     src/tools/b2_launcher/synth.cpp
 )
 target_include_directories(b2_launcher_tests PRIVATE src)
-target_link_libraries(b2_launcher_tests PRIVATE b2_common b2_warnings)
+target_link_libraries(b2_launcher_tests PRIVATE b2_common b2_warnings ole32 shell32 uuid)
 add_test(NAME b2_launcher_tests COMMAND b2_launcher_tests)
 
 add_executable(b2_fs_tests

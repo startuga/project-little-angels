@@ -1,5 +1,7 @@
 #include "platform/host_input.hpp"
 
+#include "common/product.hpp"
+
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -10,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace b2::platform {
@@ -122,13 +125,16 @@ i32 apply_deadzone(Sint16 raw, float deadzone = 0.12f) {
                                        static_cast<float>(-kAxisMax), static_cast<float>(kAxisMax)));
 }
 
+void set_window_title(SDL_Window* window, bool capture) {
+    const char* const mouse = capture ? " (Mouse Camera Locked — F1 to release)" : " (click or F1 to lock mouse camera)";
+    SDL_SetWindowTitle(window, (std::string(kProductName) + mouse).c_str());
+}
+
 void set_mouse_capture_unlocked(SDL_Window* window, bool capture) {
     if (!window) return;
     g_in.mouse_captured = capture;
     SDL_SetWindowRelativeMouseMode(window, capture);
-    SDL_SetWindowTitle(window,
-                       capture ? "Bayonetta 2 — Static Recompilation (Mouse Camera Locked — F1 to release)"
-                               : "Bayonetta 2 — Static Recompilation (Vulkan 1.3 — click or F1 to lock mouse camera)");
+    set_window_title(window, capture);
 }
 
 void try_open_first_gamepad_unlocked() {
@@ -280,7 +286,7 @@ void input_init(SDL_Window* window) {
     g_in.script_entries = parse_auto_script(g_in.parsed_script);
     if (window) {
         try_open_first_gamepad_unlocked();
-        SDL_SetWindowTitle(window, "Bayonetta 2 — Static Recompilation (Vulkan 1.3 — click or F1 to lock mouse camera)");
+        set_window_title(window, false);
     }
 }
 

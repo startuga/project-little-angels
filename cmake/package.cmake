@@ -58,16 +58,17 @@ if(NOT EXISTS "${OUT}/licenses/mingw-w64/COPYING.MinGW-w64-runtime.txt")
     message(FATAL_ERROR "The licence of mingw-w64 is missing.")
 endif()
 
-file(WRITE "${OUT}/README.txt" "b2recomp: Bayonetta 2 as a native Windows program
+file(WRITE "${OUT}/README.txt" "Project Little Angels
 
-Open b2_launcher.exe and choose INSTALL. You need your own copy of the game: the
-dump of your cartridge (.xci), the dump of the v1.2.0 update (.nsp) and the keys
-of your console (prod.keys). None of this comes with the installer.
+Open ${launcher_name} and choose INSTALL. You need your own copy of
+the game, Bayonetta 2 for the Switch: the dump of your cartridge (.xci), the dump
+of the v1.2.0 update (.nsp) and the keys of your console (prod.keys). None of this
+comes with the installer.
 
 Afterwards the same program starts the game and changes its options. There is a
 copy of it in the folder of the game.
 
-With a newer version of this folder, open its b2_launcher.exe and choose REBUILD.
+With a newer version of this folder, open its launcher and choose REBUILD.
 It brings the installed game to that version without asking for the dumps again.
 Saves and options stay.
 

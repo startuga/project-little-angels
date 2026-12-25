@@ -1,4 +1,5 @@
 #include "common/cpu.hpp"
+#include "common/product.hpp"
 #include "gfx/nvn_vulkan.hpp"
 #include "hle/hle_fs.hpp"
 #include "hle/hle_registry.hpp"
@@ -96,7 +97,7 @@ extern std::string g_nvn_dump_dir;
 static int fail(const std::string& message) {
     std::cerr << "[b2_runner] ERROR: " << message << "\n";
     if (!b2::gfx::nvn_config().headless) {
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Bayonetta 2", message.c_str(), nullptr);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, b2::kProductName, message.c_str(), nullptr);
     }
     return 1;
 }
@@ -272,7 +273,7 @@ int main(int argc, char** argv) {
         return fail("Could not load the game from " + main_nso.string() + ":\n" + err);
     }
 
-    std::printf("[b2_runner] Loaded Bayonetta 2 main (Build ID %s) at guest base 0x%llx\n",
+    std::printf("[b2_runner] Loaded main of the game (Build ID %s) at guest base 0x%llx\n",
                 img.nso.build_id_hex().c_str(),
                 static_cast<unsigned long long>(img.image_base));
     std::printf("[b2_runner] Applied %llu relocations (%llu unresolved). .init_array=%zu\n",

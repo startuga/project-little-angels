@@ -232,7 +232,7 @@ bool is_game_language(std::string_view code) {
 }
 
 std::string default_settings_text() {
-    return std::string(R"(; Bayonetta 2 settings. Changes take effect the next time the game starts.
+    return std::string(R"(; Settings of the game and of its launcher. Changes take effect the next time the game starts.
 ; Delete this file to go back to the default values.
 
 [game]
@@ -299,12 +299,12 @@ sensitivity = 1.0
 invert_y = off
 
 [launcher]
-; Sounds of b2_launcher.exe: the quiet one behind its menus, and those of moving and choosing. Both follow volume and mute.
+; Sounds of the launcher: the quiet one behind its menus, and those of moving and choosing. Both follow volume and mute.
 ambience = on
 menu_sounds = on
 
 [log]
-; With file = on, b2_launcher.exe keeps what the game writes in b2recomp.log, which helps to find out what went wrong.
+; With file = on, the launcher keeps what the game writes in b2recomp.log, which helps to find out what went wrong.
 ; Each start of the game begins the file again. Errors are always in it.
 file = on
 ; Pictures per second and the work behind them, every 100 pictures

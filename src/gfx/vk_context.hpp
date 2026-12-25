@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/product.hpp"
 #include "common/types.hpp"
 #include "platform/settings.hpp"
 
@@ -37,7 +38,7 @@ struct VkContextConfig {
     bool every_picture = false;  // With vsync, none is left out when they come faster than the screen takes them
     bool headless = false;
     bool enable_validation = false;
-    std::string title = "Bayonetta 2 — Static Recompilation (Vulkan 1.3)";
+    std::string title = kProductName;
 };
 
 class VkContext {

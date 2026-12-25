@@ -11,7 +11,7 @@
 namespace b2::install {
 
 inline constexpr const char* kGameProgram = "b2recomp.exe";
-inline constexpr const char* kLauncherProgram = "b2_launcher.exe";
+inline constexpr const char* kLauncherProgram = "Project Little Angels.exe";
 inline constexpr const char* kSettingsFile = "b2recomp.ini";
 
 struct InstallRequest {

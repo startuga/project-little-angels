@@ -191,7 +191,7 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
     }
 
     auto app_info = vk_init<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
-    app_info.pApplicationName = "Bayonetta 2 Static Recompilation";
+    app_info.pApplicationName = kProductName;
     app_info.applicationVersion = VK_MAKE_VERSION(0, 3, 0);
     app_info.pEngineName = "b2recomp";
     app_info.engineVersion = VK_MAKE_VERSION(0, 3, 0);
@@ -368,7 +368,7 @@ bool VkContext::image_format_has(VkFormat format, VkFormatFeatureFlags needed) c
 void VkContext::show_error(const std::string& message) const {
     std::fprintf(stderr, "[b2_gfx] ERROR: %s\n", message.c_str());
     std::fflush(stderr);
-    if (!headless_) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Bayonetta 2", message.c_str(), nullptr);
+    if (!headless_) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, kProductName, message.c_str(), nullptr);
 }
 
 bool VkContext::create_swapchain(u32 w, u32 h, std::string& err) {
@@ -530,7 +530,7 @@ bool VkContext::confirm_close() {
     SDL_MessageBoxData box{};
     box.flags = SDL_MESSAGEBOX_WARNING;
     box.window = window_;
-    box.title = "Quit Bayonetta 2?";
+    box.title = "Quit the game?";
     box.message = "Progress since the last save will be lost.";
     box.numbuttons = static_cast<int>(std::size(buttons));
     box.buttons = buttons;

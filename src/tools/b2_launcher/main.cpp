@@ -1,5 +1,7 @@
 #include "launcher.hpp"
 
+#include "common/product.hpp"
+
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <windows.h>
@@ -97,7 +99,7 @@ SDL_Window* create_window() {
     const float wanted = std::max(SDL_GetDisplayContentScale(display), 1.0f);
     const float most = 0.8f * std::min(static_cast<float>(area.w) / kWidth, static_cast<float>(area.h) / kHeight);
     const float scale = std::min(wanted, most);
-    SDL_Window* window = SDL_CreateWindow("Bayonetta 2", static_cast<int>(kWidth * scale), static_cast<int>(kHeight * scale),
+    SDL_Window* window = SDL_CreateWindow(b2::kProductName, static_cast<int>(kWidth * scale), static_cast<int>(kHeight * scale),
                                           SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!window) throw std::runtime_error(SDL_GetError());
     SDL_SetWindowAspectRatio(window, kWidth / kHeight, kWidth / kHeight);
@@ -180,7 +182,7 @@ int main(int argc, char** argv) {
     try {
         run(argc, argv);
     } catch (const std::exception& e) {
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Bayonetta 2", e.what(), nullptr);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, b2::kProductName, e.what(), nullptr);
         code = 1;
     }
     SDL_Quit();

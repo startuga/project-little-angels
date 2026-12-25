@@ -19,7 +19,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char* kNewFolder = "Bayonetta 2";  // Made inside a folder that has other files
+constexpr const char* kNewFolder = "Project Little Angels";  // Made inside a folder that has other files
+constexpr const char* kOldFolder = "Bayonetta 2";            // The same, and the launcher, before they had this name
+constexpr const char* kOldLauncher = "b2_launcher.exe";
 constexpr const char* kBuildId = "f19b2e01e1794f933a9720c1404bb6f6";  // Program of v1.2.0, the only one that was tested
 
 std::vector<u8> read_file(const fs::path& path) {
@@ -118,7 +120,7 @@ void check_before_work(const fs::path& launcher_folder, const fs::path& destinat
     if (!cpu_has_fma3()) throw InstallError(kNeedsFma3);
     if (!has_engine(launcher_folder)) throw InstallError("The \"engine\" folder is missing. Extract the whole installer first.");
     std::error_code ec;
-    for (const fs::path& file : {destination / kGameProgram, destination / kLauncherProgram}) {
+    for (const fs::path& file : {destination / kGameProgram, destination / kLauncherProgram, destination / kOldLauncher}) {
         if (fs::exists(file, ec) && !std::ofstream(file, std::ios::binary | std::ios::app)) {
             throw InstallError("Could not write " + file.string() + ". Close it first.");
         }
@@ -155,6 +157,8 @@ void build(const NsoModule& game, const fs::path& destination, const fs::path& l
     }
     remove_folder(work);
     fs::copy_file(launcher, destination / kLauncherProgram, fs::copy_options::overwrite_existing);
+    std::error_code ec;
+    fs::remove(destination / kOldLauncher, ec);  // It would stay behind in its old version
 }
 
 // Relative paths, so that the whole folder can be moved. What the user changed stays.
@@ -196,7 +200,7 @@ fs::path installed_in(const fs::path& folder) {
     std::error_code ec;
     const fs::path given = fs::absolute(folder).lexically_normal();
     const fs::path chosen = given.has_filename() || given == given.root_path() ? given : given.parent_path();  // Without a '\' at the end
-    for (const fs::path& place : {chosen, chosen / kNewFolder}) {
+    for (const fs::path& place : {chosen, chosen / kNewFolder, chosen / kOldFolder}) {
         if (fs::is_regular_file(extracted_program(place), ec)) return place;
     }
     throw InstallError("There is no installed game in " + chosen.string() + ".\nIt is the folder that has " + kGameProgram + " and the folder \"game\".");

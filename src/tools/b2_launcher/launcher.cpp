@@ -1,6 +1,8 @@
 #include "launcher.hpp"
 
+#include "common/product.hpp"
 #include "gfx/gpu_caps.hpp"
+#include "shortcut.hpp"
 
 #include <SDL3/SDL.h>
 #include <windows.h>
@@ -19,6 +21,7 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr const char* kLogFile = "b2recomp.log";
+constexpr std::string_view kShortcut = "shortcut";  // The only option that is not in the settings file
 
 constexpr Color kBright{0.72f, 0.95f, 1.0f, 1};
 constexpr Color kDim{0.42f, 0.66f, 0.76f, 1};
@@ -458,6 +461,7 @@ void Launcher::read_settings() {
 void Launcher::open_options(Entry page) {
     read_settings();
     options_page_ = page;
+    if (page == Entry::LauncherOptions) shortcut_ = own_shortcut();
     screen_ = Screen::Options;
     selected_ = 0;
     change_option(0);
@@ -470,7 +474,8 @@ void Launcher::change_option(int direction) {
         if (count == 1) return;
         const usize next = (o.current + (direction > 0 ? 1 : count - 1)) % count;
         sound_.play(Effect::Move);
-        settings_->set(o.section, o.key, o.choices[next].value);
+        if (o.key == kShortcut) change_shortcut();
+        else settings_->set(o.section, o.key, o.choices[next].value);
     }
     // The list is made again, because the resolutions depend on the monitor
     const platform::Settings& s = settings_->values();
@@ -485,6 +490,35 @@ void Launcher::change_option(int direction) {
     std::erase_if(options_, [&](const platform::Option& o) {
         return (o.section == "launcher" || o.section == "log") != (options_page_ == Entry::LauncherOptions);
     });
+    if (options_page_ == Entry::LauncherOptions) {
+        options_.push_back({{}, kShortcut, "Desktop Shortcut", "Opens this launcher from the desktop.", {{"on", "On"}, {"off", "Off"}}, shortcut_.empty() ? usize{1} : usize{0}});
+    }
+}
+
+// The launcher that is with the game. The one of the installer may be thrown away once the game is installed.
+fs::path Launcher::shortcut_target() const {
+    std::error_code ec;
+    const fs::path installed = game_ / install::kLauncherProgram;
+    return fs::exists(installed, ec) ? installed : program_;
+}
+
+// It opens this launcher when it was made before the game was installed
+fs::path Launcher::own_shortcut() const {
+    const fs::path desktop = desktop_folder(), found = find_shortcut(desktop, shortcut_target());
+    return found.empty() ? find_shortcut(desktop, program_) : found;
+}
+
+void Launcher::change_shortcut() {
+    const fs::path desktop = desktop_folder();
+    if (shortcut_.empty()) {
+        if (!desktop.empty()) shortcut_ = create_shortcut(desktop, shortcut_target(), fs::path(kProductName).wstring());
+        if (shortcut_.empty()) tell("The shortcut was not created", "Windows did not allow it in\n" + desktop.string());
+        return;
+    }
+    std::error_code ec;
+    fs::remove(shortcut_, ec);
+    if (ec) tell("The shortcut was not removed", "Windows did not allow to delete\n" + shortcut_.string());
+    else shortcut_ = own_shortcut();  // There may be another one
 }
 
 bool Launcher::save_options() {
@@ -581,6 +615,11 @@ void Launcher::draw(Canvas& canvas, const Buttons& buttons) {
 }
 
 void Launcher::draw_menu(Canvas& canvas) {
+    if (in_main_menu()) {
+        std::string title = kProductName;
+        for (char& c : title) c = static_cast<char>(SDL_toupper(c));
+        canvas.page_title(title);
+    }
     const auto name = [](Entry e) {
         switch (e) {
             case Entry::Play: return "PLAY";
@@ -607,10 +646,10 @@ void Launcher::draw_menu(Canvas& canvas) {
     for (int i = 0; i < count; ++i) show(i, shorter_way(static_cast<float>(i) - turn_, count));
     const auto help = [&]() -> std::string {
         switch (entries_[static_cast<usize>(selected_)]) {
-            case Entry::Play: return "Play Bayonetta 2.";
+            case Entry::Play: return "Start the game.";
             case Entry::Options: return "Options of the game and of this launcher.";
             case Entry::GameOptions: return "Change the screen, the language, the sound and the mouse of the game.";
-            case Entry::LauncherOptions: return "Change the sounds of this launcher and the log of the game.";
+            case Entry::LauncherOptions: return "The sounds and the shortcut of this launcher, and the log of the game.";
             case Entry::Install: return game_.empty() ? "Install the game from your own dumps." : "Install the game again or in another folder.";
             case Entry::Rebuild: return game_.empty() ? "Bring an installed game to this version: choose its folder." : "Bring the installed game to this version, without the dumps.";
             default: return "Close the launcher.";

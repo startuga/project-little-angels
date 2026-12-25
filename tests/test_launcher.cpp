@@ -1,8 +1,14 @@
+#include "tools/b2_launcher/shortcut.hpp"
 #include "tools/b2_launcher/synth.hpp"
+
+#include <process.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
 #include <vector>
 
 using namespace b2;
@@ -82,11 +88,44 @@ void test_background() {
     CHECK(roughest(listen(synth, 10)) < 0.01f);
 }
 
+void test_shortcut() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / (L"b2_shortcut_test ação 日本 " + std::to_wstring(_getpid()));
+    const fs::path desktop = dir / "desktop", program = dir / "one (1), ação" / "b2_launcher.exe", other = dir / "two" / "b2_launcher.exe";
+    fs::remove_all(dir);
+    for (const fs::path& p : {desktop, program.parent_path(), other.parent_path()}) fs::create_directories(p);
+    for (const fs::path& p : {program, other}) std::ofstream(p) << "x";
+
+    CHECK(find_shortcut(desktop, program).empty());
+    CHECK(find_shortcut(dir / "nothing", program).empty());
+    CHECK(create_shortcut(dir / "nothing", program, L"Project Little Angels").empty());
+    std::ofstream(desktop / "broken.lnk") << "not a shortcut";
+    std::ofstream(desktop / "Project Little Angels.txt") << "x";
+
+    // One of the same name that opens something else stays as it is, and is not taken for ours
+    const fs::path first = create_shortcut(desktop, other, L"Project Little Angels");
+    CHECK(first == desktop / "Project Little Angels.lnk" && fs::exists(first));
+    CHECK(find_shortcut(desktop, program).empty());
+    const fs::path second = create_shortcut(desktop, program, L"Project Little Angels");
+    CHECK(second == desktop / "Project Little Angels (2).lnk");
+    CHECK(find_shortcut(desktop, program) == second && find_shortcut(desktop, other) == first);
+
+    // It is found by what it opens, also with another name
+    fs::rename(second, desktop / "jogo.LNK");
+    CHECK(find_shortcut(desktop, program) == desktop / "jogo.LNK");
+    fs::remove(desktop / "jogo.LNK");
+    CHECK(find_shortcut(desktop, program).empty());
+    fs::remove_all(dir);
+
+    CHECK(fs::is_directory(desktop_folder()));
+}
+
 }  // namespace
 
 int main() {
     test_effects();
     test_background();
+    test_shortcut();
     if (g_failures == 0) std::printf("[b2_launcher_tests] ALL PASSED!\n");
     return g_failures == 0 ? 0 : 1;
 }

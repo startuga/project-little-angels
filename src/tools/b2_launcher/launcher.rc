@@ -1,2 +1,22 @@
 // Icon of the program, seen in the Explorer and in the task bar
 1 ICON "launcher.ico"
+
+// Name of the program, seen in the Task Manager and in the volume mixer
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Project Little Angels"
+            VALUE "FileVersion", "0.1.0"
+            VALUE "ProductName", "Project Little Angels"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

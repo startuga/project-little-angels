@@ -68,6 +68,9 @@ private:
     void read_settings();
     void update_sound();
     void change_option(int direction);
+    std::filesystem::path shortcut_target() const;
+    std::filesystem::path own_shortcut() const;
+    void change_shortcut();
     bool save_options();
     void ask_for(const SDL_DialogFileFilter* kind, std::function<void(const std::filesystem::path&)> chosen);
     void choose_file(Slot slot);
@@ -118,6 +121,7 @@ private:
     std::unique_ptr<platform::SettingsFile> settings_;  // Of the installed game
     Entry options_page_ = Entry::GameOptions;
     std::vector<platform::Option> options_;  // Of this page
+    std::filesystem::path shortcut_;         // On the desktop, empty when there is none
     u32 monitors_ = 1;
 
     Sound sound_;
