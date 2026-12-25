@@ -37,7 +37,8 @@ O `b2_launcher.exe` instala o jogo, muda as opções (`b2recomp.ini`) e abre-o. 
 parte de instalar, e o que o jogo escreve na consola vai para `b2recomp.log`. A interface segue o estilo dos menus do jogo,
 mas é toda desenhada em código (`src/tools/b2_launcher/canvas.cpp`, com Direct2D): não usa imagens nem letras do jogo. Os sons
 também são calculados (`synth.cpp`, na mesma pasta) e nenhum vem do jogo. As opções estão em duas páginas: GAME, as do jogo, e
-LAUNCHER, onde se desligam o som de fundo e os sons de escolher. O volume, na página do jogo, serve para os dois.
+LAUNCHER, onde se desligam o som de fundo, os sons de escolher e o log, inteiro ou por partes. O volume, na página do jogo,
+serve para os dois.
 
 Com uma versão nova da pasta, REBUILD traduz e compila outra vez o jogo já instalado, a partir dos ficheiros que o INSTALL lá
 deixou: não pede os dumps, e os saves e as opções ficam. O launcher sabe onde está o jogo por `%APPDATA%\b2recomp\installed_to.txt`;

@@ -150,9 +150,15 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     add("mouse", "sensitivity", "Mouse Sensitivity", "Speed of the camera with the mouse.", std::move(speed_choices), written(s.mouse_sensitivity));
     add("mouse", "invert_y", "Invert Mouse", "Swaps up and down in the camera.", on_off, as_switch(s.invert_mouse_y));
 
-    // The launcher shows this section on a page of its own
+    // The launcher shows these on a page of its own
     add("launcher", "ambience", "Ambience", "The quiet sound behind the menus of this launcher.", on_off, as_switch(s.launcher_ambience));
     add("launcher", "menu_sounds", "Menu Sounds", "The sounds of moving and choosing in this launcher.", on_off, as_switch(s.launcher_menu_sounds));
+    add("log", "file", "Log", "Keeps the errors of the game and more in b2recomp.log. It helps to find out what went wrong.", on_off, as_switch(s.log));
+    const auto add_part = [&](std::string_view key, std::string_view label, std::string_view help, bool on) {
+        add("log", key, label, help, s.log ? on_off : std::vector<Choice>{{as_switch(on), "Off"}}, as_switch(on));
+    };
+    add_part("performance", "Log Performance", "The frame rate in the log, every 100 frames.", s.log_performance);
+    add_part("game_calls", "Log Game Calls", "What the game asks the system for in the log: files, memory, threads and sound.", s.log_game_calls);
     return out;
 }
 

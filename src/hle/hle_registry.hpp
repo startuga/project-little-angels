@@ -22,9 +22,8 @@ b2::rt::u64 alloc_synthetic_fn_va(const char* symbol_name, HleFn fn);
 // Default handler invoked when an unimplemented import is called at runtime.
 [[noreturn]] void unimplemented_import_trap(b2::rt::CpuContext& ctx, const char* symbol_name);
 
-// Global HLE trace flag (logs every HLE call when enabled).
+// Whether hle_log writes anything
 extern bool g_trace_hle;
-extern bool g_trace_libc;
 
 // Language code that nn::oe reports to the game ("en-US", "ja", ...); see platform/settings.hpp for the known ones.
 void set_system_language(const std::string& code);
@@ -44,6 +43,6 @@ void init_all_hle();
 // Utility helpers for guest strings & logging
 std::string read_guest_cstr(b2::rt::u64 guest_addr, std::size_t max_len = 4096);
 void hle_log(const char* tag, const char* fmt, ...);
-void hle_error(const char* tag, const char* fmt, ...);  // Printed even with --quiet
+void hle_error(const char* tag, const char* fmt, ...);  // Always written
 
 }  // namespace b2::hle

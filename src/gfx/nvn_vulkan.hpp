@@ -22,6 +22,7 @@ struct NvnBackendConfig {
     u32 shadow_scale = 1;       // Times the size of the shadows of the game
     u32 anisotropy = 1;         // Anisotropic filtering of the textures of the world, up to 16; 1 keeps the one of the game
     u32 frame_rate = kGameFrameRate;  // Pictures per second on the screen, or 0 for as many as possible. The game stays at 60.
+    bool log_performance = true;
     bool headless = false;
     bool uncapped = false;      // disable 60.000 Hz frame pacer (benchmarks)
     bool vk_validation = false;

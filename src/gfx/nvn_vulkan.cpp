@@ -3650,7 +3650,7 @@ struct NvnVulkanEngine {
         prof_present_ms += std::chrono::duration<double, std::milli>(t_pres1 - t_pres0).count();
         ++prof_frames;
 
-        if (f <= 5 || (f % 100) == 0 || (cfg.max_frames != 0 && f == cfg.max_frames)) {
+        if (cfg.log_performance && (f <= 5 || (f % 100) == 0 || (cfg.max_frames != 0 && f == cfg.max_frames))) {
             const double wall_ms = std::chrono::duration<double, std::milli>(t_pres1 - prof_window_start).count();
             const double nf = std::max(1.0, static_cast<double>(prof_frames));
             const double ms_per_f = wall_ms / nf;

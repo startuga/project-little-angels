@@ -13,7 +13,6 @@
 namespace b2::hle {
 
 bool g_trace_hle = true;
-bool g_trace_libc = false;
 
 namespace {
 

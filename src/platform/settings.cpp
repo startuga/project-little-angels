@@ -175,6 +175,9 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
     if (is("audio", "mute")) return parse_switch(value, s.mute);
     if (is("launcher", "ambience")) return parse_switch(value, s.launcher_ambience);
     if (is("launcher", "menu_sounds")) return parse_switch(value, s.launcher_menu_sounds);
+    if (is("log", "file")) return parse_switch(value, s.log);
+    if (is("log", "performance")) return parse_switch(value, s.log_performance);
+    if (is("log", "game_calls")) return parse_switch(value, s.log_game_calls);
     if (is("mouse", "sensitivity")) return parse_number<float>(value, 0.1f, 20.0f, s.mouse_sensitivity);
     if (is("mouse", "invert_y")) return parse_switch(value, s.invert_mouse_y);
     known = false;
@@ -299,6 +302,15 @@ invert_y = off
 ; Sounds of b2_launcher.exe: the quiet one behind its menus, and those of moving and choosing. Both follow volume and mute.
 ambience = on
 menu_sounds = on
+
+[log]
+; With file = on, b2_launcher.exe keeps what the game writes in b2recomp.log, which helps to find out what went wrong.
+; Each start of the game begins the file again. Errors are always in it.
+file = on
+; Pictures per second and the work behind them, every 100 pictures
+performance = on
+; What the game asks the system for: files, memory, threads and sound
+game_calls = on
 )";
 }
 

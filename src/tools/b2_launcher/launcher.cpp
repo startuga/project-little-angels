@@ -482,7 +482,9 @@ void Launcher::change_option(int direction) {
         SDL_free(displays);
     }
     options_ = platform::list_options(s, monitors_, {static_cast<u32>(area.w), static_cast<u32>(area.h)}, monitor_modes(area));
-    std::erase_if(options_, [&](const platform::Option& o) { return (o.section == "launcher") != (options_page_ == Entry::LauncherOptions); });
+    std::erase_if(options_, [&](const platform::Option& o) {
+        return (o.section == "launcher" || o.section == "log") != (options_page_ == Entry::LauncherOptions);
+    });
 }
 
 bool Launcher::save_options() {
@@ -498,7 +500,9 @@ bool Launcher::save_options() {
 void Launcher::play() {
     const fs::path program = game_ / install::kGameProgram;
     SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
-    const HANDLE log = CreateFileW((game_ / kLogFile).c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const HANDLE log = !settings_->values().log ? INVALID_HANDLE_VALUE
+                                                : CreateFileW((game_ / kLogFile).c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit, CREATE_ALWAYS,
+                                                              FILE_ATTRIBUTE_NORMAL, nullptr);
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     if (log != INVALID_HANDLE_VALUE) {
@@ -530,7 +534,9 @@ void Launcher::watch_game() {
     CloseHandle(game_process_);
     game_process_ = nullptr;
     show_menu(Entry::Play);
-    tell("The game closed", "It ended before showing its window. The reason may be in\n" + (game_ / kLogFile).string());
+    tell("The game closed", "It ended before showing its window. " +
+                                (settings_->values().log ? "The reason may be in\n" + (game_ / kLogFile).string()
+                                                         : std::string("To find out why, turn on Log in the options of the launcher and play again.")));
 }
 
 // The background is only heard while this window is used, not while something else is done during a long installation
@@ -604,7 +610,7 @@ void Launcher::draw_menu(Canvas& canvas) {
             case Entry::Play: return "Play Bayonetta 2.";
             case Entry::Options: return "Options of the game and of this launcher.";
             case Entry::GameOptions: return "Change the screen, the language, the sound and the mouse of the game.";
-            case Entry::LauncherOptions: return "Change the sounds of this launcher.";
+            case Entry::LauncherOptions: return "Change the sounds of this launcher and the log of the game.";
             case Entry::Install: return game_.empty() ? "Install the game from your own dumps." : "Install the game again or in another folder.";
             case Entry::Rebuild: return game_.empty() ? "Bring an installed game to this version: choose its folder." : "Bring the installed game to this version, without the dumps.";
             default: return "Close the launcher.";
