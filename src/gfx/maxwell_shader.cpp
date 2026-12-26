@@ -45,7 +45,9 @@ constexpr u32 OpConstantFalse = 42;
 constexpr u32 OpConstant = 43;
 constexpr u32 OpConstantComposite = 44;
 constexpr u32 OpFunction = 54;
+constexpr u32 OpFunctionParameter = 55;
 constexpr u32 OpFunctionEnd = 56;
+constexpr u32 OpFunctionCall = 57;
 constexpr u32 OpVariable = 59;
 constexpr u32 OpLoad = 61;
 constexpr u32 OpStore = 62;
@@ -60,6 +62,7 @@ constexpr u32 OpImageSampleExplicitLod = 88;
 constexpr u32 OpImageSampleDrefImplicitLod = 90;
 constexpr u32 OpImageSampleDrefExplicitLod = 91;
 constexpr u32 OpImageGather = 96;
+constexpr u32 OpImageQuerySizeLod = 103;
 constexpr u32 OpConvertFToU = 109;
 constexpr u32 OpConvertFToS = 110;
 constexpr u32 OpConvertSToF = 111;
@@ -70,10 +73,12 @@ constexpr u32 OpFNegate = 127;
 constexpr u32 OpIAdd = 128;
 constexpr u32 OpFAdd = 129;
 constexpr u32 OpISub = 130;
-[[maybe_unused]] constexpr u32 OpFSub = 131;
+constexpr u32 OpFSub = 131;
 [[maybe_unused]] constexpr u32 OpIMul = 132;
 constexpr u32 OpFMul = 133;
 constexpr u32 OpFDiv = 136;
+constexpr u32 OpVectorTimesScalar = 142;
+constexpr u32 OpDot = 148;
 [[maybe_unused]] constexpr u32 OpLogicalEqual = 164;
 constexpr u32 OpLogicalNotEqual = 165;
 constexpr u32 OpLogicalOr = 166;
@@ -112,6 +117,8 @@ constexpr u32 OpNot = 200;
 [[maybe_unused]] constexpr u32 OpBitFieldInsert = 201;
 [[maybe_unused]] constexpr u32 OpBitFieldSExtract = 202;
 [[maybe_unused]] constexpr u32 OpBitFieldUExtract = 203;
+constexpr u32 OpDPdx = 207;
+constexpr u32 OpDPdy = 208;
 constexpr u32 OpDPdxFine = 210;
 constexpr u32 OpDPdyFine = 211;
 constexpr u32 OpLoopMerge = 246;
@@ -122,12 +129,13 @@ constexpr u32 OpBranchConditional = 250;
 constexpr u32 OpSwitch = 251;
 constexpr u32 OpKill = 252;
 constexpr u32 OpReturn = 253;
+constexpr u32 OpReturnValue = 254;
 constexpr u32 OpIsNan = 156;
 constexpr u32 OpDemoteToHelperInvocation = 5380;
 
 // Capabilities
 constexpr u32 CapShader = 1;
-[[maybe_unused]] constexpr u32 CapImageQuery = 50;
+constexpr u32 CapImageQuery = 50;
 constexpr u32 CapSampledImageArrayDynamicIndexing = 29;
 constexpr u32 CapDerivativeControl = 51;
 constexpr u32 CapDemoteToHelperInvocation = 5379;
@@ -188,6 +196,7 @@ constexpr u32 GLSL_FMax = 40;
 [[maybe_unused]] constexpr u32 GLSL_UMax = 41;
 [[maybe_unused]] constexpr u32 GLSL_SMax = 42;
 constexpr u32 GLSL_FClamp = 43;
+constexpr u32 GLSL_FMix = 46;
 constexpr u32 GLSL_Fma = 50;
 
 // Image Dim
@@ -286,6 +295,14 @@ public:
         c_u1_ = const_u32(1);
         c_f0_ = const_f32(0.0f);
         c_f1_ = const_f32(1.0f);
+    }
+
+    // Only for types that nothing else uses, because the module cannot have the same one twice
+    u32 add_type(u32 op, std::vector<u32> args) {
+        const u32 id = alloc_id();
+        args.insert(args.begin(), id);
+        emit_op_vec(types_, op, args);
+        return id;
     }
 
     u32 const_u32(u32 v) {
@@ -568,6 +585,7 @@ public:
         out.insert(out.end(), func_init_.begin(), func_init_.end());
         out.insert(out.end(), body_.begin(), body_.end());
         emit_op(out, spv::OpFunctionEnd, {});
+        out.insert(out.end(), functions_.begin(), functions_.end());
         return out;
     }
 
@@ -596,6 +614,7 @@ public:
     std::vector<u32> func_entry_;
     std::vector<u32> func_init_;
     std::vector<u32> body_;
+    std::vector<u32> functions_;  // Besides the main one
 
 private:
     u32 next_id_ = 1;
@@ -750,6 +769,8 @@ struct ShaderState {
     std::array<std::array<u64, 4>, 17> cbuf_reads{};
     u32 tex_used = 0;
     u32 tex_slots = 0;
+    bool sharper_textures = false;
+    u32 sharper_filter = 0;  // The function, once a texture needs it
     u32 num_unsupported = 0;
     std::vector<u64> unsupported_insns;
     u64 cur_insn = 0;
@@ -1009,23 +1030,35 @@ struct ShaderState {
         return res;
     }
 
+    // Which texture of the draw has its handle in this word of c[2]. Two words each, but only the lower one says which it is.
+    static u32 slot_of(u32 handle_word) {
+        constexpr u32 kFirstHandle = 0x20u / 4u;
+        return handle_word >= kFirstHandle ? (handle_word - kFirstHandle) / 2u : ~0u;
+    }
+
     // Reads the handle of a texture from c[2] and joins its image with its sampler
     u32 emit_bindless_sampled_image(u32 handle_word, u32 t_img, u32 t_sampled, u32 t_ptr_img, u32 arr_var) {
+        if (const u32 slot = slot_of(handle_word); slot < 32u) tex_slots |= 1u << slot;
         const u32 handle = load_cbuf_u32(2, handle_word);
-        constexpr u32 kFirstHandle = 0x20u / 4u;  // Two words each, but only the lower one says which texture it is
-        if (handle_word >= kFirstHandle && handle_word < kFirstHandle + 64u) tex_slots |= 1u << ((handle_word - kFirstHandle) / 2u);
+        return emit_sampled_image(emit_image(handle, t_img, t_ptr_img, arr_var), handle, t_sampled);
+    }
+
+    u32 emit_image(u32 handle, u32 t_img, u32 t_ptr_img, u32 arr_var) {
         const u32 tex_id_raw = sb.alloc_id();
         SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, tex_id_raw, handle, sb.const_u32(kMaxBindlessTextures - 1u)});
-        const u32 smp_shift = sb.alloc_id();
-        SpirvBuilder::emit_op(sb.body_, spv::OpShiftRightLogical, {sb.t_u32_, smp_shift, handle, sb.const_u32(20u)});
-        const u32 smp_id_raw = sb.alloc_id();
-        SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, smp_id_raw, smp_shift, sb.const_u32(kMaxBindlessSamplers - 1u)});
-
         const u32 p_img = sb.alloc_id();
         SpirvBuilder::emit_op(sb.body_, spv::OpAccessChain, {t_ptr_img, p_img, arr_var, tex_id_raw});
         const u32 img = sb.alloc_id();
         SpirvBuilder::emit_op(sb.body_, spv::OpLoad, {t_img, img, p_img});
+        return img;
+    }
 
+    // The result can only be used until the next label
+    u32 emit_sampled_image(u32 img, u32 handle, u32 t_sampled) {
+        const u32 smp_shift = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpShiftRightLogical, {sb.t_u32_, smp_shift, handle, sb.const_u32(20u)});
+        const u32 smp_id_raw = sb.alloc_id();
+        SpirvBuilder::emit_op(sb.body_, spv::OpBitwiseAnd, {sb.t_u32_, smp_id_raw, smp_shift, sb.const_u32(kMaxBindlessSamplers - 1u)});
         const u32 p_smp = sb.alloc_id();
         SpirvBuilder::emit_op(sb.body_, spv::OpAccessChain, {sb.t_ptr_sampler_, p_smp, sb.sampler_arr_var_, smp_id_raw});
         const u32 smp = sb.alloc_id();
@@ -1035,6 +1068,105 @@ struct ShaderState {
         SpirvBuilder::emit_op(sb.body_, spv::OpSampledImage, {t_sampled, sampled, img, smp});
         return sampled;
     }
+
+    // The textures of the world are photos made for 1280x720. Larger than that, the card fills them with straight lines between
+    // their pixels, which looks blurred. This function of the shader draws them with a cubic filter, a little sharper than a
+    // Catmull-Rom, and adds a part of the difference between that and a blurred one. It takes the place of the filter of the
+    // card little by little, from the size of the texture to twice as much. What `texel` has stays for all the others.
+    u32 ensure_sharper_filter() {
+        constexpr float kSharpness = 0.4f;  // Of that difference
+        if (sharper_filter) return sharper_filter;
+        sb.add_capability(spv::CapImageQuery);
+        const u32 f32 = sb.t_f32_, v2 = sb.t_v2f_, v4 = sb.t_v4f_;
+        const u32 v2i = sb.add_type(spv::OpTypeVector, {sb.t_i32_, 2}), type = sb.add_type(spv::OpTypeFunction, {v4, v2, v4, sb.t_u32_});
+
+        std::vector<u32> main_body;
+        main_body.swap(sb.body_);
+        const auto op = [&](u32 code, u32 result, std::initializer_list<u32> args) {
+            std::vector<u32> words = {result, sb.alloc_id()};
+            words.insert(words.end(), args);
+            SpirvBuilder::emit_op_vec(sb.body_, code, words);
+            return words[1];
+        };
+        const auto num = [&](float v) { return sb.const_f32(v); };
+        const auto add = [&](u32 a, u32 b) { return op(spv::OpFAdd, f32, {a, b}); };
+        const auto sub = [&](u32 a, u32 b) { return op(spv::OpFSub, f32, {a, b}); };
+        const auto mul = [&](u32 a, u32 b) { return op(spv::OpFMul, f32, {a, b}); };
+        const auto times = [&](u32 v, u32 a) { return op(spv::OpVectorTimesScalar, v4, {v, a}); };
+        const auto all = [&](u32 a) { return op(spv::OpCompositeConstruct, v4, {a, a, a, a}); };
+        const auto axis = [&](u32 v, u32 i) { return op(spv::OpCompositeExtract, f32, {v, i}); };
+        const auto label = [&](u32 id) { SpirvBuilder::emit_op(sb.body_, spv::OpLabel, {id}); };
+        const auto give = [&](u32 v) { SpirvBuilder::emit_op(sb.body_, spv::OpReturnValue, {v}); };
+        const auto go_on_if = [&](u32 condition, u32 otherwise) {
+            const u32 yes = sb.alloc_id(), no = sb.alloc_id();
+            SpirvBuilder::emit_op(sb.body_, spv::OpSelectionMerge, {no, 0});
+            SpirvBuilder::emit_op(sb.body_, spv::OpBranchConditional, {condition, yes, no});
+            label(no);
+            give(otherwise);
+            label(yes);
+        };
+
+        sharper_filter = op(spv::OpFunction, v4, {0, type});
+        const u32 coord = op(spv::OpFunctionParameter, v2, {}), texel = op(spv::OpFunctionParameter, v4, {});
+        const u32 handle = op(spv::OpFunctionParameter, sb.t_u32_, {});
+        label(sb.alloc_id());
+        go_on_if(op(spv::OpINotEqual, sb.t_bool_, {op(spv::OpBitwiseAnd, sb.t_u32_, {handle, sb.const_u32(kSharperTexture)}), sb.c_u0_}), texel);
+
+        // How many pixels of the texture there are from one of the picture to the next, in the direction that has more of them
+        const u32 image = emit_image(handle, sb.t_img2d_, sb.t_ptr_img2d_, sb.tex2d_arr_var_);
+        const u32 size = op(spv::OpConvertSToF, v2, {op(spv::OpImageQuerySizeLod, v2i, {image, sb.const_i32(0)})});
+        const u32 place = op(spv::OpFMul, v2, {coord, size});
+        const u32 dx = op(spv::OpDPdx, v2, {place}), dy = op(spv::OpDPdy, v2, {place});
+        const u32 step2 = sb.glsl2(f32, spv::GLSL_FMax, op(spv::OpDot, f32, {dx, dx}), op(spv::OpDot, f32, {dy, dy}));
+        const u32 doublings = mul(num(-0.5f), sb.glsl1(f32, spv::GLSL_Log2, sb.glsl2(f32, spv::GLSL_FMax, step2, num(1e-9f))));
+        const u32 amount = sb.glsl3(f32, spv::GLSL_FClamp, doublings, sb.c_f0_, sb.c_f1_);
+        go_on_if(op(spv::OpFOrdGreaterThan, sb.t_bool_, {amount, sb.c_f0_}), texel);
+
+        // 4x4 pixels in 3x3 readings: those in the middle fall between two pixels, where the card mixes them as they should be
+        constexpr float kTension = 0.6f, kBlur = 0.9f;
+        const u32 sampled = emit_sampled_image(image, handle, sb.t_sampled_img2d_);
+        u32 at[2][3], weight[2][3], beside[2][2];
+        for (u32 i = 0; i < 2; ++i) {
+            const u32 here = axis(place, i), pixel = op(spv::OpFDiv, f32, {sb.c_f1_, axis(size, i)});
+            const u32 first = add(sb.glsl1(f32, spv::GLSL_Floor, sub(here, num(0.5f))), num(0.5f));
+            const u32 t = sub(here, first), t2 = mul(t, t), t3 = mul(t2, t);
+            weight[i][0] = mul(num(kTension), sub(sub(add(t2, t2), t), t3));
+            weight[i][2] = mul(num(kTension), sub(t3, t2));
+            weight[i][1] = sub(sub(sb.c_f1_, weight[i][0]), weight[i][2]);
+            const u32 of_second = add(add(mul(num(kTension), t), mul(num(3.0f - 2.0f * kTension), t2)), mul(num(kTension - 2.0f), t3));
+            at[i][0] = mul(sub(first, sb.c_f1_), pixel);
+            at[i][1] = mul(add(first, op(spv::OpFDiv, f32, {of_second, weight[i][1]})), pixel);
+            at[i][2] = mul(add(first, num(2.0f)), pixel);
+            beside[i][0] = mul(sub(here, num(kBlur)), pixel);
+            beside[i][1] = mul(add(here, num(kBlur)), pixel);
+        }
+        const auto read = [&](u32 x, u32 y) {
+            return op(spv::OpImageSampleExplicitLod, v4, {sampled, op(spv::OpCompositeConstruct, v2, {x, y}), 0x2u /* Lod */, sb.c_f0_});
+        };
+        const auto sum = [&](u32 a, u32 b) { return op(spv::OpFAdd, v4, {a, b}); };
+        u32 cubic = 0, blurred = 0;
+        for (u32 y = 0; y < 3; ++y) {
+            for (u32 x = 0; x < 3; ++x) {
+                const u32 part = times(read(at[0][x], at[1][y]), mul(weight[0][x], weight[1][y]));
+                cubic = cubic ? sum(cubic, part) : part;
+            }
+        }
+        for (u32 k = 0; k < 4; ++k) {
+            const u32 part = read(beside[0][k & 1u], beside[1][k >> 1]);
+            blurred = blurred ? sum(blurred, part) : part;
+        }
+        blurred = times(blurred, num(0.25f));
+        const u32 sharper = sum(cubic, times(op(spv::OpFSub, v4, {cubic, blurred}), num(kSharpness)));
+        give(sb.glsl3(v4, spv::GLSL_FMix, texel, sb.glsl3(v4, spv::GLSL_FClamp, sharper, all(sb.c_f0_), all(sb.c_f1_)), all(amount)));
+        SpirvBuilder::emit_op(sb.body_, spv::OpFunctionEnd, {});
+        sb.functions_ = std::move(sb.body_);
+        sb.body_ = std::move(main_body);
+        return sharper_filter;
+    }
+
+    // The first texture of every material of the game is what is painted on it. The others are its relief, its baked light and
+    // masks, which are not pictures to look at, and in a few of them a second layer of paint.
+    bool is_painted(u32 handle_word) const { return slot_of(handle_word) == 0u; }
 
     void emit_pred_combine_write(u32 pd0, u32 pd1, u32 cmp_val, u32 bool_op, u32 pp, bool neg_pp) {
         const u32 pv = read_p(pp, neg_pp);
@@ -2136,7 +2268,7 @@ struct ShaderState {
             }
 
             const u32 sampled = emit_bindless_sampled_image(cbuf_off, t_img, t_sampled, t_ptr_img, arr_var);
-            const u32 texel = sb.alloc_id();
+            u32 texel = sb.alloc_id();
             if (dref_val != 0) {
                 if (lod_val != 0) {
                     SpirvBuilder::emit_op(sb.body_, spv::OpImageSampleDrefExplicitLod,
@@ -2151,6 +2283,11 @@ struct ShaderState {
             } else {
                 SpirvBuilder::emit_op(sb.body_, spv::OpImageSampleImplicitLod,
                                       {sb.t_v4f_, texel, sampled, coord});
+                if (sharper_textures && stage == MaxwellStage::Fragment && tex_type == 1u && is_painted(cbuf_off)) {
+                    const u32 filter = ensure_sharper_filter(), sharper = sb.alloc_id();
+                    SpirvBuilder::emit_op(sb.body_, spv::OpFunctionCall, {sb.t_v4f_, sharper, filter, coord, texel, load_cbuf_u32(2, cbuf_off)});
+                    texel = sharper;
+                }
             }
 
             begin_pred();
@@ -2294,7 +2431,8 @@ bool compile_maxwell_to_spirv(
     u32 uint_attr_mask,
     u32 sint_attr_mask,
     u32 fs_rt_mask,
-    u32 extra_outputs) {
+    u32 extra_outputs,
+    bool sharper_textures) {
     out = CompiledShader{};
     if (!ctrl_data || ctrl_size < 0x720 || !gpu_data || gpu_size < 0x90) {
         err = "Invalid NVN shader control/code buffer";
@@ -2324,6 +2462,7 @@ bool compile_maxwell_to_spirv(
     st.uint_attr_mask = uint_attr_mask;
     st.sint_attr_mask = sint_attr_mask;
     st.fs_rt_mask = fs_rt_mask;
+    st.sharper_textures = sharper_textures;
     std::memcpy(st.sph, gpu_data + sph_off, 80);
     const u32 st_code = (st.sph[0] >> 10) & 0xFu;
     switch (st_code) {

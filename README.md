@@ -42,6 +42,12 @@ livre) e o log, inteiro ou por partes, e se cria ou tira um atalho no ambiente d
 está com o jogo. O volume, na página do jogo, serve para os dois. A saída de som (Sound Output) escolhe as colunas para que o
 próprio jogo mistura o som: 5.1, como na consola, ou mono, estéreo, 2.1, 4.0, 7.1 ou as que o Windows tiver.
 
+Texture Quality trata das texturas do mundo e das personagens, feitas também para 1280x720. Enhanced desenha com um filtro mais
+nítido as que aparecem maiores do que são, por isso nota-se sobretudo perto da câmara e com uma Internal Resolution acima da
+original. É uma função dos shaders (`ensure_sharper_filter` em `src/gfx/maxwell_shader.cpp`): não gasta memória nem muda as
+texturas. Só entra na primeira textura de cada material, que no jogo é sempre a da pintura; ficam como estão o relevo (normal
+maps), a luz já calculada (light maps), as sombras, as máscaras, o fumo e as faíscas.
+
 HUD Quality trata da barra de vida, dos ícones, dos menus e das letras, que o jogo tem desenhados para 1280x720. Smooth tira os
 quadrados aos que o jogo mostra sem suavizar. Enhanced também amplia essas imagens e volta a desenhar-lhes os contornos, na placa
 gráfica, quando cada uma aparece pela primeira vez (`src/gfx/larger_pictures.cpp` e `src/gfx/shaders/larger_picture.comp`); só

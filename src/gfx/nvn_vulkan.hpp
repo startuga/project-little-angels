@@ -22,6 +22,7 @@ struct NvnBackendConfig {
     u32 shadow_scale = 1;       // Times the size of the shadows of the game
     u32 anisotropy = 1;         // Anisotropic filtering of the textures of the world, up to 16; 1 keeps the one of the game
     b2::platform::HudQuality hud_quality = b2::platform::HudQuality::Original;
+    bool sharper_textures = false;  // Textures of the world that are drawn larger than they are get a better filter than the one of the card
     bool gpu_texture_decoding = false;  // ASTC textures are decoded by the graphics card, not by the CPU
     u32 frame_rate = kGameFrameRate;  // Pictures per second on the screen, or 0 for as many as possible. The game stays at 60.
     bool log_performance = true;

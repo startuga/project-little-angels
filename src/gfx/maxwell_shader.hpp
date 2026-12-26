@@ -29,6 +29,9 @@ inline constexpr u32 kMaxBindlessTextures = 16384;  // Bayonetta 2 creates a poo
 inline constexpr u32 kMaxBindlessSamplers = 4096;   // Every ID a handle can hold (the game uses a pool of 3328)
 static_assert((kMaxBindlessTextures & (kMaxBindlessTextures - 1u)) == 0u);
 static_assert((kMaxBindlessSamplers & (kMaxBindlessSamplers - 1u)) == 0u);
+// Bit of a handle that the game never sets: draw this texture with the sharper filter where it is larger than it is
+inline constexpr u32 kSharperTexture = kMaxBindlessTextures;
+static_assert(kSharperTexture < 1u << 20);
 
 struct CompiledShader {
     MaxwellStage stage = MaxwellStage::Unknown;
@@ -49,6 +52,7 @@ struct CompiledShader {
 // (required by Vulkan when binding VK_FORMAT_*_UINT / VK_FORMAT_*_SINT vertex attributes).
 // Optional fs_rt_mask masks Fragment Shader color attachment outputs (e.g., 0 for depth-only shadow passes).
 // Optional extra_outputs adds Vertex outputs that the code does not write, for a Fragment Shader that reads them.
+// Optional sharper_textures makes a Fragment Shader look at kSharperTexture in the handles of its textures.
 bool compile_maxwell_to_spirv(
     const u8* ctrl_data,
     std::size_t ctrl_size,
@@ -59,6 +63,7 @@ bool compile_maxwell_to_spirv(
     u32 uint_attr_mask = 0,
     u32 sint_attr_mask = 0,
     u32 fs_rt_mask = 0xFFu,
-    u32 extra_outputs = 0);
+    u32 extra_outputs = 0,
+    bool sharper_textures = false);
 
 }  // namespace b2::gfx

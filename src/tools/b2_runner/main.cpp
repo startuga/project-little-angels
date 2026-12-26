@@ -112,6 +112,7 @@ static void apply_settings(const b2::platform::Settings& s) {
     gfx.internal_height = s.internal_height;
     gfx.shadow_scale = s.shadow_scale;
     gfx.anisotropy = s.anisotropy;
+    gfx.sharper_textures = s.sharper_textures;
     gfx.hud_quality = s.hud_quality;
     gfx.gpu_texture_decoding = s.gpu_texture_decoding;
     gfx.monitor = s.monitor;

@@ -736,13 +736,17 @@ struct NvnVulkanEngine {
     std::array<u32, kMaxBindlessSamplers> sharp_slots{};  // For each sampler ID, the one with more anisotropic filtering or 0
 
     // The game uses the same samplers for the textures of the world, the shadows and the effects of the whole screen. Only the
-    // first ones get more anisotropic filtering, because the others would change.
-    u64 sharp_handle(u64 handle) const {
+    // first ones get more anisotropic filtering, because the others would change. `solid` ones can also get the filter of the
+    // shaders for what is drawn larger than it is. Smoke, sparks and light are larger still, but have nothing to make sharper.
+    u64 sharp_handle(u64 handle, bool solid = false) const {
         const u32 slot = sharp_slots[handle_smp_slot(handle)];
-        if (slot == 0) return handle;
+        if (slot == 0 && !solid) return handle;
         const NvnTexture* t = bound_tex_slots[handle_tex_slot(handle)];
         if (!t || !t->has_packaged || t->levels < 2 || t->is_depth) return handle;
-        return (handle & ~(u64{kMaxBindlessSamplers - 1u} << 20)) | (u64{slot} << 20);
+        if (slot != 0) handle = (handle & ~(u64{kMaxBindlessSamplers - 1u} << 20)) | (u64{slot} << 20);
+        constexpr u32 kSmallest = 64;  // Less is a color or a gradient
+        if (solid && t->target == 1 && std::max(t->width, t->height) >= kSmallest) handle |= kSharperTexture;
+        return handle;
     }
 
     platform::HudQuality hud_quality = platform::HudQuality::Original;
@@ -1287,6 +1291,7 @@ struct NvnVulkanEngine {
             shader_parts.start(vk.device(), pipeline_layout, std::max(1u, std::thread::hardware_concurrency() / 2));
         }
 
+        if (cfg.sharper_textures) std::fprintf(stderr, "[b2_gfx] Texture quality: enhanced\n");
         start_hud_quality();
         if (cfg.gpu_texture_decoding) {
             const bool started = texture_decoder.start(vk, ring_buf, kRingSliceSize);
@@ -2091,7 +2096,7 @@ struct NvnVulkanEngine {
         std::memcpy(&sph_off, g_mem_base + st.ctrl_va + 0x708, 4);
         gpu_sz = std::clamp<std::size_t>(sph_off + 0x50 + code_sz + 0x400, 0x400, 0x40000);
         return compile_maxwell_to_spirv(g_mem_base + st.ctrl_va, 0x1000, g_mem_base + st.gpu_data, gpu_sz,
-                                        out, err, uint_attr_mask, sint_attr_mask, fs_rt_mask, extra_outputs);
+                                        out, err, uint_attr_mask, sint_attr_mask, fs_rt_mask, extra_outputs, nvn_config().sharper_textures);
     }
 
     // Starts compiling a shader the game has just loaded. The SPIR-V depends a little on how it is drawn, so this takes
@@ -2744,6 +2749,7 @@ struct NvnVulkanEngine {
         };
         Place cur_place = Place::Whole;
         bool draws_interface = false;  // Only looked at with a better `hud_quality`
+        bool draws_solid = false;      // Only looked at with `sharper_textures`
         const auto in_the_middle = [](Place place) { return place == Place::Middle || place == Place::Movie; };
         const auto is_wide_picture = [](const NvnTexture* texture) { return texture && texture->backing && texture->backing->scale.wide(); };
         auto place_of_draw = [&]() -> Place {
@@ -2884,6 +2890,11 @@ struct NvnVulkanEngine {
                 if (interface_now != draws_interface) fs_state.tex_dirty = true;
                 draws_interface = interface_now;
             }
+            if (nvn_config().sharper_textures) {
+                const bool solid_now = cur_ds.depth_test() && cur_ds.depth_write() && !(cur_color.blend_enables & 1u);
+                if (solid_now != draws_solid) fs_state.tex_dirty = true;
+                draws_solid = solid_now;
+            }
             const float middle = in_the_middle(cur_place) ? cur_scale.middle() : 0.0f;
             if (cur_place == Place::Movie) {  // Nothing else draws at its sides
                 const VkClearAttachment black{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
@@ -3011,7 +3022,8 @@ struct NvnVulkanEngine {
                             std::memset(ring_mapped + ring_off, 0, 512u);
                             std::array<u64, 32> handles = sb.tex_handles;
                             const u32 of_interface = draws_interface && set_idx == 1 ? sb.prog_stage->compiled.tex_slots : 0;
-                            for (u32 i = 0; i < handles.size(); ++i) handles[i] = of_interface >> i & 1 ? interface_handle(handles[i]) : sharp_handle(handles[i]);
+                            const bool solid = draws_solid && set_idx == 1;
+                            for (u32 i = 0; i < handles.size(); ++i) handles[i] = of_interface >> i & 1 ? interface_handle(handles[i]) : sharp_handle(handles[i], solid);
                             std::memcpy(ring_mapped + ring_off + 0x20u, handles.data(), sizeof handles);
                             sb.cached_c2_off = ring_off;
                             sb.tex_dirty = false;

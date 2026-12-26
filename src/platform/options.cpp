@@ -103,6 +103,9 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     for (const u32 v : kAnisotropies) filters.push_back({as_times(v), v == 1 ? "Original" : as_times(v)});
     add("video", "anisotropic_filtering", "Anisotropic Filtering", "Keeps floors and walls sharp in the distance. If something looks wrong, go back to Original.",
         std::move(filters), as_times(s.anisotropy));
+    add("video", "texture_quality", "Texture Quality", s.sharper_textures ? "Sharper up close, with a higher Internal Resolution. If it looks wrong, go back to Original."
+                                                                               : "The textures of the world and the characters as the game has them, made for 1280 x 720.",
+        {{"original", "Original"}, {"enhanced", "Enhanced"}}, s.sharper_textures ? "enhanced" : "original");
     constexpr std::string_view kQualities[] = {"original", "smooth", "enhanced"};
     constexpr std::string_view kQualityHelp[] = {"The life bar, icons, menus and letters as the game has them, made for 1280 x 720.",
                                                  "No more squares in the pictures of the HUD. If something looks wrong, go back to Original.",

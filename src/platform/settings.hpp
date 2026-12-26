@@ -50,6 +50,7 @@ struct Settings {
     u32 shadow_distance = 1;
     u32 object_distance = kObjectDistances[0];
     u32 anisotropy = kAnisotropies[0];
+    bool sharper_textures = false;
     HudQuality hud_quality = HudQuality::Original;
     u32 frame_rate = kFrameRates[0];
     bool cutscenes_60fps = false;  // The original draws them at 30

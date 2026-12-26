@@ -148,6 +148,12 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         s.anisotropy = times;
         return true;
     }
+    if (is("video", "texture_quality")) {
+        const bool enhanced = same_text(value, "enhanced");
+        if (!enhanced && !same_text(value, "original")) return false;
+        s.sharper_textures = enhanced;
+        return true;
+    }
     if (is("video", "hud_quality")) {
         if (same_text(value, "original")) s.hud_quality = HudQuality::Original;
         else if (same_text(value, "smooth")) s.hud_quality = HudQuality::Smooth;
@@ -291,6 +297,11 @@ object_distance = original
 ; Anisotropic filtering, which keeps floors and walls sharp when seen from the side: original, 2x, 4x, 8x or 16x.
 ; If something looks wrong, go back to original.
 anisotropic_filtering = original
+; Textures of the world and the characters, which the game has for a 1280x720 screen: original or enhanced. enhanced draws
+; those that are larger on the screen than they are with a sharper filter, so it is mostly seen in what is near the camera
+; and with an internal_resolution above the original. It needs a little more of the graphics card. If something looks
+; wrong, go back to original.
+texture_quality = original
 ; Life bar, icons, menus and letters, which the game has for a 1280x720 screen: original, smooth or enhanced. smooth takes
 ; away the squares of some of them. enhanced also makes their pictures larger, with sharp contours, which is done by the
 ; graphics card in the first moments that each is on the screen and is only for an internal_resolution above the original.

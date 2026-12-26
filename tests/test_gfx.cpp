@@ -16,6 +16,7 @@
 #include "runtime/memory.hpp"
 
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -730,7 +731,7 @@ constexpr b2::u64 sass_ssy(b2::u32 at, b2::u32 to) { return 0xE290000000000000UL
 constexpr b2::u64 sass_bra(b2::u32 at, b2::u32 to, b2::u32 pred) { return 0xE24000000000000FULL | sass_rel(at, to) | (b2::u64(pred) << 16); }
 
 // `table` holds the constants that come with the shader, in bank 1.
-bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::CompiledShader& out, const std::vector<b2::u32>& table = {}) {
+bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::CompiledShader& out, const std::vector<b2::u32>& table = {}, bool sharper_textures = false) {
     std::vector<b2::u8> ctrl(0x720, 0);
     std::vector<b2::u8> gpu(0x1000, 0);
     auto wr32 = [](std::vector<b2::u8>& buf, std::size_t off, b2::u32 v) { std::memcpy(buf.data() + off, &v, 4); };
@@ -745,18 +746,163 @@ bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::Comp
     wr32(gpu, 0x30 + 18 * 4, 0xFu);  // RT0 RGBA comes from R0..R3
     for (b2::u32 i = 0; i < code.size(); ++i) std::memcpy(gpu.data() + 0x80 + sass_offset(i), &code[i], 8);
     std::string err;
-    return b2::gfx::compile_maxwell_to_spirv(ctrl.data(), ctrl.size(), gpu.data(), gpu.size(), out, err, 0u, 0u, 0x1u);
+    return b2::gfx::compile_maxwell_to_spirv(ctrl.data(), ctrl.size(), gpu.data(), gpu.size(), out, err, 0u, 0u, 0x1u, 0u, sharper_textures);
+}
+
+// A square texture that repeats, for a shader that reads it with this handle
+struct TestTexture {
+    b2::u32 side = 0;
+    std::vector<b2::u8> pixels;  // RGBA8
+    b2::u32 handle = 0;
+    bool sharper = false;  // See compile_maxwell_to_spirv
+};
+
+// What the game has in its sets of descriptors, with only one texture and one sampler
+struct TestBindings {
+    VkDescriptorSetLayout layouts[3]{};
+    VkDescriptorSet sets[2]{};  // 1 and 2
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkImage image = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    VkBuffer constants = VK_NULL_HANDLE;
+    VkDeviceMemory image_memory = VK_NULL_HANDLE, constants_memory = VK_NULL_HANDLE;
+};
+
+TestBindings bind_texture(b2::gfx::VkContext& vk, const TestTexture& texture) {
+    using namespace b2::gfx;
+    VkDevice dev = vk.device();
+    TestBindings b;
+    auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {texture.side, texture.side, 1};
+    ici.mipLevels = ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    CHECK(vkCreateImage(dev, &ici, nullptr, &b.image) == VK_SUCCESS);
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(dev, b.image, &req);
+    auto mai = vk_init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = vk.find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    CHECK(vkAllocateMemory(dev, &mai, nullptr, &b.image_memory) == VK_SUCCESS);
+    vkBindImageMemory(dev, b.image, b.image_memory, 0);
+    auto ivci = vk_init<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+    ivci.image = b.image;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = ici.format;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    CHECK(vkCreateImageView(dev, &ivci, nullptr, &b.view) == VK_SUCCESS);
+    auto sci = vk_init<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
+    sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+    CHECK(vkCreateSampler(dev, &sci, nullptr, &b.sampler) == VK_SUCCESS);
+
+    VkBuffer up = VK_NULL_HANDLE;
+    VkDeviceMemory up_memory = VK_NULL_HANDLE;
+    std::memcpy(new_buffer(vk, texture.pixels.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, up, up_memory), texture.pixels.data(), texture.pixels.size());
+    VkCommandBuffer cmd = vk.begin_immediate();
+    const auto change = [&](VkImageLayout from, VkImageLayout to) {
+        auto barrier = vk_init<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+        barrier.srcStageMask = barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        barrier.oldLayout = from;
+        barrier.newLayout = to;
+        barrier.image = b.image;
+        barrier.subresourceRange = ivci.subresourceRange;
+        auto dep = vk_init<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &barrier;
+        vkCmdPipelineBarrier2(cmd, &dep);
+    };
+    change(VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = ici.extent;
+    vkCmdCopyBufferToImage(cmd, up, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    change(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    vk.end_immediate(cmd);
+    vkDestroyBuffer(dev, up, nullptr);
+    vkFreeMemory(dev, up_memory, nullptr);
+
+    constexpr VkDeviceSize kBank = 65536;
+    auto* words = reinterpret_cast<b2::u32*>(new_buffer(vk, kBank, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, b.constants, b.constants_memory));
+    std::memset(words, 0, kBank);
+    for (b2::u32 slot = 0; slot < 32; ++slot) words[8 + 2 * slot] = texture.handle;
+
+    const VkDescriptorSetLayoutBinding bank{2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    const VkDescriptorSetLayoutBinding arrays[] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessTextures, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                   {1, VK_DESCRIPTOR_TYPE_SAMPLER, kMaxBindlessSamplers, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+    constexpr VkDescriptorBindingFlags kSome = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+    const VkDescriptorBindingFlags some[] = {kSome, kSome};
+    auto flags = vk_init<VkDescriptorSetLayoutBindingFlagsCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO);
+    flags.bindingCount = 2;
+    flags.pBindingFlags = some;
+    for (b2::u32 i = 0; i < 3; ++i) {
+        auto ci = vk_init<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+        ci.pNext = i == 2 ? &flags : nullptr;
+        ci.flags = i == 2 ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0;
+        ci.bindingCount = i;
+        ci.pBindings = i == 2 ? arrays : &bank;
+        CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &b.layouts[i]) == VK_SUCCESS);
+    }
+    const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessTextures}, {VK_DESCRIPTOR_TYPE_SAMPLER, kMaxBindlessSamplers}};
+    auto dpci = vk_init<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+    dpci.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+    dpci.maxSets = 2;
+    dpci.poolSizeCount = 3;
+    dpci.pPoolSizes = sizes;
+    CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &b.pool) == VK_SUCCESS);
+    auto dsai = vk_init<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+    dsai.descriptorPool = b.pool;
+    dsai.descriptorSetCount = 2;
+    dsai.pSetLayouts = b.layouts + 1;
+    CHECK(vkAllocateDescriptorSets(dev, &dsai, b.sets) == VK_SUCCESS);
+    const VkDescriptorBufferInfo bank_info{b.constants, 0, kBank};
+    const VkDescriptorImageInfo image_info{VK_NULL_HANDLE, b.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, sampler_info{b.sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkWriteDescriptorSet writes[3]{};
+    for (auto& w : writes) {
+        w = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        w.dstSet = b.sets[1];
+        w.descriptorCount = 1;
+    }
+    writes[0].dstSet = b.sets[0];
+    writes[0].dstBinding = 2;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[0].pBufferInfo = &bank_info;
+    writes[1].dstArrayElement = texture.handle & (kMaxBindlessTextures - 1u);
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    writes[1].pImageInfo = &image_info;
+    writes[2].dstBinding = 1;
+    writes[2].dstArrayElement = texture.handle >> 20;
+    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    writes[2].pImageInfo = &sampler_info;
+    vkUpdateDescriptorSets(dev, 3, writes, 0, nullptr);
+    return b;
+}
+
+void unbind_texture(VkDevice dev, const TestBindings& b) {
+    vkDestroyDescriptorPool(dev, b.pool, nullptr);
+    for (VkDescriptorSetLayout layout : b.layouts) vkDestroyDescriptorSetLayout(dev, layout, nullptr);
+    vkDestroySampler(dev, b.sampler, nullptr);
+    vkDestroyImageView(dev, b.view, nullptr);
+    vkDestroyImage(dev, b.image, nullptr);
+    vkFreeMemory(dev, b.image_memory, nullptr);
+    vkDestroyBuffer(dev, b.constants, nullptr);
+    vkFreeMemory(dev, b.constants_memory, nullptr);
 }
 
 // Draw one full-screen triangle with the given fragment shader and return the RGBA8 value of a pixel.
 b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>& fs_code, b2::u32 num_unsupported = 0,
-                             const std::vector<b2::u32>& table = {}, b2::u32 x = 1, b2::u32 y = 1, b2::u32 flags = 0) {
+                             const std::vector<b2::u32>& table = {}, b2::u32 x = 1, b2::u32 y = 1, b2::u32 flags = 0,
+                             const TestTexture* texture = nullptr) {
     using b2::gfx::vk_init;
     VkDevice dev = vk.device();
     b2::gfx::CompiledShader cs[2];
     // ALD.128 R0, a[0x80]; AST.128 a[0x70], R0; EXIT
     CHECK(compile_sass(1u, {0xEFD980000807FF00ULL, 0xEFF180000707FF00ULL, kExit}, cs[0]));
-    CHECK(compile_sass(5u, fs_code, cs[1], table));
+    CHECK(compile_sass(5u, fs_code, cs[1], table, texture && texture->sharper));
     CHECK(cs[1].num_unsupported == num_unsupported);
 
     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -820,6 +966,12 @@ b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>&
     auto plci = vk_init<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
     plci.pushConstantRangeCount = 1;
     plci.pPushConstantRanges = &pcr;
+    TestBindings bindings;
+    if (texture) {
+        bindings = bind_texture(vk, *texture);
+        plci.setLayoutCount = 3;
+        plci.pSetLayouts = bindings.layouts;
+    }
     VkPipelineLayout layout = VK_NULL_HANDLE;
     vkCreatePipelineLayout(dev, &plci, nullptr, &layout);
 
@@ -895,6 +1047,7 @@ b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>&
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     const struct { float y_flip; float alpha_ref; b2::u32 alpha_func; b2::u32 flags; } pc{1.0f, 0.0f, 8u, flags};
     vkCmdPushConstants(cmd, layout, pcr.stageFlags, 0, sizeof(pc), &pc);
+    if (texture) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 2, bindings.sets, 0, nullptr);
     const VkDeviceSize vb_off = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &buf, &vb_off);
     vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -911,6 +1064,7 @@ b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>&
 
     vkDestroyPipeline(dev, pipe, nullptr);
     vkDestroyPipelineLayout(dev, layout, nullptr);
+    if (texture) unbind_texture(dev, bindings);
     for (auto& s : stages) vkDestroyShaderModule(dev, s.module, nullptr);
     vkDestroyImageView(dev, view, nullptr);
     vkDestroyImage(dev, img, nullptr);
@@ -1169,6 +1323,83 @@ void test_maxwell_texture_reads(b2::gfx::VkContext& vk) {
     for (const b2::u32 bit : {50u, 51u, 55u}) CHECK(compile_sass(5u, {0xDF0201E020070300ULL | (1ULL << bit), kExit}, cs) && cs.num_unsupported == 1);
 }
 
+constexpr b2::u64 sass_fmul32i(b2::u32 rd, b2::u32 ra, float v) { return 0x1E00000000070000ULL | (b2::u64(std::bit_cast<b2::u32>(v)) << 20) | (ra << 8) | rd; }
+constexpr b2::u64 sass_fadd32i(b2::u32 rd, b2::u32 ra, float v) { return 0x0800000000070000ULL | (b2::u64(std::bit_cast<b2::u32>(v)) << 20) | (ra << 8) | rd; }
+constexpr b2::u64 sass_input(b2::u32 rd, b2::u32 place) { return 0xE003FF800FF7FF00ULL | (b2::u64(place) << 28) | rd; }  // IPA
+// TEXS: R0..R3 = the texture in this slot, at (R4, R5)
+constexpr b2::u64 sass_texture(b2::u32 slot) { return 0xD830000020570400ULL | (b2::u64(8 + 2 * slot) << 36); }
+
+void test_sharper_textures(b2::gfx::VkContext& vk) {
+    using b2::gfx::kSharperTexture;
+    constexpr b2::u32 kSide = 32;
+    TestTexture texture{kSide, std::vector<b2::u8>(kSide * kSide * 4), 5u | 9u << 20, true};
+    b2::u32 seed = 1;
+    for (b2::u8& v : texture.pixels) v = static_cast<b2::u8>(70 + ((seed = seed * 1664525u + 1013904223u) >> 24) % 110);
+    const auto pixel = [&](int x, int y, b2::u32 c) { return static_cast<float>(texture.pixels[((y & (kSide - 1)) * kSide + (x & (kSide - 1))) * 4 + c]); };
+    const auto linear = [&](float x, float y, b2::u32 c) {
+        const float fx = std::floor(x - 0.5f), fy = std::floor(y - 0.5f), a = x - 0.5f - fx, b = y - 0.5f - fy;
+        const int i = static_cast<int>(fx), j = static_cast<int>(fy);
+        return std::lerp(std::lerp(pixel(i, j, c), pixel(i + 1, j, c), a), std::lerp(pixel(i, j + 1, c), pixel(i + 1, j + 1, c), a), b);
+    };
+    // The same filter written in the plain way, with one reading for each of its 16 pixels
+    const auto sharper = [&](float x, float y, b2::u32 c) {
+        const float fx = std::floor(x - 0.5f), fy = std::floor(y - 0.5f);
+        const auto weight = [](float d) {
+            constexpr float k = 0.6f;
+            d = std::abs(d);
+            return d < 1 ? (2 - k) * d * d * d - (3 - k) * d * d + 1 : k * (-d * d * d + 5 * d * d - 8 * d + 4);
+        };
+        float cubic = 0;
+        for (int j = -1; j <= 2; ++j) {
+            for (int i = -1; i <= 2; ++i) {
+                const float px = fx + static_cast<float>(i), py = fy + static_cast<float>(j);
+                cubic += weight(x - 0.5f - px) * weight(y - 0.5f - py) * pixel(static_cast<int>(px), static_cast<int>(py), c);
+            }
+        }
+        const float blurred = (linear(x - 0.9f, y - 0.9f, c) + linear(x + 0.9f, y - 0.9f, c) + linear(x - 0.9f, y + 0.9f, c) + linear(x + 0.9f, y + 0.9f, c)) / 4;
+        return std::clamp(cubic + 0.4f * (cubic - blurred), 0.0f, 255.0f);
+    };
+    // Draws the texture with this many of its pixels from one of the picture to the next. The filter should be there in this amount.
+    const auto is_drawn = [&](float step, b2::u32 slot, float amount) {
+        std::vector<b2::u64> code;
+        for (b2::u32 axis = 0; axis < 2; ++axis) {
+            code.push_back(sass_fragcoord(4 + axis, axis));
+            code.push_back(sass_fmul32i(4 + axis, 4 + axis, step / kSide));
+            code.push_back(sass_fadd32i(4 + axis, 4 + axis, (axis == 0 ? 10.3f : -2.15f) / kSide));
+        }
+        code.push_back(sass_texture(slot));
+        code.push_back(kExit);
+        for (const b2::u32 at : {0u, 3u}) {
+            const b2::u32 got = render_fragment_sass(vk, code, 0, {}, at, 1, 0, &texture);
+            const float x = (static_cast<float>(at) + 0.5f) * step + 10.3f, y = 1.5f * step - 2.15f;
+            for (b2::u32 c = 0; c < 4; ++c) {
+                const float want = std::lerp(linear(x, y, c), sharper(x, y, c), amount);
+                if (std::abs(static_cast<float>(got >> 8 * c & 0xFFu) - want) > 2.0f) return false;  // The card places its readings in steps of 1/256
+            }
+        }
+        return true;
+    };
+    texture.handle |= kSharperTexture;
+    CHECK(is_drawn(0.25f, 0, 1) && is_drawn(0.5f, 0, 1));
+    CHECK(is_drawn(0.70710678f, 0, 0.5f));                   // Half way
+    CHECK(is_drawn(1.0f, 0, 0) && is_drawn(1.6f, 0, 0));     // Not larger than it is
+    CHECK(is_drawn(0.25f, 1, 0) && is_drawn(0.25f, 31, 0));  // Relief, baked light and masks
+    texture.sharper = false;
+    CHECK(is_drawn(0.25f, 0, 0));
+    texture.sharper = true;
+    texture.handle &= ~kSharperTexture;
+    CHECK(is_drawn(0.25f, 0, 0));
+
+    // Nothing changes in a shader that does not read what is painted
+    constexpr b2::u32 kOpFunctionCall = 57;
+    for (b2::u32 slot = 0; slot < 4; ++slot) {
+        const std::vector<b2::u64> code = {sass_input(4, 0x80), sass_input(5, 0x84), sass_texture(slot), kExit};
+        b2::gfx::CompiledShader with, without;
+        CHECK(compile_sass(5u, code, with, {}, true) && with.num_unsupported == 0 && compile_sass(5u, code, without));
+        CHECK(count_spirv_op(with, kOpFunctionCall) == (slot == 0 ? 1u : 0u) && (with.spirv == without.spirv) == (slot != 0));
+    }
+}
+
 // The game streams models into a CPU_UNCACHED pool without flushing it, so the GPU has to see writes made
 // after the buffer was created. A stale copy of that pool made every character invisible.
 void test_host_memory_import(b2::gfx::VkContext& vk) {
@@ -1365,6 +1596,7 @@ void test_vk_headless_context() {
         test_maxwell_discard(vk);
         test_maxwell_predicate_logic(vk);
         test_maxwell_texture_reads(vk);
+        test_sharper_textures(vk);
         test_host_memory_import(vk);
         test_shader_parts_shared_wait();
         test_shader_parts(vk);
