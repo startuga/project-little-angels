@@ -1,6 +1,7 @@
 #include "gfx/astc_decoder.hpp"
 #include "gfx/gpu_caps.hpp"
 #include "gfx/image_memory.hpp"
+#include "gfx/larger_pictures.hpp"
 #include "gfx/maxwell_shader.hpp"
 #include "gfx/nvn_types.hpp"
 #include "gfx/nvn_vulkan.hpp"
@@ -377,6 +378,150 @@ void test_image_memory_of_a_full_card(b2::gfx::VkContext& vk) {
     vkAllocateMemory = [](VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory*) { return VK_ERROR_OUT_OF_DEVICE_MEMORY; };
     CHECK(memory.allocate(vk, req, true).memory == VK_NULL_HANDLE);
     vkAllocateMemory = real_allocate;
+}
+
+void test_larger_pictures(b2::gfx::VkContext& vk) {
+    using namespace b2::gfx;
+    CHECK(LargerPictures::times_for(16, 16, 4) == 0 && LargerPictures::times_for(17, 8, 4) == 4 && LargerPictures::times_for(512, 1024, 3) == 3);
+    CHECK(LargerPictures::times_for(2048, 2048, 4) == 2 && LargerPictures::times_for(4096, 512, 4) == 2 && LargerPictures::times_for(8192, 64, 4) == 0);
+
+    // A white triangle on nothing. It takes two parts, side by side. In a corner is a color without anything to see, like the shadow
+    // that the letters of the game have there.
+    constexpr b2::u32 kWidth = 160, kHeight = 64, kTimes = 3;
+    std::vector<b2::u8> pixels(kWidth * kHeight * 4);
+    const auto inside = [](b2::u32 x, b2::u32 y) { return x < 140 && 2 * y > x / 2; };
+    for (b2::u32 y = 0; y < kHeight; ++y) {
+        for (b2::u32 x = 0; x < kWidth; ++x) {
+            std::memset(&pixels[(y * kWidth + x) * 4], inside(x, y) ? 255 : 0, 4);
+            if (x >= 150 && y < 10) pixels[(y * kWidth + x) * 4] = 80;
+        }
+    }
+    ImageMemory memory;
+    std::vector<VkImage> images;
+    std::vector<ImageMemory::Allocation> allocations;
+    std::vector<VkImageView> views;
+    const auto new_buffer = [&](VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer& buffer, VkDeviceMemory& bytes) {
+        auto ci = vk_init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+        ci.size = size;
+        ci.usage = usage;
+        vkCreateBuffer(vk.device(), &ci, nullptr, &buffer);
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(vk.device(), buffer, &req);
+        auto ai = vk_init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = vk.find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        vkAllocateMemory(vk.device(), &ai, nullptr, &bytes);
+        vkBindBufferMemory(vk.device(), buffer, bytes, 0);
+        void* mapped = nullptr;
+        vkMapMemory(vk.device(), bytes, 0, VK_WHOLE_SIZE, 0, &mapped);
+        return static_cast<b2::u8*>(mapped);
+    };
+    VkBuffer up = VK_NULL_HANDLE, down = VK_NULL_HANDLE;
+    VkDeviceMemory up_memory = VK_NULL_HANDLE, down_memory = VK_NULL_HANDLE;
+    std::memcpy(new_buffer(pixels.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, up, up_memory), pixels.data(), pixels.size());
+    const auto new_image = [&](b2::u32 width, b2::u32 height, VkImageUsageFlags usage) {
+        auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ici.extent = {width, height, 1};
+        ici.mipLevels = ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.usage = usage;
+        vkCreateImage(vk.device(), &ici, nullptr, &images.emplace_back());
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(vk.device(), images.back(), &req);
+        allocations.push_back(memory.allocate(vk, req, true));
+        vkBindImageMemory(vk.device(), images.back(), allocations.back().memory, allocations.back().offset);
+        auto vci = vk_init<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+        vci.image = images.back();
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCreateImageView(vk.device(), &vci, nullptr, &views.emplace_back());
+        return images.back();
+    };
+    VkCommandBuffer cmd = vk.begin_immediate();
+    for (int i = 0; i < 2; ++i) {
+        const VkImage image = new_image(kWidth, kHeight, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        transition_raw(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {kWidth, kHeight, 1};
+        vkCmdCopyBufferToImage(cmd, up, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        transition_raw(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    vk.end_immediate(cmd);
+
+    // Room for one of them only. The other has to wait until that one is not drawn any more.
+    LargerPictures larger;
+    std::vector<VkImage> shown(4, VK_NULL_HANDLE);
+    CHECK(larger.start(vk, memory, kTimes, 700u << 10, 4, [&](b2::u32 place, VkImage image, VkImageView) { shown[place] = image; }));
+    b2::u64 submission = 1;
+    const auto draw = [&](b2::u64 id, int times) {
+        b2::u32 place = LargerPictures::kNone;
+        for (int i = 0; i < times; ++i, ++submission) {
+            place = larger.find(id, {views[id], kWidth, kHeight}, submission);
+            larger.work({submission - 1, submission + 1});
+            vk.wait_idle();
+        }
+        return place;
+    };
+    larger.changed(0, pixels, submission);
+    CHECK(draw(0, 1) == LargerPictures::kNone);  // Its pixels are not there yet
+    const b2::u32 place = draw(0, 6);
+    CHECK(place < shown.size() && shown[place < shown.size() ? place : 0] != VK_NULL_HANDLE && larger.memory_used() > 0);
+    CHECK(draw(1, 20) != place && larger.memory_used() <= 700u << 10);
+    larger.changed(0, pixels, submission);  // The same again
+    CHECK(draw(0, 1) == place);
+
+    if (place < shown.size() && shown[place]) {
+        constexpr b2::u32 w = kWidth * kTimes, h = kHeight * kTimes;
+        b2::u8* seen = new_buffer(w * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, down, down_memory);
+        cmd = vk.begin_immediate();
+        transition_raw(cmd, shown[place], VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {w, h, 1};
+        vkCmdCopyImageToBuffer(cmd, shown[place], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, down, 1, &copy);
+        transition_raw(cmd, shown[place], VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        vk.end_immediate(cmd);
+        b2::u32 wrong = 0, between = 0;
+        for (b2::u32 y = 0; y < h; ++y) {
+            for (b2::u32 x = 0; x < w; ++x) {
+                const b2::u32 sx = x / kTimes, sy = y / kTimes, alpha = seen[(y * w + x) * 4 + 3];
+                bool same = true;  // What is around it in the small picture
+                for (b2::u32 j = sy > 1 ? sy - 2 : 0; j < std::min(sy + 3, kHeight); ++j) {
+                    for (b2::u32 i = sx > 1 ? sx - 2 : 0; i < std::min(sx + 3, kWidth); ++i) same &= inside(i, j) == inside(sx, sy);
+                }
+                if (same && alpha != (inside(sx, sy) ? 255u : 0u)) ++wrong;
+                if (alpha > 0 && alpha < 255) ++between;
+                if (alpha > 0 && seen[(y * w + x) * 4] < 254) ++wrong;  // Still white where it starts to be transparent
+            }
+        }
+        CHECK(wrong == 0);
+        const b2::u8* shadow = seen + ((4 * kTimes) * w + 155 * kTimes) * 4;
+        CHECK(shadow[0] == 80 && shadow[1] == 0 && shadow[2] == 0 && shadow[3] == 0);
+        CHECK(between > 0 && between < w * h / 20);  // The contour is narrow
+    }
+
+    draw(1, 200);
+    CHECK(draw(1, 1) != LargerPictures::kNone && draw(0, 1) == LargerPictures::kNone);  // Now there is room for this one
+    pixels[3] ^= 1;
+    larger.changed(1, pixels, submission);
+    CHECK(draw(1, 1) == LargerPictures::kNone);
+    vk.wait_idle();
+    larger.forget(0);
+    larger.forget(1);
+    larger.stop();
+    CHECK(larger.memory_used() == 0 && larger.find(0, {views[0], kWidth, kHeight}, 1) == LargerPictures::kNone);
+    for (VkImageView v : views) vkDestroyImageView(vk.device(), v, nullptr);
+    for (std::size_t i = 0; i < images.size(); ++i) {
+        vkDestroyImage(vk.device(), images[i], nullptr);
+        memory.release(vk.device(), allocations[i]);
+    }
+    for (VkBuffer b : {up, down}) vkDestroyBuffer(vk.device(), b, nullptr);
+    for (VkDeviceMemory m : {up_memory, down_memory}) vkFreeMemory(vk.device(), m, nullptr);
+    memory.shutdown(vk.device());
 }
 
 void test_maxwell_shader_compiler(b2::gfx::VkContext& vk) {
@@ -1149,6 +1294,7 @@ void test_vk_headless_context() {
         test_shader_parts(vk);
         test_image_memory(vk);
         test_image_memory_of_a_full_card(vk);
+        test_larger_pictures(vk);
     }
     vk.shutdown();
     CHECK(!ok || b2::gfx::check_this_pc().empty());  // The installer agrees with the game

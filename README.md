@@ -42,6 +42,12 @@ livre) e o log, inteiro ou por partes, e se cria ou tira um atalho no ambiente d
 está com o jogo. O volume, na página do jogo, serve para os dois. A saída de som (Sound Output) escolhe as colunas para que o
 próprio jogo mistura o som: 5.1, como na consola, ou mono, estéreo, 2.1, 4.0, 7.1 ou as que o Windows tiver.
 
+HUD Quality trata da barra de vida, dos ícones, dos menus e das letras, que o jogo tem desenhados para 1280x720. Smooth tira os
+quadrados aos que o jogo mostra sem suavizar. Enhanced também amplia essas imagens e volta a desenhar-lhes os contornos, na placa
+gráfica, quando cada uma aparece pela primeira vez (`src/gfx/larger_pictures.cpp` e `src/gfx/shaders/larger_picture.comp`); só
+conta com uma Internal Resolution acima da original. Depois de mudar esse `.comp`, `cmake -P cmake/shaders.cmake` volta a
+escrever o `.inc` que entra na compilação; só isso precisa do Vulkan SDK.
+
 Com uma versão nova da pasta, REBUILD traduz e compila outra vez o jogo já instalado, a partir dos ficheiros que o INSTALL lá
 deixou: não pede os dumps, e os saves e as opções ficam. O launcher sabe onde está o jogo por `%APPDATA%\b2recomp\installed_to.txt`;
 sem esse ficheiro pergunta pela pasta.

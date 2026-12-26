@@ -148,6 +148,13 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         s.anisotropy = times;
         return true;
     }
+    if (is("video", "hud_quality")) {
+        if (same_text(value, "original")) s.hud_quality = HudQuality::Original;
+        else if (same_text(value, "smooth")) s.hud_quality = HudQuality::Smooth;
+        else if (same_text(value, "enhanced")) s.hud_quality = HudQuality::Enhanced;
+        else return false;
+        return true;
+    }
     if (is("video", "frame_rate")) {
         u32 rate = kFrameRates[0];
         if (same_text(value, "unlimited")) rate = *std::rbegin(kFrameRates);
@@ -278,6 +285,11 @@ object_distance = original
 ; Anisotropic filtering, which keeps floors and walls sharp when seen from the side: original, 2x, 4x, 8x or 16x.
 ; If something looks wrong, go back to original.
 anisotropic_filtering = original
+; Life bar, icons, menus and letters, which the game has for a 1280x720 screen: original, smooth or enhanced. smooth takes
+; away the squares of some of them. enhanced also makes their pictures larger, with sharp contours, which is done by the
+; graphics card in the first moments that each is on the screen and is only for an internal_resolution above the original.
+; If something looks wrong, go back to original.
+hud_quality = original
 ; Pictures per second on the screen: original (60), 90, 120, 144, 165, 240, 360 or unlimited. The game keeps its 60 steps
 ; per second and with them its speed. The pictures between two steps show everything on its way from one to the other, so
 ; the screen is up to one step behind. Interface, sparks and smoke stay at 60, and cutscenes only get more with

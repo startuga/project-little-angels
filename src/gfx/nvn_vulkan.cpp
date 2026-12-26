@@ -2,6 +2,7 @@
 
 #include "gfx/gpu_caps.hpp"
 #include "gfx/image_memory.hpp"
+#include "gfx/larger_pictures.hpp"
 #include "gfx/maxwell_shader.hpp"
 #include "gfx/nvn_types.hpp"
 #include "gfx/picture_presenter.hpp"
@@ -445,10 +446,14 @@ struct NvnSampler {
     VkSampler sampler = VK_NULL_HANDLE;
     VkSampler sharp = VK_NULL_HANDLE;  // See NvnVulkanEngine::sharp_handle
     u32 sharp_slot = 0;
+    u32 smooth_slot = 0;  // See NvnVulkanEngine::interface_handle
 };
 
-// The first of the sampler IDs that the game leaves free: its pool ends here
+// The first of the IDs that the game leaves free: its pool of samplers ends here, and the one of textures at 10496
 constexpr u32 kFirstSharpSampler = 3328;
+constexpr u32 kFirstLargerPicture = 12288;
+// Only what the game draws flat over the picture has vertices of this size, in bytes
+constexpr u32 kInterfaceVertex = 48;
 
 struct NvnProgramStage {
     MaxwellStage stage = MaxwellStage::Unknown;
@@ -613,6 +618,7 @@ struct NvnVulkanEngine {
     ImageMemory image_memory;  // Outlives the textures
     PictureScale screen_scale, shadow_scale;
     std::vector<std::unique_ptr<VkImageBacking>> half_pictures;  // See shown_picture
+    LargerPictures larger_pictures;
     bool initialized = false;
     bool window_origin_upper_left = false;  // NVN default 0 = LOWER_LEFT
     bool depth_zero_to_one = false;         // NVN default 0 = NEAR_MINUS_ONE_TO_ONE
@@ -735,6 +741,86 @@ struct NvnVulkanEngine {
         const NvnTexture* t = bound_tex_slots[handle_tex_slot(handle)];
         if (!t || !t->has_packaged || t->levels < 2 || t->is_depth) return handle;
         return (handle & ~(u64{kMaxBindlessSamplers - 1u} << 20)) | (u64{slot} << 20);
+    }
+
+    platform::HudQuality hud_quality = platform::HudQuality::Original;
+    std::array<u32, kMaxBindlessSamplers> smooth_slots{};  // For each sampler ID, the one that is smooth between pixels or 0
+    std::vector<std::pair<VkSamplerCreateInfo, VkSampler>> smooth_samplers;
+    std::vector<u32> smooth_ids;  // Of each of them
+
+    // Samplers of the game that only differ in what this changes share one
+    u32 smooth_sampler(VkSamplerCreateInfo sci) {
+        sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        sci.anisotropyEnable = VK_FALSE;
+        sci.maxAnisotropy = 1.0f;
+        sci.mipLodBias -= 0.5f;  // Of the larger pictures. Most are drawn a little smaller than they are, and stay sharper with it.
+        sci.maxLod = VK_LOD_CLAMP_NONE;
+        for (std::size_t i = 0; i < smooth_samplers.size(); ++i) {
+            const VkSamplerCreateInfo& s = smooth_samplers[i].first;
+            if (s.addressModeU == sci.addressModeU && s.addressModeV == sci.addressModeV && s.addressModeW == sci.addressModeW &&
+                s.mipLodBias == sci.mipLodBias && s.minLod == sci.minLod && s.borderColor == sci.borderColor) return smooth_ids[i];
+        }
+        VkSampler sampler = VK_NULL_HANDLE;
+        if (next_sharp_slot >= kMaxBindlessSamplers || vkCreateSampler(vk.device(), &sci, nullptr, &sampler) != VK_SUCCESS) return 0;
+        smooth_samplers.push_back({sci, sampler});
+        smooth_ids.push_back(next_sharp_slot);
+        write_sampler_slot(next_sharp_slot, sampler);
+        return next_sharp_slot++;
+    }
+
+    // The pictures of the interface that come with the game
+    static bool can_be_larger(const NvnTexture& t) {
+        if (!t.has_packaged || t.levels != 1 || t.target != 1 || !t.backing || t.backing->is_gpu_written) return false;
+        switch (t.vk_format) {
+            case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_BC1_RGB_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+            case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC7_UNORM_BLOCK: return true;
+            default: return false;
+        }
+    }
+
+    // The game shows some pieces of its interface without smoothing between pixels, which is not seen at the size it was made for.
+    u64 interface_handle(u64 handle) {
+        const u32 sampler = smooth_slots[handle_smp_slot(handle)], id = handle_tex_slot(handle);
+        const NvnTexture* t = bound_tex_slots[id];
+        if (sampler == 0 || !t || !t->has_packaged || (t->levels > 1 && sharp_slots[handle_smp_slot(handle)] != 0)) return sharp_handle(handle);
+        u64 changed = (handle & ~(u64{kMaxBindlessSamplers - 1u} << 20)) | (u64{sampler} << 20);
+        if (hud_quality == platform::HudQuality::Enhanced && can_be_larger(*t) && bound_tex_binding[id] == 0) {
+            const u32 place = larger_pictures.find(t->tex_va, {bound_tex_views[id], t->width, t->height}, last_submit.serial + 1);
+            if (place != LargerPictures::kNone) changed = (changed & ~u64{kMaxBindlessTextures - 1u}) | (kFirstLargerPicture + place);
+        }
+        return changed;
+    }
+
+    void start_hud_quality() {
+        using platform::HudQuality;
+        hud_quality = nvn_config().hud_quality;
+        if (hud_quality == HudQuality::Original) return;
+        const char* why = "";
+        if (hud_quality == HudQuality::Enhanced && screen_scale.factor() <= 1.0f) {
+            hud_quality = HudQuality::Smooth;
+            why = ", because its pictures already have the size of the internal resolution";
+        }
+        if (hud_quality == HudQuality::Enhanced) {
+            const u32 times = std::clamp(static_cast<u32>(std::ceil(screen_scale.factor())), 2u, 4u);
+            const VkDeviceSize most = std::clamp<VkDeviceSize>(vk.card_memory() / 16, 256u << 20, 2048u << 20);
+            const auto show = [this](u32 place, VkImage, VkImageView view) {
+                const VkDescriptorImageInfo ii{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                auto w = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+                w.dstSet = bindless_set;
+                w.dstBinding = 0;
+                w.dstArrayElement = kFirstLargerPicture + place;
+                w.descriptorCount = 1;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                w.pImageInfo = &ii;
+                vkUpdateDescriptorSets(vk.device(), 1, &w, 0, nullptr);
+            };
+            if (!larger_pictures.start(vk, image_memory, times, most, kMaxBindlessTextures - kFirstLargerPicture, show)) {
+                hud_quality = HudQuality::Smooth;
+                why = ", because this graphics card cannot make its pictures larger";
+            }
+        }
+        std::fprintf(stderr, "[b2_gfx] HUD quality: %s%s\n", hud_quality == HudQuality::Smooth ? "smooth" : "enhanced", why);
     }
 
     void write_sampler_slot(u32 slot, VkSampler sampler) {
@@ -1192,6 +1278,8 @@ struct NvnVulkanEngine {
             shader_parts.start(vk.device(), pipeline_layout, std::max(1u, std::thread::hardware_concurrency() / 2));
         }
 
+        start_hud_quality();
+
         if (cfg.frame_rate != kGameFrameRate) {
             presenter = std::make_unique<PicturePresenter>(vk, ring_buf, cfg.frame_rate, cfg.headless);
             if (!presenter->ready()) presenter.reset();
@@ -1213,6 +1301,7 @@ struct NvnVulkanEngine {
         close_pictures();
         presenter.reset();
         vk.wait_idle();
+        larger_pictures.stop();
 
         for (auto& [_, p] : pipeline_cache) vkDestroyPipeline(dev, p, nullptr);
         pipeline_cache.clear();
@@ -1234,6 +1323,8 @@ struct NvnVulkanEngine {
             if (s.sharp != VK_NULL_HANDLE) vkDestroySampler(dev, s.sharp, nullptr);
         }
         samplers.clear();
+        for (auto& [_, s] : smooth_samplers) vkDestroySampler(dev, s, nullptr);
+        smooth_samplers.clear();
         for (auto& [_, p] : pools) {
             if (p.vk_buf != VK_NULL_HANDLE) vkDestroyBuffer(dev, p.vk_buf, nullptr);
             if (p.vk_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p.vk_mem, nullptr);
@@ -1512,8 +1603,10 @@ struct NvnVulkanEngine {
         return p.vk_buf;
     }
 
+    // The graphics card must be idle
     void destroy_texture_vk(NvnTexture& t) {
         VkDevice dev = vk.device();
+        larger_pictures.forget(t.tex_va);
         for (u32 i = 0; i < kMaxBindlessTextures; ++i) {
             if (bound_tex_slots[i] == &t) {
                 const u32 old_b = bound_tex_binding[i];
@@ -1885,6 +1978,7 @@ struct NvnVulkanEngine {
         rows.block_w = fi.block_w;
         rows.block_h = fi.block_h;
         rows.conversion = texel_conversion(t);
+        if (can_be_larger(t)) larger_pictures.changed(t.tex_va, {src_base, static_cast<std::size_t>(t.storage_size)}, last_submit.serial + 1);
         for (u32 layer = 0; layer < t.array_layers; ++layer) {
             for (u32 mip = 0; mip < layout.mips.size(); ++mip) {
                 rows.mip = layout.mips[mip];
@@ -2363,6 +2457,8 @@ struct NvnVulkanEngine {
             constexpr u64 kMuchToUpload = 8ULL << 20;  // It would be uploaded again each time the picture is drawn
             if (ring_cursor - ring_slice_base > kMuchToUpload) values.reset();
         }
+        // The submission that this one waited for, and all before it, are done
+        larger_pictures.work({slot.submit_serial, last_submit.serial + 1});
         prof_tex_ms += std::chrono::duration<double, std::milli>(SteadyClock::now() - t_tex0).count();
 
         // Per-submit deduplication cache for UBO/VB/IB ring uploads (guest memory is immutable during submit_commands!)
@@ -2585,13 +2681,13 @@ struct NvnVulkanEngine {
             Movie,      // In the 16:9 middle, with black at the sides
         };
         Place cur_place = Place::Whole;
+        bool draws_interface = false;  // Only looked at with a better `hud_quality`
         const auto in_the_middle = [](Place place) { return place == Place::Middle || place == Place::Movie; };
         const auto is_wide_picture = [](const NvnTexture* texture) { return texture && texture->backing && texture->backing->scale.wide(); };
         auto place_of_draw = [&]() -> Place {
             if (!cur_scale.wide() || cur_fb_w != kGameWidth || cur_fb_h != kGameHeight || cur_ds.depth_test() || cur_num_streams == 0) return Place::Whole;
-            // The interface is the only one with vertices of the first size. A recorded movie is a rectangle from 0 to 1, and those of the
-            // effects go from -1 to 0.
-            constexpr u32 kInterfaceVertex = 48, kEffectVertex = 32, kPlainVertex = 12;
+            // A recorded movie is a rectangle from 0 to 1, and those of the effects go from -1 to 0
+            constexpr u32 kEffectVertex = 32, kPlainVertex = 12;
             const u32 stride = cur_streams[0].stride;
             const auto texture_in = [&](u32 slot) -> const NvnTexture* {
                 return fs_state.tex_handles[slot] ? bound_tex_slots[handle_tex_slot(fs_state.tex_handles[slot])] : nullptr;
@@ -2721,6 +2817,11 @@ struct NvnVulkanEngine {
                 cur_place = place;
                 dyn_vp_dirty = dyn_sc_dirty = true;
             }
+            if (hud_quality != platform::HudQuality::Original) {
+                const bool interface_now = cur_num_streams > 0 && cur_streams[0].stride == kInterfaceVertex && !cur_ds.depth_test();
+                if (interface_now != draws_interface) fs_state.tex_dirty = true;
+                draws_interface = interface_now;
+            }
             const float middle = in_the_middle(cur_place) ? cur_scale.middle() : 0.0f;
             if (cur_place == Place::Movie) {  // Nothing else draws at its sides
                 const VkClearAttachment black{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
@@ -2847,7 +2948,8 @@ struct NvnVulkanEngine {
                             ring_off = ring_alloc(512ULL, 256ULL);
                             std::memset(ring_mapped + ring_off, 0, 512u);
                             std::array<u64, 32> handles = sb.tex_handles;
-                            for (u64& h : handles) h = sharp_handle(h);
+                            const u32 of_interface = draws_interface && set_idx == 1 ? sb.prog_stage->compiled.tex_slots : 0;
+                            for (u32 i = 0; i < handles.size(); ++i) handles[i] = of_interface >> i & 1 ? interface_handle(handles[i]) : sharp_handle(handles[i]);
                             std::memcpy(ring_mapped + ring_off + 0x20u, handles.data(), sizeof handles);
                             sb.cached_c2_off = ring_off;
                             sb.tex_dirty = false;
@@ -4195,6 +4297,9 @@ void nvn_smp_init(CpuContext& ctx) {
 
     NvnSampler s;
     vkCreateSampler(g_eng.vk.device(), &sci, nullptr, &s.sampler);
+    const bool any_nearest = sci.magFilter == VK_FILTER_NEAREST || sci.minFilter == VK_FILTER_NEAREST;
+    const bool for_interface = g_eng.hud_quality == platform::HudQuality::Enhanced || (g_eng.hud_quality == platform::HudQuality::Smooth && any_nearest);
+    if (for_interface && !sci.compareEnable) s.smooth_slot = g_eng.smooth_sampler(sci);
     const bool smooth = sci.magFilter == VK_FILTER_LINEAR && (b.min_filter == 3 || b.min_filter == 5);  // Also between mipmaps
     if (smooth && !sci.compareEnable && g_eng.anisotropy > sci.maxAnisotropy && g_eng.next_sharp_slot < kMaxBindlessSamplers) {
         sci.anisotropyEnable = VK_TRUE;
@@ -4276,6 +4381,7 @@ void nvn_smp_pool_register(CpuContext& ctx) {
     if (g_eng.bound_smp_slots[slot] != g_eng.dummy_sampler && g_eng.bound_smp_slots[slot] != it->second.sampler) g_eng.close_pictures();
     g_eng.bound_smp_slots[slot] = it->second.sampler;
     g_eng.sharp_slots[slot] = it->second.sharp_slot;
+    g_eng.smooth_slots[slot] = it->second.smooth_slot;
     g_eng.write_sampler_slot(slot, it->second.sampler);
 }
 

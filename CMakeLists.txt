@@ -121,6 +121,7 @@ add_library(b2_gfx STATIC
     src/gfx/picture_presenter.cpp
     src/gfx/shader_parts.cpp
     src/gfx/image_memory.cpp
+    src/gfx/larger_pictures.cpp
     src/gfx/texture_convert.cpp
 )
 target_include_directories(b2_gfx PUBLIC src)

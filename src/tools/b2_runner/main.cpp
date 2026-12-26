@@ -112,6 +112,7 @@ static void apply_settings(const b2::platform::Settings& s) {
     gfx.internal_height = s.internal_height;
     gfx.shadow_scale = s.shadow_scale;
     gfx.anisotropy = s.anisotropy;
+    gfx.hud_quality = s.hud_quality;
     gfx.monitor = s.monitor;
     gfx.vsync = s.vsync;
     static_assert(b2::platform::kFrameRates[0] == b2::gfx::kGameFrameRate);
