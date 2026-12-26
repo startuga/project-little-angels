@@ -11,6 +11,7 @@
 #include "gfx/shader_parts.hpp"
 #include "gfx/tegra_swizzle.hpp"
 #include "gfx/texture_convert.hpp"
+#include "gfx/texture_decoder.hpp"
 #include "gfx/vk_context.hpp"
 #include "runtime/memory.hpp"
 
@@ -380,6 +381,97 @@ void test_image_memory_of_a_full_card(b2::gfx::VkContext& vk) {
     vkAllocateMemory = real_allocate;
 }
 
+// A buffer that stays mapped, and where
+b2::u8* new_buffer(b2::gfx::VkContext& vk, VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer& buffer, VkDeviceMemory& bytes) {
+    auto ci = b2::gfx::vk_init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+    ci.size = size;
+    ci.usage = usage;
+    vkCreateBuffer(vk.device(), &ci, nullptr, &buffer);
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(vk.device(), buffer, &req);
+    auto ai = b2::gfx::vk_init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = vk.find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    vkAllocateMemory(vk.device(), &ai, nullptr, &bytes);
+    vkBindBufferMemory(vk.device(), buffer, bytes, 0);
+    void* mapped = nullptr;
+    vkMapMemory(vk.device(), bytes, 0, VK_WHOLE_SIZE, 0, &mapped);
+    return static_cast<b2::u8*>(mapped);
+}
+
+// The graphics card must give the same pixels as the CPU, for every size of block. Random blocks have all kinds of contents.
+void test_texture_decoder(b2::gfx::VkContext& vk) {
+    using b2::gfx::TextureDecoder;
+    constexpr b2::u32 kSizes[][2] = {{4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {8, 5}, {8, 6}, {8, 8}, {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12}};
+    constexpr b2::u32 kAcross = 130, kDown = 90, kFirstRows = 37;
+    constexpr VkDeviceSize kSlice = 1u << 20;
+    VkBuffer blocks = VK_NULL_HANDLE, down = VK_NULL_HANDLE;
+    VkDeviceMemory blocks_memory = VK_NULL_HANDLE, down_memory = VK_NULL_HANDLE;
+    b2::u8* const written = new_buffer(vk, 2 * kSlice, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, blocks, blocks_memory);
+    const b2::u8* const read = new_buffer(vk, VkDeviceSize{12 * 12 * 4} * kAcross * kDown, VK_BUFFER_USAGE_TRANSFER_DST_BIT, down, down_memory);
+    TextureDecoder decoder;
+    CHECK(!decoder.ready() && decoder.start(vk, blocks, kSlice) && decoder.ready());
+
+    b2::u64 seed = 1;
+    for (const auto& [block_w, block_h] : kSizes) {
+        std::vector<b2::u8> source(kAcross * kDown * 16);
+        for (std::size_t i = 0; i < source.size(); i += 16) {
+            std::array<b2::u8, 12 * 12 * 4> pixels;
+            const auto is_wrong = [&] { return pixels[0] == 255 && pixels[1] == 0 && pixels[2] == 255 && pixels[3] == 255; };
+            int tries = i % 7 == 0 ? 1 : 100;  // Few are right in the small sizes
+            do {
+                for (int k = 0; k < 16; ++k) source[i + k] = static_cast<b2::u8>((seed = seed * 6364136223846793005ull + 1442695040888963407ull) >> 56);
+                if (i % 29 == 0) source[i] = 0xFC, source[i + 1] = 0xFD;  // A single color
+                b2::gfx::decode_astc_block_2d(&source[i], block_w, block_h, pixels.data());
+            } while (--tries > 0 && is_wrong());
+        }
+        const VkDeviceSize at = (block_w + block_h) % 2 == 0 ? 4096 : kSlice;
+        std::memcpy(written + at, source.data(), source.size());
+
+        // In two parts. Not all pixels of the last blocks are used.
+        const b2::u32 width = kAcross * block_w - 3, height = kDown * block_h - 2, first_height = kFirstRows * block_h;
+        VkCommandBuffer cmd = vk.begin_immediate();
+        const auto first = decoder.decode(cmd, {at, width, first_height, block_w, block_h});
+        const auto second = decoder.decode(cmd, {at + kFirstRows * kAcross * 16, width, height - first_height, block_w, block_h});
+        CHECK(first && second);
+        if (!first || !second) break;
+        decoder.ready_to_copy(cmd);
+        const VkDeviceSize split = VkDeviceSize{width} * first_height * 4, size = VkDeviceSize{width} * height * 4;
+        const VkBufferCopy copies[] = {{*first, 0, split}, {*second, split, size - split}};
+        vkCmdCopyBuffer(cmd, decoder.pixels(), down, 2, copies);
+        vk.end_immediate(cmd);
+
+        std::vector<b2::u8> want(size);
+        b2::gfx::decode_astc_image_2d(source.data(), source.size(), width, height, block_w, block_h, want.data());
+        b2::u32 wrong = 0, errors = 0;
+        for (VkDeviceSize i = 0; i < size; i += 4) {
+            wrong += std::memcmp(&want[i], read + i, 4) != 0;
+            errors += want[i] == 255 && want[i + 1] == 0 && want[i + 2] == 255 && want[i + 3] == 255;
+        }
+        if (wrong) std::fprintf(stderr, "%ux%u: %u pixels differ\n", block_w, block_h, wrong);
+        CHECK(wrong == 0);
+        CHECK(errors > 0 && errors < width * height / 4);
+    }
+
+    // When it is full there is room again after the copies
+    CHECK(TextureDecoder::rows_at_once(4096, 8) == 256 && TextureDecoder::rows_at_once(16384, 12) >= 1);
+    VkCommandBuffer cmd = vk.begin_immediate();
+    const TextureDecoder::Part half{0, 512, 512 * 8, 8, 8};
+    b2::u32 parts = 0;
+    while (parts < 100 && decoder.decode(cmd, half)) ++parts;
+    CHECK(parts == 4);
+    decoder.ready_to_copy(cmd);
+    CHECK(decoder.decode(cmd, half) == VkDeviceSize{0});
+    vk.end_immediate(cmd);
+
+    decoder.stop();
+    CHECK(!decoder.ready());
+    for (const auto& [buffer, memory] : {std::pair{blocks, blocks_memory}, std::pair{down, down_memory}}) {
+        vkDestroyBuffer(vk.device(), buffer, nullptr);
+        vkFreeMemory(vk.device(), memory, nullptr);
+    }
+}
+
 void test_larger_pictures(b2::gfx::VkContext& vk) {
     using namespace b2::gfx;
     CHECK(LargerPictures::times_for(16, 16, 4) == 0 && LargerPictures::times_for(17, 8, 4) == 4 && LargerPictures::times_for(512, 1024, 3) == 3);
@@ -400,25 +492,9 @@ void test_larger_pictures(b2::gfx::VkContext& vk) {
     std::vector<VkImage> images;
     std::vector<ImageMemory::Allocation> allocations;
     std::vector<VkImageView> views;
-    const auto new_buffer = [&](VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer& buffer, VkDeviceMemory& bytes) {
-        auto ci = vk_init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
-        ci.size = size;
-        ci.usage = usage;
-        vkCreateBuffer(vk.device(), &ci, nullptr, &buffer);
-        VkMemoryRequirements req{};
-        vkGetBufferMemoryRequirements(vk.device(), buffer, &req);
-        auto ai = vk_init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
-        ai.allocationSize = req.size;
-        ai.memoryTypeIndex = vk.find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        vkAllocateMemory(vk.device(), &ai, nullptr, &bytes);
-        vkBindBufferMemory(vk.device(), buffer, bytes, 0);
-        void* mapped = nullptr;
-        vkMapMemory(vk.device(), bytes, 0, VK_WHOLE_SIZE, 0, &mapped);
-        return static_cast<b2::u8*>(mapped);
-    };
     VkBuffer up = VK_NULL_HANDLE, down = VK_NULL_HANDLE;
     VkDeviceMemory up_memory = VK_NULL_HANDLE, down_memory = VK_NULL_HANDLE;
-    std::memcpy(new_buffer(pixels.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, up, up_memory), pixels.data(), pixels.size());
+    std::memcpy(new_buffer(vk, pixels.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, up, up_memory), pixels.data(), pixels.size());
     const auto new_image = [&](b2::u32 width, b2::u32 height, VkImageUsageFlags usage) {
         auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
         ici.imageType = VK_IMAGE_TYPE_2D;
@@ -476,7 +552,7 @@ void test_larger_pictures(b2::gfx::VkContext& vk) {
 
     if (place < shown.size() && shown[place]) {
         constexpr b2::u32 w = kWidth * kTimes, h = kHeight * kTimes;
-        b2::u8* seen = new_buffer(w * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, down, down_memory);
+        b2::u8* seen = new_buffer(vk, w * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, down, down_memory);
         cmd = vk.begin_immediate();
         transition_raw(cmd, shown[place], VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy copy{};
@@ -1294,6 +1370,7 @@ void test_vk_headless_context() {
         test_shader_parts(vk);
         test_image_memory(vk);
         test_image_memory_of_a_full_card(vk);
+        test_texture_decoder(vk);
         test_larger_pictures(vk);
     }
     vk.shutdown();

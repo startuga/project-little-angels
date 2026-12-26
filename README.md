@@ -45,8 +45,15 @@ próprio jogo mistura o som: 5.1, como na consola, ou mono, estéreo, 2.1, 4.0, 
 HUD Quality trata da barra de vida, dos ícones, dos menus e das letras, que o jogo tem desenhados para 1280x720. Smooth tira os
 quadrados aos que o jogo mostra sem suavizar. Enhanced também amplia essas imagens e volta a desenhar-lhes os contornos, na placa
 gráfica, quando cada uma aparece pela primeira vez (`src/gfx/larger_pictures.cpp` e `src/gfx/shaders/larger_picture.comp`); só
-conta com uma Internal Resolution acima da original. Depois de mudar esse `.comp`, `cmake -P cmake/shaders.cmake` volta a
-escrever o `.inc` que entra na compilação; só isso precisa do Vulkan SDK.
+conta com uma Internal Resolution acima da original.
+
+Texture Decoding escolhe quem descodifica as texturas ASTC, que quase nenhuma placa gráfica de PC lê: CPU
+(`src/gfx/astc_decoder.cpp`) ou GPU (`src/gfx/texture_decoder.cpp` e `src/gfx/shaders/astc_decoder.comp`). Os pixels são os
+mesmos, e `b2_gfx_tests` compara-os. Com GPU o ecrã preto à entrada de cada zona dura menos, sobretudo se o CPU tiver poucos
+núcleos.
+
+Depois de mudar um `.comp`, `cmake -P cmake/shaders.cmake` volta a escrever o `.inc` que entra na compilação; só isso precisa do
+Vulkan SDK.
 
 Com uma versão nova da pasta, REBUILD traduz e compila outra vez o jogo já instalado, a partir dos ficheiros que o INSTALL lá
 deixou: não pede os dumps, e os saves e as opções ficam. O launcher sabe onde está o jogo por `%APPDATA%\b2recomp\installed_to.txt`;

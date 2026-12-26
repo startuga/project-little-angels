@@ -155,6 +155,12 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         else return false;
         return true;
     }
+    if (is("video", "texture_decoding")) {
+        const bool gpu = same_text(value, "gpu");
+        if (!gpu && !same_text(value, "cpu")) return false;
+        s.gpu_texture_decoding = gpu;
+        return true;
+    }
     if (is("video", "frame_rate")) {
         u32 rate = kFrameRates[0];
         if (same_text(value, "unlimited")) rate = *std::rbegin(kFrameRates);
@@ -306,6 +312,10 @@ field_of_view = original
 monitor = 1
 ; off lowers the delay a little, but the picture may tear
 vsync = on
+; Who decodes the textures that a graphics card of a PC cannot read as they are: cpu or gpu. The picture is the same with
+; both. With gpu the screen stays black for less time when an area loads, most of all with a CPU of few cores. An old or
+; integrated graphics card can take longer than the CPU. If something looks wrong, go back to cpu.
+texture_decoding = cpu
 
 [audio]
 ; 0 to 100

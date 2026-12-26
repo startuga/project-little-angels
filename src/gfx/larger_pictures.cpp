@@ -74,8 +74,7 @@ u64 number_of(std::span<const u8> bytes) {
 
 }  // namespace
 
-u32 LargerPictures::times_for
-(u32 width, u32 height, u32 wanted) {
+u32 LargerPictures::times_for(u32 width, u32 height, u32 wanted) {
     constexpr u32 kOnlyAColor = 16;
     if (width <= kOnlyAColor && height <= kOnlyAColor) return 0;
     u32 times = std::min(wanted, kLargestSide / std::max(width, height));

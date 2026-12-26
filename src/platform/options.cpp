@@ -130,6 +130,9 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     for (u32 i = 1; i <= std::max(monitors, s.monitor); ++i) monitor_choices.push_back({std::to_string(i), i == 1 ? "1 (main)" : std::to_string(i)});
     add("video", "monitor", "Monitor", "Where the game appears.", std::move(monitor_choices), std::to_string(s.monitor));
     add("video", "vsync", "V-Sync", "Off lowers the delay a little, but the picture may tear.", on_off, as_switch(s.vsync));
+    add("video", "texture_decoding", "Texture Decoding", s.gpu_texture_decoding ? "Areas load a little faster. If something looks wrong, go back to CPU."
+                                                                                 : "The picture is the same with both. With GPU areas load a little faster.",
+        {{"cpu", "CPU"}, {"gpu", "GPU"}}, s.gpu_texture_decoding ? "gpu" : "cpu");
 
     add("game", "language", "Language", "Language of the game.",
         {{"en-US", "English (US)"}, {"en-GB", "English (UK)"}, {"ja", "日本語"}, {"fr", "Français"}, {"fr-CA", "Français (Canada)"},

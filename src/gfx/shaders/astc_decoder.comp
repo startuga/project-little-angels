@@ -1,0 +1,375 @@
+#version 460
+// Decodes ASTC blocks to RGBA8 pixels. It does the same as astc_decoder.cpp, with whole numbers only, and must give the same
+// pixels: test_texture_decoder compares them. See texture_decoder.hpp.
+// After a change, `cmake -P cmake/shaders.cmake` writes astc_decoder.inc again. It needs the Vulkan SDK.
+
+layout(local_size_x = 8, local_size_y = 8) in;  // Each invocation decodes one block
+
+layout(push_constant) uniform Part {
+    uint first_block, first_pixel;
+    uint blocks_across, blocks_down;
+    uint width, height;  // In pixels. The blocks at the right and at the bottom can go beyond it.
+    uint block_width, block_height;
+} part;
+
+layout(set = 0, binding = 0, std430) readonly buffer Blocks { uvec4 blocks[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Pixels { uint pixels[]; };  // Red in the lowest byte
+
+const uint kWrongBlock = 0xFFFF00FFu;
+
+uint read(uvec4 bits, uint at, uint count) {
+    if (count == 0u || at >= 128u) return 0u;
+    const uint word = at >> 5, shift = at & 31u;
+    uint v = bits[word] >> shift;
+    if (shift + count > 32u && word < 3u) v |= bits[word + 1u] << (32u - shift);
+    return v & ((1u << count) - 1u);
+}
+
+// The numbers of a block have one of 21 ranges: some bits, alone or with a digit from 0 to 2 (trit) or from 0 to 4 (quint).
+// Five trits share 8 bits and three quints share 7.
+bool has_trits(uint range) { return range % 3u == 1u; }
+bool has_quints(uint range) { return range % 3u == 0u && range != 0u; }
+uint plain_bits(uint range) { return has_trits(range) ? range / 3u : has_quints(range) ? range / 3u - 1u : (range + 4u) / 3u; }
+
+uint bits_of(uint count, uint range) {
+    const uint plain = count * plain_bits(range);
+    if (has_trits(range)) return (count * 8u + 4u) / 5u + plain;
+    if (has_quints(range)) return (count * 7u + 2u) / 3u + plain;
+    return plain;
+}
+
+void trits_of(uint T, out uint t[5]) {
+    uint C;
+    if (((T >> 2) & 7u) == 7u) {
+        C = (((T >> 5) & 7u) << 2) | (T & 3u);
+        t[4] = 2u;
+        t[3] = 2u;
+    } else {
+        C = T & 0x1Fu;
+        if (((T >> 5) & 3u) == 3u) {
+            t[4] = 2u;
+            t[3] = (T >> 7) & 1u;
+        } else {
+            t[4] = (T >> 7) & 1u;
+            t[3] = (T >> 5) & 3u;
+        }
+    }
+    if ((C & 3u) == 3u) {
+        const uint c3 = (C >> 3) & 1u, c2 = (C >> 2) & 1u;
+        t[2] = 2u;
+        t[1] = (C >> 4) & 1u;
+        t[0] = (c3 << 1) | (c2 & (1u ^ c3));
+    } else if (((C >> 2) & 3u) == 3u) {
+        t[2] = 2u;
+        t[1] = 2u;
+        t[0] = C & 3u;
+    } else {
+        const uint c1 = (C >> 1) & 1u, c0 = C & 1u;
+        t[2] = (C >> 4) & 1u;
+        t[1] = (C >> 2) & 3u;
+        t[0] = (c1 << 1) | (c0 & (1u ^ c1));
+    }
+}
+
+void quints_of(uint Q, out uint q[5]) {
+    q[3] = q[4] = 0u;
+    if (((Q >> 1) & 3u) == 3u && ((Q >> 5) & 3u) == 0u) {
+        const uint q0 = Q & 1u;
+        q[2] = (q0 << 2) | ((((Q >> 4) & 1u) & (1u ^ q0)) << 1) | (((Q >> 3) & 1u) & (1u ^ q0));
+        q[1] = 4u;
+        q[0] = 4u;
+        return;
+    }
+    uint C;
+    if (((Q >> 1) & 3u) == 3u) {
+        q[2] = 4u;
+        C = (((Q >> 3) & 3u) << 3) | ((~(Q >> 5) & 3u) << 1) | (Q & 1u);
+    } else {
+        q[2] = (Q >> 5) & 3u;
+        C = Q & 0x1Fu;
+    }
+    if ((C & 7u) == 5u) {
+        q[1] = 4u;
+        q[0] = (C >> 3) & 3u;
+    } else {
+        q[1] = (C >> 3) & 3u;
+        q[0] = C & 7u;
+    }
+}
+
+uint values[64];
+
+void read_values(uvec4 bits, uint at, uint count, uint range) {
+    const uint plain = plain_bits(range);
+    const bool trits = has_trits(range);
+    if (!trits && !has_quints(range)) {
+        for (uint i = 0u; i < count; ++i, at += plain) values[i] = read(bits, at, plain);
+        return;
+    }
+    // After the plain bits of each number come some of the bits that the digits share
+    const uint together = trits ? 5u : 3u;
+    const uint shared_bits[5] = trits ? uint[5](2u, 2u, 1u, 2u, 1u) : uint[5](3u, 2u, 2u, 0u, 0u);
+    for (uint i = 0u; i < count; i += together) {
+        const uint n = min(together, count - i);
+        uint low[5], digits[5], packed = 0u, have = 0u;
+        for (uint j = 0u; j < n; ++j) {
+            low[j] = read(bits, at, plain);
+            at += plain;
+            packed |= read(bits, at, shared_bits[j]) << have;
+            at += shared_bits[j];
+            have += shared_bits[j];
+        }
+        if (trits) trits_of(packed, digits);
+        else quints_of(packed, digits);
+        for (uint j = 0u; j < n; ++j) values[i + j] = (digits[j] << plain) | low[j];
+    }
+}
+
+// From 0 to 64
+uint weight_of(uint v, uint range) {
+    const uint A = (v & 1u) != 0u ? 0x7Fu : 0u, b = (v >> 1) & 1u, c = (v >> 2) & 1u;
+    uint u = 0u, digit = 0u, B = 0u;
+    switch (range) {
+        case 0u: u = v != 0u ? 63u : 0u; break;
+        case 1u: u = v == 0u ? 0u : v == 1u ? 32u : 63u; break;
+        case 2u: u = (v << 4) | (v << 2) | v; break;
+        case 3u: u = v == 0u ? 0u : v == 1u ? 16u : v == 2u ? 32u : v == 3u ? 47u : 63u; break;
+        case 5u: u = (v << 3) | v; break;
+        case 8u: u = (v << 2) | (v >> 2); break;
+        case 11u: u = (v << 1) | (v >> 4); break;
+        case 4u: digit = (v >> 1) * 50u; break;
+        case 6u: digit = (v >> 1) * 28u; break;
+        case 7u: digit = (v >> 2) * 23u; B = (b << 6) | (b << 2) | b; break;
+        case 9u: digit = (v >> 2) * 13u; B = (b << 6) | (b << 1); break;
+        case 10u: digit = (v >> 3) * 11u; B = (c << 6) | (b << 5) | (c << 1) | b; break;
+    }
+    if (range == 4u || range == 6u || range == 7u || range == 9u || range == 10u) u = (A & 0x20u) | (((digit + B) ^ A) >> 2);
+    return u > 32u ? u + 1u : u;
+}
+
+uint with_digit(uint digit, uint C, uint B, uint a) {
+    const uint A = a != 0u ? 0x1FFu : 0u;
+    return (A & 0x80u) | (((digit * C + B) ^ A) >> 2);
+}
+
+// From 0 to 255
+uint color_of(uint v, uint range) {
+    const uint a = v & 1u, b = (v >> 1) & 1u, c = (v >> 2) & 1u, d = (v >> 3) & 1u, e = (v >> 4) & 1u, f = (v >> 5) & 1u;
+    switch (range) {
+        case 4u: return with_digit(v >> 1, 204u, 0u, a);
+        case 5u: return (v << 5) | (v << 2) | (v >> 1);
+        case 6u: return with_digit(v >> 1, 113u, 0u, a);
+        case 7u: return with_digit(v >> 2, 93u, (b << 8) | (b << 4) | (b << 2) | (b << 1), a);
+        case 8u: return (v << 4) | v;
+        case 9u: return with_digit(v >> 2, 54u, (b << 8) | (b << 3) | (b << 2), a);
+        case 10u: return with_digit(v >> 3, 44u, (c << 8) | (b << 7) | (c << 3) | (b << 2) | (c << 1) | b, a);
+        case 11u: return (v << 3) | (v >> 2);
+        case 12u: return with_digit(v >> 3, 26u, (c << 8) | (b << 7) | (c << 2) | (b << 1), a);
+        case 13u: return with_digit(v >> 4, 22u, (d << 8) | (c << 7) | (b << 6) | (d << 2) | (c << 1) | b, a);
+        case 14u: return (v << 2) | (v >> 4);
+        case 15u: return with_digit(v >> 4, 13u, (d << 8) | (c << 7) | (b << 6) | (d << 1) | c, a);
+        case 16u: return with_digit(v >> 5, 11u, (e << 8) | (d << 7) | (c << 6) | (b << 5) | (e << 1) | d, a);
+        case 17u: return (v << 1) | (v >> 6);
+        case 18u: return with_digit(v >> 5, 6u, (e << 8) | (d << 7) | (c << 6) | (b << 5) | e, a);
+        case 19u: return with_digit(v >> 6, 5u, (f << 8) | (e << 7) | (d << 6) | (c << 5) | (b << 4) | f, a);
+        default: return v & 0xFFu;
+    }
+}
+
+uint hash52(uint p) {
+    p ^= p >> 15;
+    p -= p << 17;
+    p += p << 7;
+    p += p << 4;
+    p ^= p >> 5;
+    p += p << 16;
+    p ^= p >> 7;
+    p ^= p >> 3;
+    p ^= p << 6;
+    p ^= p >> 17;
+    return p;
+}
+
+// Which of the pairs of colors a pixel uses. `random` is hash52(seed), with the seed that counts the partitions too.
+uint partition_of(uint seed, uint random, uvec2 p, uint partitions) {
+    if (part.block_width * part.block_height < 31u) p <<= 1;
+    uvec4 across = (uvec4(random) >> uvec4(0u, 8u, 16u, 24u)) & 15u, down = (uvec4(random) >> uvec4(4u, 12u, 20u, 28u)) & 15u;
+    const uint by_seed = (seed & 2u) != 0u ? 4u : 5u, by_count = partitions == 3u ? 6u : 5u;
+    const bool odd = (seed & 1u) != 0u;
+    across = (across * across) >> (odd ? by_seed : by_count);
+    down = (down * down) >> (odd ? by_count : by_seed);
+    uvec4 v = (across * p.x + down * p.y + (uvec4(random) >> uvec4(14u, 10u, 6u, 2u))) & 63u;
+    if (partitions < 3u) v.z = 0u;
+    if (partitions < 4u) v.w = 0u;
+    if (v.x >= v.y && v.x >= v.z && v.x >= v.w) return 0u;
+    if (v.y >= v.z && v.y >= v.w) return 1u;
+    return v.z >= v.w ? 2u : 3u;
+}
+
+void bit_transfer(inout int a, inout int b) {
+    b = (b >> 1) | (a & 0x80);
+    a = (a >> 1) & 0x3F;
+    if ((a & 0x20) != 0) a -= 0x40;
+}
+
+ivec4 blue_contract(ivec4 c) { return ivec4((c.r + c.b) >> 1, (c.g + c.b) >> 1, c.b, c.a); }
+
+// The two colors that a partition goes between. The modes with a high dynamic range are not decoded.
+void colors_of(uint mode, uint colors[18], uint first, out ivec4 e0, out ivec4 e1) {
+    int v[8];
+    for (uint i = 0u; i < 8u; ++i) v[i] = first + i < 18u ? int(colors[first + i]) : 0;
+    e0 = ivec4(v[0], v[0], v[0], 255);
+    e1 = ivec4(v[1], v[1], v[1], 255);
+    if (mode == 1u) {
+        const int l0 = (v[0] >> 2) | (v[1] & 0xC0), l1 = min(l0 + (v[1] & 0x3F), 255);
+        e0 = ivec4(l0, l0, l0, 255);
+        e1 = ivec4(l1, l1, l1, 255);
+    } else if (mode == 4u) {
+        e0.a = v[2];
+        e1.a = v[3];
+    } else if (mode == 5u) {
+        bit_transfer(v[1], v[0]);
+        bit_transfer(v[3], v[2]);
+        e0 = ivec4(v[0], v[0], v[0], v[2]);
+        e1 = e0 + ivec4(v[1], v[1], v[1], v[3]);
+    } else if (mode == 6u || mode == 10u) {
+        e0 = ivec4((v[0] * v[3]) >> 8, (v[1] * v[3]) >> 8, (v[2] * v[3]) >> 8, mode == 10u ? v[4] : 255);
+        e1 = ivec4(v[0], v[1], v[2], mode == 10u ? v[5] : 255);
+    } else if (mode == 8u || mode == 12u) {
+        const ivec4 a = ivec4(v[0], v[2], v[4], mode == 12u ? v[6] : 255), b = ivec4(v[1], v[3], v[5], mode == 12u ? v[7] : 255);
+        const bool in_order = b.r + b.g + b.b >= a.r + a.g + a.b;
+        e0 = in_order ? a : blue_contract(b);
+        e1 = in_order ? b : blue_contract(a);
+    } else if (mode == 9u || mode == 13u) {
+        bit_transfer(v[1], v[0]);
+        bit_transfer(v[3], v[2]);
+        bit_transfer(v[5], v[4]);
+        if (mode == 13u) bit_transfer(v[7], v[6]);
+        const ivec4 a = ivec4(v[0], v[2], v[4], mode == 13u ? v[6] : 255), more = ivec4(v[1], v[3], v[5], mode == 13u ? v[7] : 0);
+        const bool in_order = more.r + more.g + more.b >= 0;
+        e0 = in_order ? a : blue_contract(a + more);
+        e1 = in_order ? a + more : blue_contract(a);
+    }
+    e0 = clamp(e0, 0, 255);
+    e1 = clamp(e1, 0, 255);
+}
+
+uint packed_color(uvec4 c) { return c.r | (c.g << 8) | (c.b << 16) | (c.a << 24); }
+
+void write_pixel(uvec2 p, uint color) {
+    p += gl_GlobalInvocationID.xy * uvec2(part.block_width, part.block_height);
+    if (p.x < part.width && p.y < part.height) pixels[part.first_pixel + p.y * part.width + p.x] = color;
+}
+
+void write_block(uint color) {
+    for (uint y = 0u; y < part.block_height; ++y) {
+        for (uint x = 0u; x < part.block_width; ++x) write_pixel(uvec2(x, y), color);
+    }
+}
+
+// The size of the grid of weights, or 0
+uvec2 grid_of(uint mode) {
+    const uint A = (mode >> 5) & 3u, B = (mode >> 7) & 3u;
+    if ((mode & 3u) != 0u) {
+        switch ((mode >> 2) & 3u) {
+            case 0u: return uvec2(B + 4u, A + 2u);
+            case 1u: return uvec2(B + 8u, A + 2u);
+            case 2u: return uvec2(A + 2u, B + 8u);
+            default: return (B & 2u) == 0u ? uvec2(A + 2u, (B & 1u) + 6u) : uvec2((B & 1u) + 2u, A + 2u);
+        }
+    }
+    switch (B) {
+        case 0u: return uvec2(12u, A + 2u);
+        case 1u: return uvec2(A + 2u, 12u);
+        case 2u: return uvec2(A + 6u, ((mode >> 9) & 3u) + 6u);
+        default: return A == 0u ? uvec2(6u, 10u) : A == 1u ? uvec2(10u, 6u) : uvec2(0u);
+    }
+}
+
+void main() {
+    if (gl_GlobalInvocationID.x >= part.blocks_across || gl_GlobalInvocationID.y >= part.blocks_down) return;
+    const uvec4 bits = blocks[part.first_block + gl_GlobalInvocationID.y * part.blocks_across + gl_GlobalInvocationID.x];
+    const uint mode = bits.x & 0x7FFu;
+    if ((mode & 0x1FFu) == 0x1FCu) {  // One color for the whole block, with 16 bits for each part of it
+        write_block(((bits.z >> 8) & 0xFFu) | ((bits.z >> 24) << 8) | (((bits.w >> 8) & 0xFFu) << 16) | ((bits.w >> 24) << 24));
+        return;
+    }
+
+    // The weights
+    const uvec2 grid = grid_of(mode);
+    const bool small_ranges = (mode & 3u) == 0u && ((mode >> 7) & 3u) == 2u;  // These bits are the height of the grid
+    const bool two_planes = !small_ranges && ((mode >> 10) & 1u) != 0u;
+    const uint planes = two_planes ? 2u : 1u;
+    const uint R = (((mode & 3u) != 0u ? mode & 3u : (mode >> 2) & 3u) << 1) | ((mode >> 4) & 1u);
+    const uint weights = grid.x * grid.y * planes;
+    if ((mode & 15u) == 0u || grid.x == 0u || R < 2u || grid.x > part.block_width || grid.y > part.block_height || weights > 64u) {
+        write_block(kWrongBlock);
+        return;
+    }
+    const uint weight_range = R - 2u + (!small_ranges && ((mode >> 9) & 1u) != 0u ? 6u : 0u);
+    const uint weight_bits = bits_of(weights, weight_range);
+    const uint partitions = read(bits, 11u, 2u) + 1u;
+    if (weight_bits < 24u || weight_bits > 96u || (partitions == 4u && two_planes)) {
+        write_block(kWrongBlock);
+        return;
+    }
+
+    // What kind of colors each partition has
+    uint kinds[4] = uint[4](0u, 0u, 0u, 0u);
+    uint more_bits = 0u;  // Of the kinds, under the weights
+    if (partitions == 1u) {
+        kinds[0] = read(bits, 13u, 4u);
+    } else {
+        const uint field = read(bits, 23u, 6u);
+        if ((field & 3u) != 0u) more_bits = 3u * partitions - 4u;
+        const uint all = (field >> 2) | (read(bits, 128u - weight_bits - more_bits, more_bits) << 4);
+        for (uint i = 0u; i < partitions; ++i) {
+            if ((field & 3u) == 0u) kinds[i] = field >> 2;
+            else kinds[i] = (((field & 3u) - 1u + ((all >> i) & 1u)) << 2) | ((all >> (partitions + i * 2u)) & 3u);
+        }
+    }
+    const uint second_plane = two_planes ? read(bits, 128u - weight_bits - more_bits - 2u, 2u) : 0u;
+
+    // The colors take what is left, with the largest range that fits
+    uint count = 0u;
+    for (uint i = 0u; i < partitions; ++i) count += ((kinds[i] >> 2) + 1u) * 2u;
+    const uint first_bit = partitions == 1u ? 17u : 29u;
+    const uint taken = first_bit + weight_bits + more_bits + (two_planes ? 2u : 0u);
+    uint color_range = 20u;
+    while (color_range >= 4u && (taken >= 128u || bits_of(count, color_range) > 128u - taken)) --color_range;
+    if (count > 18u || color_range < 4u) {
+        write_block(kWrongBlock);
+        return;
+    }
+    read_values(bits, first_bit, count, color_range);
+    uint colors[18];
+    for (uint i = 0u; i < 18u; ++i) colors[i] = i < count ? color_of(values[i], color_range) : 0u;
+    ivec4 e0[4], e1[4];
+    for (uint i = 0u, first = 0u; i < partitions; ++i) {
+        colors_of(kinds[i], colors, first, e0[i], e1[i]);
+        first += ((kinds[i] >> 2) + 1u) * 2u;
+    }
+
+    read_values(bitfieldReverse(bits.wzyx), 0u, weights, weight_range);  // From the last bit of the block down
+    for (uint i = 0u; i < weights; ++i) values[i] = weight_of(values[i], weight_range);
+
+    const uvec2 size = uvec2(part.block_width, part.block_height), scale = (1024u + size / 2u) / (size - 1u);
+    const uint seed = read(bits, 13u, 10u) + (partitions - 1u) * 1024u, random = hash52(seed);
+    for (uint y = 0u; y < size.y; ++y) {
+        for (uint x = 0u; x < size.x; ++x) {
+            const uvec2 at = (scale * uvec2(x, y) * (grid - 1u) + 32u) >> 6, base = at >> 4, way = at & 15u;
+            const uint w11 = (way.x * way.y + 8u) >> 4;
+            const uvec4 parts = uvec4(16u - way.x - way.y + w11, way.x - w11, way.y - w11, w11);
+            const uint right = base.x + 1u < grid.x ? planes : 0u, down = base.y + 1u < grid.y ? grid.x * planes : 0u;
+            const uint corner = (base.y * grid.x + base.x) * planes;
+            uvec4 w = uvec4((values[corner] * parts.x + values[corner + right] * parts.y + values[corner + down] * parts.z +
+                             values[corner + down + right] * parts.w + 8u) >> 4);
+            if (two_planes) {
+                w[second_plane] = (values[corner + 1u] * parts.x + values[corner + right + 1u] * parts.y + values[corner + down + 1u] * parts.z +
+                                   values[corner + down + right + 1u] * parts.w + 8u) >> 4;
+            }
+            const uint p = partitions > 1u ? partition_of(seed, random, uvec2(x, y), partitions) : 0u;
+            write_pixel(uvec2(x, y), packed_color((uvec4(e0[p]) * (64u - w) + uvec4(e1[p]) * w + 32u) >> 6));
+        }
+    }
+}

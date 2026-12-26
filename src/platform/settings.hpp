@@ -56,6 +56,7 @@ struct Settings {
     u32 field_of_view = kFieldsOfView[0];
     u32 monitor = 1;  // 1 = main monitor
     bool vsync = true;
+    bool gpu_texture_decoding = false;
 
     u32 volume = 100;  // Percent
     bool mute = false;

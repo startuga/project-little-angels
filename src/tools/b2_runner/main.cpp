@@ -113,6 +113,7 @@ static void apply_settings(const b2::platform::Settings& s) {
     gfx.shadow_scale = s.shadow_scale;
     gfx.anisotropy = s.anisotropy;
     gfx.hud_quality = s.hud_quality;
+    gfx.gpu_texture_decoding = s.gpu_texture_decoding;
     gfx.monitor = s.monitor;
     gfx.vsync = s.vsync;
     static_assert(b2::platform::kFrameRates[0] == b2::gfx::kGameFrameRate);
