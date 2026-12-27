@@ -111,6 +111,7 @@ static void apply_settings(const b2::platform::Settings& s) {
     gfx.shape_height = b2::platform::kAspectRatios[s.aspect_ratio].height;
     gfx.internal_height = s.internal_height;
     gfx.shadow_scale = s.shadow_scale;
+    gfx.clean_shadows = s.clean_shadows;
     gfx.anisotropy = s.anisotropy;
     gfx.sharper_textures = s.sharper_textures;
     gfx.hud_quality = s.hud_quality;

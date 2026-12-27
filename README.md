@@ -48,6 +48,12 @@ original. É uma função dos shaders (`ensure_sharper_filter` em `src/gfx/maxwe
 texturas. Só entra na primeira textura de cada material, que no jogo é sempre a da pintura; ficam como estão o relevo (normal
 maps), a luz já calculada (light maps), as sombras, as máscaras, o fumo e as faíscas.
 
+Shadow Patches trata de manchas escuras que piscam em alguns telhados, velas e barcos quando a câmara se mexe. Já vêm do jogo, e na
+consola também se veem: os shaders procuram as sombras em quatro pontos à volta de cada um e só dão uma margem fixa, que não chega
+nas superfícies quase paralelas à luz do sol, e elas fazem sombra em si próprias. Com Fixed, cada um desses pontos passa a contar
+com a inclinação da própria superfície (`ensure_own_shadow` em `src/gfx/maxwell_shader.cpp`). As sombras que umas coisas fazem nas
+outras ficam como estavam, porque a imagem das sombras não muda.
+
 HUD Quality trata da barra de vida, dos ícones, dos menus e das letras, que o jogo tem desenhados para 1280x720. Smooth tira os
 quadrados aos que o jogo mostra sem suavizar. Enhanced também amplia essas imagens e volta a desenhar-lhes os contornos, na placa
 gráfica, quando cada uma aparece pela primeira vez (`src/gfx/larger_pictures.cpp` e `src/gfx/shaders/larger_picture.comp`); só

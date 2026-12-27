@@ -56,6 +56,7 @@ constexpr u32 OpDecorate = 71;
 constexpr u32 OpMemberDecorate = 72;
 constexpr u32 OpCompositeConstruct = 80;
 constexpr u32 OpCompositeExtract = 81;
+constexpr u32 OpCompositeInsert = 82;
 constexpr u32 OpSampledImage = 86;
 constexpr u32 OpImageSampleImplicitLod = 87;
 constexpr u32 OpImageSampleExplicitLod = 88;
@@ -179,6 +180,7 @@ constexpr u32 BuiltInInstanceIndex = 43;
 constexpr u32 GLSL_RoundEven = 2;
 constexpr u32 GLSL_Trunc = 3;
 constexpr u32 GLSL_FAbs = 4;
+constexpr u32 GLSL_FSign = 6;
 [[maybe_unused]] constexpr u32 GLSL_SAbs = 5;
 constexpr u32 GLSL_Floor = 8;
 constexpr u32 GLSL_Ceil = 9;
@@ -770,7 +772,10 @@ struct ShaderState {
     u32 tex_used = 0;
     u32 tex_slots = 0;
     bool sharper_textures = false;
-    u32 sharper_filter = 0;  // The function, once a texture needs it
+    bool clean_shadows = false;
+    u32 t_v2i = 0;
+    u32 filter_type = 0;                     // Of the two functions that follow, which are there once a texture needs them
+    u32 sharper_filter = 0, own_shadow = 0;
     u32 num_unsupported = 0;
     std::vector<u64> unsupported_insns;
     u64 cur_insn = 0;
@@ -1053,6 +1058,38 @@ struct ShaderState {
         return img;
     }
 
+    // One more instruction with a result
+    u32 op(u32 code, u32 result, std::initializer_list<u32> args) {
+        std::vector<u32> words = {result, sb.alloc_id()};
+        words.insert(words.end(), args);
+        SpirvBuilder::emit_op_vec(sb.body_, code, words);
+        return words[1];
+    }
+
+    // Both functions that change what was read from a texture take its place, the four values and the handle. `write` writes one.
+    template <typename Write>
+    u32 add_filter(Write&& write) {
+        sb.add_capability(spv::CapImageQuery);
+        if (!filter_type) {
+            t_v2i = sb.add_type(spv::OpTypeVector, {sb.t_i32_, 2});
+            filter_type = sb.add_type(spv::OpTypeFunction, {sb.t_v4f_, sb.t_v2f_, sb.t_v4f_, sb.t_u32_});
+        }
+        std::vector<u32> main_body;
+        main_body.swap(sb.body_);
+        const u32 function = op(spv::OpFunction, sb.t_v4f_, {0, filter_type});
+        const u32 coord = op(spv::OpFunctionParameter, sb.t_v2f_, {}), texel = op(spv::OpFunctionParameter, sb.t_v4f_, {});
+        const u32 handle = op(spv::OpFunctionParameter, sb.t_u32_, {});
+        SpirvBuilder::emit_op(sb.body_, spv::OpLabel, {sb.alloc_id()});
+        SpirvBuilder::emit_op(sb.body_, spv::OpReturnValue, {write(coord, texel, handle)});
+        SpirvBuilder::emit_op(sb.body_, spv::OpFunctionEnd, {});
+        sb.functions_.insert(sb.functions_.end(), sb.body_.begin(), sb.body_.end());
+        sb.body_ = std::move(main_body);
+        return function;
+    }
+
+    // In pixels
+    u32 emit_size(u32 image) { return op(spv::OpConvertSToF, sb.t_v2f_, {op(spv::OpImageQuerySizeLod, t_v2i, {image, sb.const_i32(0)})}); }
+
     // The result can only be used until the next label
     u32 emit_sampled_image(u32 img, u32 handle, u32 t_sampled) {
         const u32 smp_shift = sb.alloc_id();
@@ -1074,20 +1111,12 @@ struct ShaderState {
     // Catmull-Rom, and adds a part of the difference between that and a blurred one. It takes the place of the filter of the
     // card little by little, from the size of the texture to twice as much. What `texel` has stays for all the others.
     u32 ensure_sharper_filter() {
+        if (!sharper_filter) sharper_filter = add_filter([&](u32 coord, u32 texel, u32 handle) { return write_sharper_filter(coord, texel, handle); });
+        return sharper_filter;
+    }
+    u32 write_sharper_filter(u32 coord, u32 texel, u32 handle) {
         constexpr float kSharpness = 0.4f;  // Of that difference
-        if (sharper_filter) return sharper_filter;
-        sb.add_capability(spv::CapImageQuery);
         const u32 f32 = sb.t_f32_, v2 = sb.t_v2f_, v4 = sb.t_v4f_;
-        const u32 v2i = sb.add_type(spv::OpTypeVector, {sb.t_i32_, 2}), type = sb.add_type(spv::OpTypeFunction, {v4, v2, v4, sb.t_u32_});
-
-        std::vector<u32> main_body;
-        main_body.swap(sb.body_);
-        const auto op = [&](u32 code, u32 result, std::initializer_list<u32> args) {
-            std::vector<u32> words = {result, sb.alloc_id()};
-            words.insert(words.end(), args);
-            SpirvBuilder::emit_op_vec(sb.body_, code, words);
-            return words[1];
-        };
         const auto num = [&](float v) { return sb.const_f32(v); };
         const auto add = [&](u32 a, u32 b) { return op(spv::OpFAdd, f32, {a, b}); };
         const auto sub = [&](u32 a, u32 b) { return op(spv::OpFSub, f32, {a, b}); };
@@ -1096,25 +1125,20 @@ struct ShaderState {
         const auto all = [&](u32 a) { return op(spv::OpCompositeConstruct, v4, {a, a, a, a}); };
         const auto axis = [&](u32 v, u32 i) { return op(spv::OpCompositeExtract, f32, {v, i}); };
         const auto label = [&](u32 id) { SpirvBuilder::emit_op(sb.body_, spv::OpLabel, {id}); };
-        const auto give = [&](u32 v) { SpirvBuilder::emit_op(sb.body_, spv::OpReturnValue, {v}); };
         const auto go_on_if = [&](u32 condition, u32 otherwise) {
             const u32 yes = sb.alloc_id(), no = sb.alloc_id();
             SpirvBuilder::emit_op(sb.body_, spv::OpSelectionMerge, {no, 0});
             SpirvBuilder::emit_op(sb.body_, spv::OpBranchConditional, {condition, yes, no});
             label(no);
-            give(otherwise);
+            SpirvBuilder::emit_op(sb.body_, spv::OpReturnValue, {otherwise});
             label(yes);
         };
 
-        sharper_filter = op(spv::OpFunction, v4, {0, type});
-        const u32 coord = op(spv::OpFunctionParameter, v2, {}), texel = op(spv::OpFunctionParameter, v4, {});
-        const u32 handle = op(spv::OpFunctionParameter, sb.t_u32_, {});
-        label(sb.alloc_id());
         go_on_if(op(spv::OpINotEqual, sb.t_bool_, {op(spv::OpBitwiseAnd, sb.t_u32_, {handle, sb.const_u32(kSharperTexture)}), sb.c_u0_}), texel);
 
         // How many pixels of the texture there are from one of the picture to the next, in the direction that has more of them
         const u32 image = emit_image(handle, sb.t_img2d_, sb.t_ptr_img2d_, sb.tex2d_arr_var_);
-        const u32 size = op(spv::OpConvertSToF, v2, {op(spv::OpImageQuerySizeLod, v2i, {image, sb.const_i32(0)})});
+        const u32 size = emit_size(image);
         const u32 place = op(spv::OpFMul, v2, {coord, size});
         const u32 dx = op(spv::OpDPdx, v2, {place}), dy = op(spv::OpDPdy, v2, {place});
         const u32 step2 = sb.glsl2(f32, spv::GLSL_FMax, op(spv::OpDot, f32, {dx, dx}), op(spv::OpDot, f32, {dy, dy}));
@@ -1157,11 +1181,71 @@ struct ShaderState {
         }
         blurred = times(blurred, num(0.25f));
         const u32 sharper = sum(cubic, times(op(spv::OpFSub, v4, {cubic, blurred}), num(kSharpness)));
-        give(sb.glsl3(v4, spv::GLSL_FMix, texel, sb.glsl3(v4, spv::GLSL_FClamp, sharper, all(sb.c_f0_), all(sb.c_f1_)), all(amount)));
-        SpirvBuilder::emit_op(sb.body_, spv::OpFunctionEnd, {});
-        sb.functions_ = std::move(sb.body_);
-        sb.body_ = std::move(main_body);
-        return sharper_filter;
+        return sb.glsl3(v4, spv::GLSL_FMix, texel, sb.glsl3(v4, spv::GLSL_FClamp, sharper, all(sb.c_f0_), all(sb.c_f1_)), all(amount));
+    }
+
+    // All shaders of the game that draw shadows on something look at the same: the place of the point in each of the two zones, one
+    // above the other in the picture, and how far from the camera the second one starts.
+    static constexpr u32 kShadowSlot = 11, kReadsOfShadow = 4;
+    static constexpr u32 kShadowInputs[2] = {7, 6}, kDistanceInput = 1;
+    static constexpr u32 kShadowBank = 13, kMarginWords[2] = {1, 2}, kSecondZoneWord = 3;
+
+    bool reads_shadows(const std::vector<DecodedInsn>& insns) const {
+        const auto is_input = [&](u32 loc) { return ((sph[6 + loc / 4] >> (loc % 4 * 8)) & 0xFFu) != 0; };
+        return stage == MaxwellStage::Fragment && is_input(kShadowInputs[0]) && is_input(kShadowInputs[1]) && is_input(kDistanceInput) &&
+               std::count_if(insns.begin(), insns.end(), [](const DecodedInsn& i) {
+                   return (bits(i.raw, 63, 52) & 0xFE0u) == 0xD80u && slot_of(bits(i.raw, 48, 36)) == kShadowSlot;
+               }) == kReadsOfShadow;
+    }
+
+    // They read the picture in four points around the right one and allow for the same depth in all. That is too little where the
+    // light only brushes a surface: it makes a shadow on itself, and roofs and boats get dark patches that move with the camera.
+    // This function moves what was read at one of those points away from the sun by as much as the surface comes nearer to the sun
+    // from the right point to that one. So a surface is never before itself, and what is really before it stays there.
+    u32 ensure_own_shadow() {
+        if (!own_shadow) own_shadow = add_filter([&](u32 coord, u32 texel, u32 handle) { return write_own_shadow(coord, texel, handle); });
+        return own_shadow;
+    }
+    u32 write_own_shadow(u32 coord, u32 texel, u32 handle) {
+        constexpr float kMost = 2.0f;  // Times what the game allows for. From 3 on, walls almost in line with the light lose real shadows.
+        const u32 f32 = sb.t_f32_, v4 = sb.t_v4f_;
+        const auto num = [&](float v) { return sb.const_f32(v); };
+        const auto add = [&](u32 a, u32 b) { return op(spv::OpFAdd, f32, {a, b}); };
+        const auto sub = [&](u32 a, u32 b) { return op(spv::OpFSub, f32, {a, b}); };
+        const auto mul = [&](u32 a, u32 b) { return op(spv::OpFMul, f32, {a, b}); };
+        const auto div = [&](u32 a, u32 b) { return op(spv::OpFDiv, f32, {a, b}); };
+        const auto size_of = [&](u32 a) { return sb.glsl1(f32, spv::GLSL_FAbs, a); };
+        const auto axis = [&](u32 v, u32 i) { return op(spv::OpCompositeExtract, f32, {v, i}); };
+        const auto input = [&](u32 loc) { return op(spv::OpLoad, v4, {ensure_in_attr(loc)}); };
+
+        // From -1 to 1 in each zone. How it changes from one pixel to the next has to be worked out before the zone is chosen,
+        // because the next pixel may be in the other one.
+        const u32 second = op(spv::OpFOrdGreaterThanEqual, sb.t_bool_, {size_of(axis(input(kDistanceInput), 2)), load_cbuf_f32(kShadowBank, kSecondZoneWord)});
+        const auto of_zone = [&](u32 a, u32 b, u32 type) { return op(spv::OpSelect, type, {second, b, a}); };
+        u32 place[2], dx[2], dy[2], margin[2];
+        for (u32 i = 0; i < 2; ++i) {
+            const u32 all = input(kShadowInputs[i]), w = axis(all, 3);
+            place[i] = op(spv::OpFDiv, v4, {all, op(spv::OpCompositeConstruct, v4, {w, w, w, w})});
+            dx[i] = op(spv::OpDPdx, v4, {place[i]});
+            dy[i] = op(spv::OpDPdy, v4, {place[i]});
+            margin[i] = div(load_cbuf_f32(kShadowBank, kMarginWords[i]), w);
+        }
+        const u32 here = of_zone(place[0], place[1], v4), right = of_zone(dx[0], dx[1], v4), down = of_zone(dy[0], dy[1], v4);
+
+        // How the depth of the surface changes along both sides of the picture, both times `area`
+        const auto cross = [&](u32 i, u32 j) { return sub(mul(axis(right, i), axis(down, j)), mul(axis(right, j), axis(down, i))); };
+        const u32 area = cross(0, 1), across = cross(2, 1), along = cross(0, 2);
+        const u32 to_x = sub(sub(mul(axis(coord, 0), num(2.0f)), sb.c_f1_), axis(here, 0));
+        const u32 to_y = sub(sub(of_zone(sb.c_f1_, num(3.0f), f32), mul(axis(coord, 1), num(4.0f))), axis(here, 1));
+        const u32 farther = mul(add(mul(across, to_x), mul(along, to_y)), sb.glsl1(f32, spv::GLSL_FSign, area));
+        // The picture has the depth of the middle of its pixels, up to half of one away
+        const u32 size = emit_size(emit_image(handle, sb.t_img2d_, sb.t_ptr_img2d_, sb.tex2d_arr_var_));
+        const u32 half = add(div(size_of(across), axis(size, 0)), div(size_of(along), mul(axis(size, 1), num(0.5f))));
+        const u32 nearer = sb.glsl2(f32, spv::GLSL_FMax, sub(half, farther), sb.c_f0_);
+        const u32 most = mul(of_zone(margin[0], margin[1], f32), num(kMost));
+        const u32 too_much = op(spv::OpFOrdGreaterThanEqual, sb.t_bool_, {nearer, mul(most, size_of(area))});
+        const u32 moved = add(axis(texel, 0), op(spv::OpSelect, f32, {too_much, most, div(nearer, size_of(area))}));
+        return op(spv::OpCompositeInsert, v4, {moved, texel, 0});
     }
 
     // The first texture of every material of the game is what is painted on it. The others are its relief, its baked light and
@@ -2283,11 +2367,9 @@ struct ShaderState {
             } else {
                 SpirvBuilder::emit_op(sb.body_, spv::OpImageSampleImplicitLod,
                                       {sb.t_v4f_, texel, sampled, coord});
-                if (sharper_textures && stage == MaxwellStage::Fragment && tex_type == 1u && is_painted(cbuf_off)) {
-                    const u32 filter = ensure_sharper_filter(), sharper = sb.alloc_id();
-                    SpirvBuilder::emit_op(sb.body_, spv::OpFunctionCall, {sb.t_v4f_, sharper, filter, coord, texel, load_cbuf_u32(2, cbuf_off)});
-                    texel = sharper;
-                }
+                const bool is_sharper = sharper_textures && stage == MaxwellStage::Fragment && tex_type == 1u && is_painted(cbuf_off);
+                const u32 filter = is_sharper ? ensure_sharper_filter() : clean_shadows && slot_of(cbuf_off) == kShadowSlot ? ensure_own_shadow() : 0;
+                if (filter) texel = op(spv::OpFunctionCall, sb.t_v4f_, {filter, coord, texel, load_cbuf_u32(2, cbuf_off)});
             }
 
             begin_pred();
@@ -2432,7 +2514,8 @@ bool compile_maxwell_to_spirv(
     u32 sint_attr_mask,
     u32 fs_rt_mask,
     u32 extra_outputs,
-    bool sharper_textures) {
+    bool sharper_textures,
+    bool clean_shadows) {
     out = CompiledShader{};
     if (!ctrl_data || ctrl_size < 0x720 || !gpu_data || gpu_size < 0x90) {
         err = "Invalid NVN shader control/code buffer";
@@ -2500,6 +2583,8 @@ bool compile_maxwell_to_spirv(
         err = "Empty Maxwell SASS code section";
         return false;
     }
+
+    st.clean_shadows = clean_shadows && st.reads_shadows(insns);
 
     // Split into basic blocks if any BRA or SYNC really jumps (self-branch padding after EXIT does not count)
     st.sync_targets = resolve_sync_targets(insns, st.sync_complete);

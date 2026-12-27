@@ -53,6 +53,7 @@ struct CompiledShader {
 // Optional fs_rt_mask masks Fragment Shader color attachment outputs (e.g., 0 for depth-only shadow passes).
 // Optional extra_outputs adds Vertex outputs that the code does not write, for a Fragment Shader that reads them.
 // Optional sharper_textures makes a Fragment Shader look at kSharperTexture in the handles of its textures.
+// Optional clean_shadows makes a Fragment Shader that draws the shadows of the sun draw none that a surface makes on itself.
 bool compile_maxwell_to_spirv(
     const u8* ctrl_data,
     std::size_t ctrl_size,
@@ -64,6 +65,7 @@ bool compile_maxwell_to_spirv(
     u32 sint_attr_mask = 0,
     u32 fs_rt_mask = 0xFFu,
     u32 extra_outputs = 0,
-    bool sharper_textures = false);
+    bool sharper_textures = false,
+    bool clean_shadows = false);
 
 }  // namespace b2::gfx

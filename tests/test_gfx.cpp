@@ -721,6 +721,7 @@ void test_maxwell_shader_compiler(b2::gfx::VkContext& vk) {
 // Hand-assembled SM_50 instructions (predicate 7 = PT, 8 = !P0).
 constexpr b2::u32 kFloatOne = 0x3F800000u;
 constexpr b2::u64 kExit = 0xE30000000007000FULL;
+constexpr b2::u64 sass_output(b2::u32 place, b2::u32 ra) { return 0xEFF180000007FF00ULL | (b2::u64(place) << 20) | ra; }  // Four registers
 constexpr b2::u64 sass_mov32i(b2::u32 rd, b2::u32 imm) { return 0x010000000007F000ULL | (b2::u64(imm) << 20) | rd; }
 constexpr b2::u64 sass_isetp_ne_zero(b2::u32 ra) { return 0x5B6A03800FF70007ULL | (b2::u64(ra) << 8); }  // P0 = (ra != 0)
 constexpr b2::u64 sass_sync(b2::u32 pred = 7) { return 0xF0F800000000000FULL | (b2::u64(pred) << 16); }
@@ -731,7 +732,8 @@ constexpr b2::u64 sass_ssy(b2::u32 at, b2::u32 to) { return 0xE290000000000000UL
 constexpr b2::u64 sass_bra(b2::u32 at, b2::u32 to, b2::u32 pred) { return 0xE24000000000000FULL | sass_rel(at, to) | (b2::u64(pred) << 16); }
 
 // `table` holds the constants that come with the shader, in bank 1.
-bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::CompiledShader& out, const std::vector<b2::u32>& table = {}, bool sharper_textures = false) {
+bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::CompiledShader& out, const std::vector<b2::u32>& table = {}, bool sharper_textures = false,
+                  bool clean_shadows = false) {
     std::vector<b2::u8> ctrl(0x720, 0);
     std::vector<b2::u8> gpu(0x1000, 0);
     auto wr32 = [](std::vector<b2::u8>& buf, std::size_t off, b2::u32 v) { std::memcpy(buf.data() + off, &v, 4); };
@@ -744,9 +746,13 @@ bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::Comp
     wr32(ctrl, 0x70C, 32u);    // num_regs
     wr32(gpu, 0x30, stage << 10);
     wr32(gpu, 0x30 + 18 * 4, 0xFu);  // RT0 RGBA comes from R0..R3
+    if (stage == 5u) {  // Inputs 1, 6 and 7, with perspective
+        wr32(gpu, 0x30 + 6 * 4, 0xAA00u);
+        wr32(gpu, 0x30 + 7 * 4, 0xAAAA0000u);
+    }
     for (b2::u32 i = 0; i < code.size(); ++i) std::memcpy(gpu.data() + 0x80 + sass_offset(i), &code[i], 8);
     std::string err;
-    return b2::gfx::compile_maxwell_to_spirv(ctrl.data(), ctrl.size(), gpu.data(), gpu.size(), out, err, 0u, 0u, 0x1u, 0u, sharper_textures);
+    return b2::gfx::compile_maxwell_to_spirv(ctrl.data(), ctrl.size(), gpu.data(), gpu.size(), out, err, 0u, 0u, 0x1u, 0u, sharper_textures, clean_shadows);
 }
 
 // A square texture that repeats, for a shader that reads it with this handle
@@ -754,7 +760,9 @@ struct TestTexture {
     b2::u32 side = 0;
     std::vector<b2::u8> pixels;  // RGBA8
     b2::u32 handle = 0;
-    bool sharper = false;  // See compile_maxwell_to_spirv
+    bool sharper = false, clean_shadows = false;  // See compile_maxwell_to_spirv
+    float bank13[4]{};                            // And the code that draws the triangle
+    std::vector<b2::u64> vertex_code{};
 };
 
 // What the game has in its sets of descriptors, with only one texture and one sampler
@@ -829,9 +837,11 @@ TestBindings bind_texture(b2::gfx::VkContext& vk, const TestTexture& texture) {
     constexpr VkDeviceSize kBank = 65536;
     auto* words = reinterpret_cast<b2::u32*>(new_buffer(vk, kBank, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, b.constants, b.constants_memory));
     std::memset(words, 0, kBank);
+    std::memcpy(words, texture.bank13, sizeof(texture.bank13));  // Both banks are the same, the handles come after this
     for (b2::u32 slot = 0; slot < 32; ++slot) words[8 + 2 * slot] = texture.handle;
 
-    const VkDescriptorSetLayoutBinding bank{2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    const VkDescriptorSetLayoutBinding banks[] = {{2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                  {13, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
     const VkDescriptorSetLayoutBinding arrays[] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessTextures, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                                                    {1, VK_DESCRIPTOR_TYPE_SAMPLER, kMaxBindlessSamplers, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
     constexpr VkDescriptorBindingFlags kSome = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
@@ -843,11 +853,11 @@ TestBindings bind_texture(b2::gfx::VkContext& vk, const TestTexture& texture) {
         auto ci = vk_init<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
         ci.pNext = i == 2 ? &flags : nullptr;
         ci.flags = i == 2 ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0;
-        ci.bindingCount = i;
-        ci.pBindings = i == 2 ? arrays : &bank;
+        ci.bindingCount = i == 0 ? 0 : 2;
+        ci.pBindings = i == 2 ? arrays : banks;
         CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &b.layouts[i]) == VK_SUCCESS);
     }
-    const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessTextures}, {VK_DESCRIPTOR_TYPE_SAMPLER, kMaxBindlessSamplers}};
+    const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessTextures}, {VK_DESCRIPTOR_TYPE_SAMPLER, kMaxBindlessSamplers}};
     auto dpci = vk_init<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
     dpci.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     dpci.maxSets = 2;
@@ -861,7 +871,7 @@ TestBindings bind_texture(b2::gfx::VkContext& vk, const TestTexture& texture) {
     CHECK(vkAllocateDescriptorSets(dev, &dsai, b.sets) == VK_SUCCESS);
     const VkDescriptorBufferInfo bank_info{b.constants, 0, kBank};
     const VkDescriptorImageInfo image_info{VK_NULL_HANDLE, b.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, sampler_info{b.sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-    VkWriteDescriptorSet writes[3]{};
+    VkWriteDescriptorSet writes[4]{};
     for (auto& w : writes) {
         w = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
         w.dstSet = b.sets[1];
@@ -878,7 +888,9 @@ TestBindings bind_texture(b2::gfx::VkContext& vk, const TestTexture& texture) {
     writes[2].dstArrayElement = texture.handle >> 20;
     writes[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
     writes[2].pImageInfo = &sampler_info;
-    vkUpdateDescriptorSets(dev, 3, writes, 0, nullptr);
+    writes[3] = writes[0];
+    writes[3].dstBinding = 13;
+    vkUpdateDescriptorSets(dev, 4, writes, 0, nullptr);
     return b;
 }
 
@@ -901,8 +913,11 @@ b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>&
     VkDevice dev = vk.device();
     b2::gfx::CompiledShader cs[2];
     // ALD.128 R0, a[0x80]; AST.128 a[0x70], R0; EXIT
-    CHECK(compile_sass(1u, {0xEFD980000807FF00ULL, 0xEFF180000707FF00ULL, kExit}, cs[0]));
-    CHECK(compile_sass(5u, fs_code, cs[1], table, texture && texture->sharper));
+    std::vector<b2::u64> vs_code = {0xEFD980000807FF00ULL, sass_output(0x70, 0)};
+    if (texture) vs_code.insert(vs_code.end(), texture->vertex_code.begin(), texture->vertex_code.end());
+    vs_code.push_back(kExit);
+    CHECK(compile_sass(1u, vs_code, cs[0]));
+    CHECK(compile_sass(5u, fs_code, cs[1], table, texture && texture->sharper, texture && texture->clean_shadows));
     CHECK(cs[1].num_unsupported == num_unsupported);
 
     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -1400,6 +1415,68 @@ void test_sharper_textures(b2::gfx::VkContext& vk) {
     }
 }
 
+// The four readings that every shader of the game with shadows makes, here all at the same place
+std::vector<b2::u64> shadow_code(float u, float v, int count = 4) {
+    std::vector<b2::u64> code = {sass_mov32i(4, std::bit_cast<b2::u32>(u)), sass_mov32i(5, std::bit_cast<b2::u32>(v))};
+    code.insert(code.end(), count, sass_texture(11));
+    code.push_back(kExit);
+    return code;
+}
+
+void test_clean_shadows(b2::gfx::VkContext& vk) {
+    constexpr b2::u32 kSide = 32;
+    constexpr float kRead = 51.0f / 255, kMargins[2] = {0.2f, 0.3f};
+    TestTexture texture{kSide, std::vector<b2::u8>(kSide * kSide * 4, 51), 5u | 9u << 20, false, true};
+    // A surface with this slope towards the sun in one of the two zones. What was read this far from the point has to move by as
+    // much as the surface comes nearer, with half a pixel more.
+    float side = 1;  // Or -1, for a surface that the light comes to from the other side
+    const auto is_moved = [&](int zone, float slope_x, float slope_y, float away_x, float away_y) {
+        const float w = zone == 0 ? 1.0f : 2.0f;
+        texture.vertex_code.clear();
+        for (int i = 0; i < 2; ++i) {  // In the other zone the surface has another slope
+            const float to_x = (i == zone ? slope_x : 0.9f), to_y = (i == zone ? slope_y : -0.7f), of_w = i == 0 ? 1.0f : 2.0f;
+            const b2::u64 more[] = {
+                sass_fmul32i(4, 0, side * of_w), sass_fmul32i(5, 1, of_w), sass_fmul32i(6, 0, side * to_x * of_w), sass_fmul32i(8, 1, to_y * of_w),
+                0x5C58000000870606ULL,  // FADD R6, R6, R8
+                sass_fmul32i(7, 3, of_w), sass_output(i == 0 ? 0xF0 : 0xE0, 4)};
+            texture.vertex_code.insert(texture.vertex_code.end(), std::begin(more), std::end(more));
+        }
+        texture.vertex_code.push_back(sass_output(0x90, 0));  // Its z is 0.5
+        const float settings[] = {0, kMargins[0], kMargins[1], zone == 0 ? 0.75f : 0.25f};
+        std::memcpy(texture.bank13, settings, sizeof(settings));
+        const float x = -0.25f * side, y = -0.25f;  // The middle of the pixel (1, 1), from -1 to 1
+        const float u = (x + away_x + 1) / 2, v = ((zone == 0 ? 1.0f : 3.0f) - (y + away_y)) / 4;
+        const float nearer = -(slope_x * away_x + slope_y * away_y) + std::abs(slope_x) / kSide + std::abs(slope_y) * 2 / kSide;
+        const float want = kRead + std::clamp(nearer, 0.0f, 2 * kMargins[zone] / w);
+        const b2::u32 got = render_fragment_sass(vk, shadow_code(u, v), 0, {}, 1, 1, 0, &texture);
+        return std::abs(static_cast<float>(got & 0xFFu) - want * 255) < 1.5f && got >> 8 == 0x333333u;
+    };
+    for (int zone = 0; zone < 2; ++zone) {
+        for (const float away : {-0.1f, 0.1f}) {
+            side = -side;
+            CHECK(is_moved(zone, 0.8f, 0, away, 0) && is_moved(zone, 0, 0.8f, 0, away));
+            side = -side;
+            CHECK(is_moved(zone, 0.8f, 0, away, 0) && is_moved(zone, 0, 0.8f, 0, away));
+            CHECK(is_moved(zone, -0.6f, 0.3f, away, 0) && is_moved(zone, -0.6f, 0.3f, 0, away));
+            CHECK(is_moved(zone, 40, 0, away, 0));  // Almost in line with the light: not more than the limit
+        }
+        CHECK(is_moved(zone, 0, 0, 0.1f, 0));  // Straight to the sun
+    }
+
+    // Only the shaders that look for the shadows in the way the game does, and only with the option
+    constexpr b2::u32 kOpFunctionCall = 57;
+    for (int count = 3; count <= 5; ++count) {
+        b2::gfx::CompiledShader with, without;
+        CHECK(compile_sass(5u, shadow_code(0, 0, count), with, {}, false, true) && compile_sass(5u, shadow_code(0, 0, count), without));
+        CHECK(count_spirv_op(with, kOpFunctionCall) == (count == 4 ? 4u : 0u) && (with.spirv == without.spirv) == (count != 4));
+    }
+    // Together with the sharper filter
+    std::vector<b2::u64> code = shadow_code(0.5f, 0.5f);
+    code.insert(code.begin(), sass_texture(0));
+    texture.sharper = true;
+    CHECK(render_fragment_sass(vk, code, 0, {}, 1, 1, 0, &texture) >> 8 == 0x333333u);
+}
+
 // The game streams models into a CPU_UNCACHED pool without flushing it, so the GPU has to see writes made
 // after the buffer was created. A stale copy of that pool made every character invisible.
 void test_host_memory_import(b2::gfx::VkContext& vk) {
@@ -1597,6 +1674,7 @@ void test_vk_headless_context() {
         test_maxwell_predicate_logic(vk);
         test_maxwell_texture_reads(vk);
         test_sharper_textures(vk);
+        test_clean_shadows(vk);
         test_host_memory_import(vk);
         test_shader_parts_shared_wait();
         test_shader_parts(vk);

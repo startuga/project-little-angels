@@ -1292,6 +1292,7 @@ struct NvnVulkanEngine {
         }
 
         if (cfg.sharper_textures) std::fprintf(stderr, "[b2_gfx] Texture quality: enhanced\n");
+        if (cfg.clean_shadows) std::fprintf(stderr, "[b2_gfx] Shadow patches: fixed\n");
         start_hud_quality();
         if (cfg.gpu_texture_decoding) {
             const bool started = texture_decoder.start(vk, ring_buf, kRingSliceSize);
@@ -2096,7 +2097,8 @@ struct NvnVulkanEngine {
         std::memcpy(&sph_off, g_mem_base + st.ctrl_va + 0x708, 4);
         gpu_sz = std::clamp<std::size_t>(sph_off + 0x50 + code_sz + 0x400, 0x400, 0x40000);
         return compile_maxwell_to_spirv(g_mem_base + st.ctrl_va, 0x1000, g_mem_base + st.gpu_data, gpu_sz,
-                                        out, err, uint_attr_mask, sint_attr_mask, fs_rt_mask, extra_outputs, nvn_config().sharper_textures);
+                                        out, err, uint_attr_mask, sint_attr_mask, fs_rt_mask, extra_outputs, nvn_config().sharper_textures,
+                                        nvn_config().clean_shadows);
     }
 
     // Starts compiling a shader the game has just loaded. The SPIR-V depends a little on how it is drawn, so this takes

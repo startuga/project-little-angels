@@ -135,6 +135,12 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         s.shadow_distance = times;
         return true;
     }
+    if (is("video", "shadow_patches")) {
+        const bool fixed = same_text(value, "fixed") || same_text(value, "removed");  // The second is what it was called at first
+        if (!fixed && !same_text(value, "original")) return false;
+        s.clean_shadows = fixed;
+        return true;
+    }
     if (is("video", "object_distance")) {
         u32 times = *std::rbegin(kObjectDistances);
         if (!same_text(value, "max") && !parse_times(value, times)) return false;
@@ -291,6 +297,9 @@ shadow_resolution = original
 ; cover more ground, so the shadows get softer unless shadow_resolution is raised too, best to twice this number.
 ; If something looks wrong, go back to original.
 shadow_distance = original
+; Dark patches that blink on some roofs, sails and boats while the camera moves, because the game takes the surface itself
+; for something in front of the sun: original or fixed. If something looks wrong, go back to original.
+shadow_patches = original
 ; How far objects and buildings keep their detail and small ones are still drawn: original, 2x, 4x, 8x or max.
 ; If something looks wrong, go back to original.
 object_distance = original
