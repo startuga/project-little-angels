@@ -74,9 +74,17 @@ float matrix_distance(const float* now, const float* before, const std::optional
     return std::min(still, seen);
 }
 
-bool right_angles(const float* a, const float* b, const float* c) {
+// The square of the cosine of the angle that is the furthest from a right one
+float worst_angle(const float* a, const float* b, const float* c) {
     const float aa = dot3(a, a), bb = dot3(b, b), cc = dot3(c, c), ab = dot3(a, b), ac = dot3(a, c), bc = dot3(b, c);
-    return ab * ab < 0.04f * aa * bb && ac * ac < 0.04f * aa * cc && bc * bc < 0.04f * bb * cc;
+    if (aa <= 0.0f || bb <= 0.0f || cc <= 0.0f) return 1.0f;
+    return std::max({ab * ab / (aa * bb), ac * ac / (aa * cc), bc * bc / (bb * cc)});
+}
+
+// Something made longer in one direction has the right angles only between the columns, or only between the rows
+float matrix_error(const float* m) {
+    const float columns[3][3] = {{m[0], m[4], m[8]}, {m[1], m[5], m[9]}, {m[2], m[6], m[10]}};
+    return std::min(worst_angle(m, m + 4, m + 8), worst_angle(columns[0], columns[1], columns[2]));
 }
 
 // How many rows of 4 values from `m` on are a matrix that says where something is or how it is seen. 0 if they are anything else.
@@ -89,10 +97,45 @@ u32 matrix_rows(const float* m, u32 available) {
         const float w = dot3(m + 12, m + 12), zw = dot3(m + 8, m + 12);
         if (w > 1e-14f && zw * zw > 0.9999f * z * w) return 4;  // Perspective: both are the direction the camera looks in
     }
-    // Something made longer in one direction has the right angles only between the columns, or only between the rows
-    const float columns[3][3] = {{m[0], m[4], m[8]}, {m[1], m[5], m[9]}, {m[2], m[6], m[10]}};
-    if (!right_angles(m, m + 4, m + 8) && !right_angles(columns[0], columns[1], columns[2])) return 0;
+    if (matrix_error(m) >= 0.04f) return 0;
     return fourth && m[12] == 0.0f && m[13] == 0.0f && m[14] == 0.0f && m[15] == 1.0f ? 4 : 3;
+}
+
+// Whether the matrix starts one or two rows after `m`. Other values before it can look like the first row of it, like the margins
+// of the shadows before that of the light, or the time of an effect before that of the camera. The real one has its fourth row or
+// much better right angles.
+constexpr u32 kRowsAhead = 6;
+bool starts_later(const float* m, u32 available) {
+    if (matrix_rows(m, std::min(available, 4u)) != 3) return false;
+    constexpr float kExact = 1e-9f;
+    const float error = matrix_error(m);
+    for (u32 k = 1; k <= 2 && k + 3 <= available; ++k) {
+        const u32 n = matrix_rows(m + k * 4, std::min(available - k, 4u));
+        if (n == 0) continue;
+        if (const float e = matrix_error(m + k * 4); n == 4 ? e <= error + kExact : e + kExact < 0.01f * error) return true;
+    }
+    return false;
+}
+
+// How many of the rows from `row` on the shaders read
+u32 rows_read(u64 read, u32 row, u32 rows) {
+    u32 n = 0;
+    while (n < kRowsAhead && row + n < rows && (read >> std::min(row + n, 63u) & 1u)) ++n;
+    return n;
+}
+
+// Whether three values are where something is, or the way the light goes, as the camera sees it: they changed as the camera did
+bool goes_with_camera(const float* now, const float* before, const std::optional<View>& turned) {
+    if (!turned || !std::all_of(now, now + 3, is_value) || !std::all_of(before, before + 3, is_value)) return false;
+    float changed = 0, way = 0, place = 0;
+    for (u32 r = 0; r < 3; ++r) {
+        const float* v = turned->data() + r * 4;
+        const float d = now[r] - dot3(v, before);
+        changed += (now[r] - before[r]) * (now[r] - before[r]);
+        way += d * d;
+        place += (d - v[3]) * (d - v[3]);
+    }
+    return std::min(way, place) < 0.01f * changed;
 }
 
 // The point that three rows of a matrix take to 0. With those of a camera, where it is.
@@ -408,7 +451,8 @@ bool PictureMotion::match(const PictureValues& before, const PictureValues& now)
         std::memcpy(a, x, g.words * 4ull);
         std::memcpy(b.data(), y, g.words * 4ull);
 
-        // Only a matrix has something between. The number of a drawing of an effect or a lamp that goes on do not.
+        // Only a matrix has something between, and what the camera sees from another side. The number of a drawing of an effect or
+        // a lamp that goes on do not.
         bool moves = false;
         const auto move = [&](u32 row, u32 n) {
             for (u32 k = row * 4; k < (row + n) * 4; ++k) {
@@ -436,14 +480,18 @@ bool PictureMotion::match(const PictureValues& before, const PictureValues& now)
             }
         }
         for (u32 row = 0; !list && row < rows;) {
-            u32 read = 0;
-            while (read < 4 && row + read < rows && (g.rows >> std::min(row + read, 63u) & 1u)) ++read;
-            const u32 n = matrix_rows(a + row * 4, read);
-            if (n != 0 && matrix_rows(&b[row * 4], read) == n && is_movement(a + row * 4, &b[row * 4], n) &&
-                (!g.flat || is_same_flat(a + row * 4, &b[row * 4], n))) {
-                move(row, n);
+            const float *p = a + row * 4, *q = &b[row * 4];
+            const u32 read = rows_read(g.rows, row, rows);
+            const u32 n = starts_later(p, read) || starts_later(q, read) ? 0 : matrix_rows(p, std::min(read, 4u));
+            const u32 all = std::max(n, 1u);
+            if (n != 0 && matrix_rows(q, std::min(read, 4u)) == n) {
+                if (is_movement(p, q, n) && (!g.flat || is_same_flat(p, q, n))) move(row, n);
+            } else {
+                for (u32 r = 0; r < std::min(read, all); ++r) {
+                    if (p[r * 4 + 3] == q[r * 4 + 3] && goes_with_camera(p + r * 4, q + r * 4, turned)) move(row + r, 1);
+                }
             }
-            row += std::max(n, 1u);
+            row += all;
         }
         if (moves) {
             blocks_.push_back({g.place, at * sizeof(float), g.words * sizeof(float)});

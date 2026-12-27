@@ -2001,6 +2001,141 @@ void test_picture_motion() {
 }
 
 // The bones of a character, in a list, and the rectangles of the effects
+// What the light sees changes in each step with the camera. The things that make a shadow and those that get it have to use the
+// same values in the pictures between, or everything is in its own shadow for a moment.
+void test_picture_motion_of_light() {
+    using b2::gfx::PictureMotion;
+    using b2::gfx::PictureValues;
+    constexpr b2::u32 kCamera = 3, kLight = 9, kShadow = 13, kRows = 16;
+    using Row = std::array<float, 4>;
+    using Values = std::array<Row, kRows>;
+    const auto turned = [](const std::array<float, 16>& m, const Row& v) {
+        Row out{0, 0, 0, v[3]};
+        for (b2::u32 r = 0; r < 3; ++r) out[r] = m[r * 4] * v[0] + m[r * 4 + 1] * v[1] + m[r * 4 + 2] * v[2];
+        return out;
+    };
+    const Row sun{0.7071f, -0.7053f, 0.0506f, 1}, last{0, 0, 0, 1};
+    // Before the matrix of each half of the shadow picture is a row with other numbers: the first one has the margins
+    const auto half = [](Values& v, b2::u32 row, float size, float depth, float place) {
+        v[row] = {-0.0715f * size, 0, 0.9974f * size, 17 + place};
+        v[row + 1] = {0.7035f * size * 0.6f, 0.7089f * size * 0.6f, 0.0504f * size * 0.6f, -14 + place};
+        v[row + 2] = {0.7071f * size * 0.12f, -0.7053f * size * 0.12f, 0.0507f * size * 0.12f, depth};
+    };
+    const Row margins{1.0f, 0.0009f, 0.0012f, 13.3333f};
+    struct Step {
+        float degrees, near_size, near_depth, far_size, far_depth, colour;
+    };
+    enum : b2::u64 { kCameraAt = 0, kNearAt = 256, kFarAt = 512, kGetsAt = 768, kLightAt = 1024 };
+    const auto picture = [&](const Step& s, b2::u64 base) {
+        PictureValues p;
+        const auto camera = placed(s.degrees, 1, 2, 3);
+        Values near_half{}, far_half{}, both{}, light{};
+        near_half[0] = far_half[0] = both[0] = margins;
+        near_half[4] = far_half[4] = both[4] = both[8] = last;
+        half(near_half, 1, s.near_size, s.near_depth, s.degrees * 0.1f);
+        half(far_half, 1, s.far_size, s.far_depth, s.degrees * 0.02f);
+        std::copy_n(near_half.begin() + 1, 3, both.begin() + 1);
+        std::copy_n(far_half.begin() + 1, 3, both.begin() + 5);
+        light[0] = {0.0012f, 700.924f, 0, 0};
+        light[1] = {0.4131f, 0.4465f, s.colour, 2};
+        light[2] = turned(camera, sun);
+        light[3] = light[4] = last;
+        const auto add = [&](b2::u64 place, const auto& a) { return p.add_values(base + place, reinterpret_cast<const b2::u8*>(a.data()), sizeof(a), false); };
+        const b2::u32 seen = add(kCameraAt, camera);
+        const auto rows = [](b2::u64 n) { return std::array<b2::u64, 4>{(1ull << n) - 1, (1ull << n) - 1, (1ull << n) - 1, (1ull << n) - 1}; };
+        for (const auto& [kind, place, values] : {std::tuple{1, kNearAt, &near_half}, std::tuple{2, kFarAt, &far_half}}) {
+            PictureValues::Bound bound;
+            PictureValues::Reads vertex{};
+            bound.bank[0][kShadow] = add(place, *values);
+            vertex[kShadow] = rows(5);
+            p.add_draw(kind, 1, false, bound, vertex, {});
+        }
+        PictureValues::Bound bound;
+        PictureValues::Reads vertex{};
+        bound.bank[0][kCamera] = seen;
+        bound.bank[0][kShadow] = add(kGetsAt, both);
+        bound.bank[0][kLight] = add(kLightAt, light);
+        vertex[kCamera] = rows(4);
+        vertex[kShadow] = rows(9);
+        vertex[kLight] = rows(5);
+        p.add_draw(3, 1, false, bound, vertex, {});
+        return p;
+    };
+    for (int degrees = 1; degrees < 360; degrees += 7) {  // A camera at 0 degrees looks like no camera
+        const float d = static_cast<float>(degrees);
+        const Step before{d, 0.1027f, -2.6634f, 0.0170f, -1.3065f, 0.462f}, now{d + 3, 0.1066f, -2.6360f, 0.0177f, -1.2690f, 0.463f};
+        const PictureValues a = picture(before, 0), b = picture(now, 65536);
+        PictureMotion m;
+        CHECK(m.match(a, b));
+        std::vector<b2::u8> all(m.bytes());
+        constexpr float kMoment = 0.25f;
+        m.write(kMoment, all.data());
+        const auto rows_of = [&](b2::u64 place) {
+            Values v{};
+            for (const auto& block : m.blocks()) {
+                if (block.place == 65536 + place && block.size == sizeof(v)) std::memcpy(v.data(), all.data() + block.offset, sizeof(v));
+            }
+            return v;
+        };
+        const Values near_half = rows_of(kNearAt), far_half = rows_of(kFarAt), both = rows_of(kGetsAt), light = rows_of(kLightAt);
+        CHECK(near_half[0] == margins && both[0] == margins);
+        for (b2::u32 r = 1; r < 4; ++r) CHECK(near_half[r] == both[r] && far_half[r] == both[r + 4]);
+        const auto between = [](float from, float to, float value) { return std::abs(from + (to - from) * kMoment - value) < 1e-5f; };
+        CHECK(between(before.near_depth, now.near_depth, near_half[3][3]) && between(before.far_depth, now.far_depth, far_half[3][3]));
+        const Row was = turned(placed(before.degrees, 0, 0, 0), sun), is = turned(placed(now.degrees, 0, 0, 0), sun);
+        for (b2::u32 c = 0; c < 3; ++c) CHECK(between(was[c], is[c], light[2][c]));
+        CHECK(light[0][1] == 700.924f && light[2][3] == 1.0f);
+    }
+
+    // The time of an effect before what the camera sees is no part of it, also when the camera looks along an axis
+    for (const float degrees : {-2.9f, -1.5f, 5.0f, 60.0f, 87.1f}) {
+        const auto effect = [&](float turn, float time, b2::u64 base) {
+            PictureValues p;
+            PictureValues::Bound bound;
+            PictureValues::Reads vertex{};
+            const auto camera = placed(turn, 11.8f, 1.7f, -39.1f);
+            Values v{};
+            v[0] = {0, time, 0, 0};
+            v[1] = {0, 0, 0.17f, 1};
+            for (b2::u32 r = 0; r < 4; ++r) std::copy_n(camera.begin() + r * 4, 4, v[r + 2].begin());
+            bound.bank[0][kCamera] = p.add_values(base, reinterpret_cast<const b2::u8*>(camera.data()), 64, false);
+            bound.bank[0][7] = p.add_values(base + 256, reinterpret_cast<const b2::u8*>(v.data()), sizeof(v), false);
+            vertex[kCamera] = {0xF, 0xF, 0xF, 0xF};
+            vertex[7] = {0x3F, 0x3F, 0x3F, 0x3F};
+            p.add_draw(5, 1, false, bound, vertex, {});
+            return p;
+        };
+        const PictureValues a = effect(degrees, 0.17f, 0), b = effect(degrees + 3, 0.171f, 65536);
+        PictureMotion m;
+        CHECK(m.match(a, b) && m.blocks().size() == 2);
+        std::vector<b2::u8> all(m.bytes());
+        m.write(0.5f, all.data());
+        std::array<float, 16> camera{};
+        Values v{};
+        for (const auto& block : m.blocks()) std::memcpy(block.place == 65536 ? camera.data() : v[0].data(), all.data() + block.offset, block.size);
+        CHECK(v[0][1] == 0.171f);
+        for (b2::u32 r = 0; r < 4; ++r) CHECK(std::equal(v[r + 2].begin(), v[r + 2].end(), camera.begin() + r * 4));
+    }
+
+    // A light that turns by itself has nothing between, like all that is not a matrix
+    Values lamp{};
+    const auto one = [&](const Row& way, float degrees, b2::u64 base) {
+        PictureValues p;
+        PictureValues::Bound bound;
+        PictureValues::Reads vertex{};
+        const auto camera = placed(degrees, 1, 2, 3);
+        lamp[0] = way;
+        bound.bank[0][kCamera] = p.add_values(base, reinterpret_cast<const b2::u8*>(camera.data()), 64, false);
+        bound.bank[0][kLight] = p.add_values(base + 256, reinterpret_cast<const b2::u8*>(lamp.data()), sizeof(lamp), false);
+        vertex[kCamera] = {0xF, 0xF, 0xF, 0xF};
+        vertex[kLight] = {1, 1, 1, 1};
+        p.add_draw(4, 1, false, bound, vertex, {});
+        return p;
+    };
+    PictureMotion m;
+    CHECK(m.match(one({1, 0, 0, 1}, 10, 0), one({0, 1, 0, 1}, 13, 65536)) && m.blocks().size() == 1 && m.blocks()[0].place == 65536);
+}
+
 void test_picture_motion_of_lists() {
     using b2::gfx::PictureMotion;
     using b2::gfx::PictureValues;
@@ -2133,6 +2268,7 @@ int main(int argc, char** argv) {
         test_gpu_caps();
         test_picture_scale();
         test_picture_motion();
+        test_picture_motion_of_light();
         test_picture_motion_of_lists();
         test_place_in_window();
         test_sync_wait_delivers_counters();
