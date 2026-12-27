@@ -49,6 +49,7 @@ struct Settings {
     u32 shadow_scale = 1;  // Times the original
     u32 shadow_distance = 1;
     bool clean_shadows = false;  // Without the patches of shadow that some surfaces make on themselves
+    bool steady_shadows = false;  // Objects keep their shadow wherever the camera is
     u32 object_distance = kObjectDistances[0];
     u32 anisotropy = kAnisotropies[0];
     bool sharper_textures = false;

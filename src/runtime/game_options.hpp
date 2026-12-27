@@ -13,6 +13,7 @@ struct GameOptions {
     float wider = 1.0f;  // Than 16:9. The graphics set it when they choose the size of the picture.
     float object_distance = 1.0f, shadow_distance = 1.0f;  // Times the original
     float shadow_resolution = 1.0f;  // Times the original. The graphics set it too.
+    bool steady_shadows = false;  // They do not depend on the area where the camera is
 };
 extern GameOptions g_game_options;
 
@@ -38,6 +39,9 @@ inline float object_reach(float original) { return original * g_game_options.obj
 inline float small_shadow_reach(float original) { return original * g_game_options.shadow_distance; }
 // `shadows` is where the game keeps those of a place. They have two zones, one after the other, each with half of the picture.
 float shadow_reach(u64 shadows, int zone);  // Metres from the camera to the end of a zone
+// Some places have areas, invisible boxes. The game takes the shadow of the objects of an area when the camera is not in it, and the
+// camera also leaves it through the top, when it looks down. `original`: 1 if there is a shadow.
+inline u32 shadow_from_outside(u32 original) { return g_game_options.steady_shadows ? 1u : original; }
 float sun_place(u64 shadows, float original);  // Far enough to have behind it nothing that makes a shadow
 // What the game has just written for its shaders at `values`, one for each zone, as parts of a picture that now covers more
 void shadow_edges(u64 shadows, u64 values);  // How wide the soft edge is

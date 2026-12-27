@@ -191,7 +191,7 @@ void test_settings_text() {
     Settings s = parse_settings("\xEF\xBB\xBF[game]\r\nmain = C:\\Jogos\\Ação; #1 = (En,Ja)\\main\r\nlanguage=ZH-hant\r\n"
                                 "[Video]\n  Mode =  Fullscreen \nresolution = 2560 x 1440\n"
                                 "internal_resolution = 3840x2160\nshadow_resolution = 4X\nanisotropic_filtering = 16x\ncutscene_fps = 60\nfield_of_view = 65\naspect_ratio = Screen\n"
-                                "shadow_distance = 3x\nshadow_patches = Fixed\nobject_distance = Max\ntexture_quality = Enhanced\nhud_quality = Enhanced\nframe_rate = Unlimited\n"
+                                "shadow_distance = 3x\nshadow_patches = Fixed\nshadow_culling = Off\nobject_distance = Max\ntexture_quality = Enhanced\nhud_quality = Enhanced\nframe_rate = Unlimited\n"
                                 "monitor = 2\nvsync = no\ntexture_decoding = GPU\n[audio]\n; volume = 5\nvolume = 35\nmute = on\noutput = Stereo\n"
                                 "[mouse]\nsensitivity = 2.5\ninvert_y = TRUE\n[launcher]\nambience = off\nmenu_sounds = off\nborders = off\n"
                                 "[log]\nfile = off\nperformance = off\ngame_calls = off", problems);
@@ -201,7 +201,7 @@ void test_settings_text() {
     CHECK(s.window_mode == WindowMode::Fullscreen && s.monitor == 2 && !s.vsync && s.gpu_texture_decoding);
     CHECK(s.resolution_width == 2560 && s.resolution_height == 1440);
     CHECK(s.internal_height == 2160 && s.shadow_scale == 4 && s.anisotropy == 16 && s.cutscenes_60fps && s.field_of_view == 65);
-    CHECK(s.shadow_distance == 3 && s.clean_shadows && s.object_distance == 1000 && s.sharper_textures && s.hud_quality == HudQuality::Enhanced && s.frame_rate == 0);
+    CHECK(s.shadow_distance == 3 && s.clean_shadows && s.steady_shadows && s.object_distance == 1000 && s.sharper_textures && s.hud_quality == HudQuality::Enhanced && s.frame_rate == 0);
     CHECK(kAspectRatios[s.aspect_ratio].name == "screen" && kAspectRatios[s.aspect_ratio].width == 0);
     CHECK(s.volume == 35 && s.mute && s.mouse_sensitivity == 2.5f && s.invert_mouse_y);
     CHECK(kSoundOutputs[s.sound_output].channels == 2 && kSoundOutputs[Settings{}.sound_output].channels == 6);
@@ -246,6 +246,12 @@ void test_settings_text() {
     CHECK(parse_settings("[video]\ntexture_quality = Original", problems) == Settings{});
     CHECK(parse_settings("[video]\ntexture_quality = enhanced", problems).sharper_textures && problems.empty());
     for (const char* quality : {"on", "smooth", ""}) CHECK(parse_settings(std::string("[video]\ntexture_quality = ") + quality, problems) == Settings{});
+    CHECK(problems.size() == 3);
+
+    problems.clear();
+    CHECK(parse_settings("[video]\nshadow_culling = Original", problems) == Settings{});
+    CHECK(parse_settings("[video]\nshadow_culling = off", problems).steady_shadows && problems.empty());
+    for (const char* wrong : {"on", "fixed", ""}) CHECK(parse_settings(std::string("[video]\nshadow_culling = ") + wrong, problems) == Settings{});
     CHECK(problems.size() == 3);
 
     problems.clear();
@@ -394,7 +400,7 @@ void test_options() {
     const std::vector<ScreenSize> modes = {{640, 480}, {1920, 1080}, {1280, 1024}, {1920, 1080}, {3840, 2160}, {1366, 768}};
     const auto list = [&](const Settings& s) { return list_options(s, 2, {2560, 1440}, modes); };
     const std::vector<Option> options = list(Settings{});
-    CHECK(options.size() == 29);
+    CHECK(options.size() == 30);
     for (std::size_t i = 0; i < options.size(); ++i) {
         CHECK(options[i].choices.size() >= 2);
         for (std::size_t c = 0; c < options[i].choices.size(); ++c) {
@@ -407,21 +413,22 @@ void test_options() {
             CHECK(after.choices.size() == options[i].choices.size());
         }
     }
-    for (const int i : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}) CHECK(options[i].current == 0 && options[i].choices[0].value == "original");  // What the game has on the console
+    for (const int i : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}) CHECK(options[i].current == 0 && options[i].choices[0].value == "original");  // What the game has on the console
     CHECK(options[2].choices.size() == 4 && options[2].choices[1].value == "21:9" && options[2].choices.back().value == "screen");
     CHECK(options[3].choices.size() == 8 && options[3].choices.back().value == "7680x4320");
     CHECK(options[4].choices[0].label == "Original (1024)" && options[4].choices.back().label == "8x (8192)");
     CHECK(options[5].choices.size() == 4 && options[5].choices.back().value == "4x");
     CHECK(options[6].key == "shadow_patches" && options[6].choices.size() == 2 && options[6].choices.back().value == "fixed");
-    CHECK(options[7].choices.size() == 5 && options[7].choices[1].value == "2x" && options[7].choices.back().value == "max");
-    CHECK(options[8].choices.size() == 5 && options[8].choices.back().value == "16x");
-    CHECK(options[9].key == "texture_quality" && options[9].choices.size() == 2 && options[9].choices.back().value == "enhanced");
-    CHECK(options[10].key == "hud_quality" && options[10].choices.size() == 3 && options[10].choices.back().value == "enhanced");
-    CHECK(options[11].choices.size() == 8 && options[11].choices[2].value == "120" && options[11].choices.back().value == "unlimited");
-    CHECK(options[12].choices.size() == 2 && options[12].choices.back().value == "60");
-    CHECK(options[13].choices.size() == 5 && options[13].choices[0].label == "Original (50°)" && options[13].choices.back().value == "70");
-    CHECK(options[16].key == "texture_decoding" && options[16].choices.size() == 2 && options[16].choices[options[16].current].value == "cpu");
-    CHECK(options[20].key == "output" && options[20].current == 0 && options[20].choices.size() == 7 && options[20].choices[0].label == "Original (5.1)");
+    CHECK(options[7].key == "shadow_culling" && options[7].choices.size() == 2 && options[7].choices.back().value == "off");
+    CHECK(options[8].choices.size() == 5 && options[8].choices[1].value == "2x" && options[8].choices.back().value == "max");
+    CHECK(options[9].choices.size() == 5 && options[9].choices.back().value == "16x");
+    CHECK(options[10].key == "texture_quality" && options[10].choices.size() == 2 && options[10].choices.back().value == "enhanced");
+    CHECK(options[11].key == "hud_quality" && options[11].choices.size() == 3 && options[11].choices.back().value == "enhanced");
+    CHECK(options[12].choices.size() == 8 && options[12].choices[2].value == "120" && options[12].choices.back().value == "unlimited");
+    CHECK(options[13].choices.size() == 2 && options[13].choices.back().value == "60");
+    CHECK(options[14].choices.size() == 5 && options[14].choices[0].label == "Original (50°)" && options[14].choices.back().value == "70");
+    CHECK(options[17].key == "texture_decoding" && options[17].choices.size() == 2 && options[17].choices[options[17].current].value == "cpu");
+    CHECK(options[21].key == "output" && options[21].current == 0 && options[21].choices.size() == 7 && options[21].choices[0].label == "Original (5.1)");
 
     // Values written by hand stay selected
     Settings odd;
@@ -432,18 +439,18 @@ void test_options() {
     odd.mouse_sensitivity = 1.1f;
     const std::vector<Option> custom = list(odd);
     CHECK(custom[1].choices[custom[1].current].value == "1500x850");
-    CHECK(custom[14].choices[custom[14].current].value == "3");
-    CHECK(custom[18].choices[custom[18].current].value == "37");
-    CHECK(custom[21].choices[custom[21].current].value == "1.1");
-    CHECK(custom[18].choices[custom[18].current - 1].value == "35");
+    CHECK(custom[15].choices[custom[15].current].value == "3");
+    CHECK(custom[19].choices[custom[19].current].value == "37");
+    CHECK(custom[22].choices[custom[22].current].value == "1.1");
+    CHECK(custom[19].choices[custom[19].current - 1].value == "35");
 
     // Without a log there is nothing to choose for its parts, but what was chosen is not forgotten
     Settings no_log;
     no_log.log = no_log.log_performance = false;
     const std::vector<Option> parts = list(no_log);
-    CHECK(parts[26].key == "file" && parts[26].choices.size() == 2 && parts[26].choices[parts[26].current].value == "off");
-    CHECK(parts[27].choices.size() == 1 && parts[27].choices[0].value == "off" && parts[27].choices[0].label == "Off");
-    CHECK(parts[28].choices.size() == 1 && parts[28].choices[0].value == "on" && parts[28].choices[0].label == "Off");
+    CHECK(parts[27].key == "file" && parts[27].choices.size() == 2 && parts[27].choices[parts[27].current].value == "off");
+    CHECK(parts[28].choices.size() == 1 && parts[28].choices[0].value == "off" && parts[28].choices[0].label == "Off");
+    CHECK(parts[29].choices.size() == 1 && parts[29].choices[0].value == "on" && parts[29].choices[0].label == "Off");
 }
 
 // One resolution: of the window, or of the monitor in fullscreen mode

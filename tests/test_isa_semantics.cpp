@@ -355,6 +355,9 @@ void test_game_patches() {
     expect(lift_one(0xbd400901u, 0x96458c).find("small_shadow_reach") != std::string::npos &&
            lift_one(0xbd401661u, 0x9873b4).find("sun_place(ctx.x[19]") != std::string::npos &&
            lift_one(0xbd4016c1u, 0x988540).find("sun_place(ctx.x[22]") != std::string::npos, "What depends on the end of the shadows too");
+    const std::string outside = lift_one(0x1a9f17e0u, 0xb51474);  // CSET w0, eq
+    expect(outside.find("cond_eval") < outside.find("shadow_from_outside(u32(ctx.x[0]))") && outside.find("shadow_from_outside") != std::string::npos,
+           "Whether an object has a shadow is changed after the game decides it");
     for (const auto& [pc, insn] : {std::pair(0x985ac8u, 0xb9001c08u), {0x985afcu, 0x2d028400u}, {0x986518u, 0xb9001c08u}, {0x98654cu, 0x2d028400u}, {0x988f50u, 0xb9001e8au}}) {
         const std::string edges = lift_one(insn, pc);
         expect(edges.rfind("mem_write") < edges.find("shadow_edges") && edges.find("shadow_edges") != std::string::npos, "The soft edge is changed after it is written");
@@ -457,6 +460,10 @@ void test_distances() {
     expect(close(changed(shadow_margins), 74.0f / 328, 2 * 116.0f / 524), "And the shadows start as near to what makes them");
     g_game_options.shadow_resolution = 8.0f;
     expect(shadow_reach(0x1000, 0) == 40, "The first zone never grows more than the second one");
+    expect(shadow_from_outside(0) == 0 && shadow_from_outside(1) == 1, "Original: no shadow when the camera is out of the area of the object");
+    g_game_options.steady_shadows = true;
+    expect(shadow_from_outside(0) == 1 && shadow_from_outside(1) == 1, "Off: always a shadow");
+    g_game_options.steady_shadows = false;
     place(4, 35, 60);
     expect(shadow_reach(0x1000, 1) == 60 && shadow_reach(0x1000, 0) < 7 && sun_place(0x1000, -150) == -175, "Not past the next zone");
     place(4, 35, 0);

@@ -141,6 +141,12 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         s.clean_shadows = fixed;
         return true;
     }
+    if (is("video", "shadow_culling")) {
+        const bool off = same_text(value, "off");
+        if (!off && !same_text(value, "original")) return false;
+        s.steady_shadows = off;
+        return true;
+    }
     if (is("video", "object_distance")) {
         u32 times = *std::rbegin(kObjectDistances);
         if (!same_text(value, "max") && !parse_times(value, times)) return false;
@@ -300,6 +306,10 @@ shadow_distance = original
 ; Dark patches that blink on some roofs, sails and boats while the camera moves, because the game takes the surface itself
 ; for something in front of the sun: original or fixed. If something looks wrong, go back to original.
 shadow_patches = original
+; The game takes the shadows of all the objects of an area when the camera leaves it, which it can do just by going up:
+; original or off. off keeps them all, wherever the camera is. It can need a little more of the computer. If something
+; looks wrong, go back to original.
+shadow_culling = original
 ; How far objects and buildings keep their detail and small ones are still drawn: original, 2x, 4x, 8x or max.
 ; If something looks wrong, go back to original.
 object_distance = original

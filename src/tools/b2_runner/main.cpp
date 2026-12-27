@@ -125,6 +125,7 @@ static void apply_settings(const b2::platform::Settings& s) {
     b2::rt::g_game_options.field_of_view = static_cast<float>(s.field_of_view);
     b2::rt::g_game_options.object_distance = static_cast<float>(s.object_distance);
     b2::rt::g_game_options.shadow_distance = static_cast<float>(s.shadow_distance);
+    b2::rt::g_game_options.steady_shadows = s.steady_shadows;
     gfx.log_performance = s.log && s.log_performance;
     b2::hle::g_trace_hle = s.log && s.log_game_calls;
     auto& audio = b2::platform::audio_config();

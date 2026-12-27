@@ -54,6 +54,12 @@ nas superfícies quase paralelas à luz do sol, e elas fazem sombra em si própr
 com a inclinação da própria superfície (`ensure_own_shadow` em `src/gfx/maxwell_shader.cpp`). As sombras que umas coisas fazem nas
 outras ficam como estavam, porque a imagem das sombras não muda.
 
+Shadow Culling trata das sombras dos objetos que desaparecem todas ao mesmo tempo conforme a posição da câmara. Alguns lugares,
+como a praça de Noatun, têm áreas, que são caixas invisíveis, e o jogo tira a sombra aos objetos de uma área quando a câmara não está
+nela. A câmara também sai pelo topo da caixa, por exemplo quando olha para baixo com a personagem em cima de alguma coisa, e então
+desaparecem sombras que estão à vista. Com Off, todos os objetos ficam com a sua (`shadow_from_outside`, em
+`src/runtime/game_options.hpp`). O jogo tem mais que desenhar quando a câmara está fora da área.
+
 HUD Quality trata da barra de vida, dos ícones, dos menus e das letras, que o jogo tem desenhados para 1280x720. Smooth tira os
 quadrados aos que o jogo mostra sem suavizar. Enhanced também amplia essas imagens e volta a desenhar-lhes os contornos, na placa
 gráfica, quando cada uma aparece pela primeira vez (`src/gfx/larger_pictures.cpp` e `src/gfx/shaders/larger_picture.comp`); só

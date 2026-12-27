@@ -96,6 +96,9 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     add("video", "shadow_patches", "Shadow Patches", s.clean_shadows ? "No dark patches that blink on roofs and boats. If it looks wrong, go back to Original."
                                                                           : "Some roofs and boats have dark patches that blink while the camera moves, as in the game.",
         {{"original", "Original"}, {"fixed", "Fixed"}}, s.clean_shadows ? "fixed" : "original");
+    add("video", "shadow_culling", "Shadow Culling", s.steady_shadows ? "Objects keep their shadow wherever the camera is. If it looks wrong, go back to Original."
+                                                                           : "The shadows of a whole area disappear when the camera leaves it, also by going up.",
+        {{"original", "Original"}, {"off", "Off"}}, s.steady_shadows ? "off" : "original");
     const auto as_distance = [&](u32 v) { return v == *std::rbegin(kObjectDistances) ? std::string("max") : as_times(v); };
     std::vector<Choice> distances;
     for (const u32 v : kObjectDistances) distances.push_back({as_distance(v), v == 1 ? "Original" : as_distance(v)});
