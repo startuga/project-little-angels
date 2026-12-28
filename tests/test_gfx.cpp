@@ -99,6 +99,15 @@ void test_tegra_swizzle_roundtrip() {
         b2::gfx::deswizzle_block_linear(swizzled.data(), swizzled.size(), unswizzled.data(),
                                         m0.blocks_x, m0.blocks_y, 1, 16, m0.gob_height, m0.gob_depth);
         CHECK(unswizzled == linear);
+
+        // Without the end of the source, what is missing is zero and the rest stays
+        b2::gfx::deswizzle_block_linear(swizzled.data(), swizzled.size() / 2 + 40, unswizzled.data(), m0.blocks_x, m0.blocks_y, 1, 16, m0.gob_height, m0.gob_depth);
+        std::size_t kept = 0, missing = 0;
+        for (std::size_t i = 0; i < linear.size(); i += 16) {
+            kept += std::memcmp(&unswizzled[i], &linear[i], 16) == 0;
+            missing += std::all_of(&unswizzled[i], &unswizzled[i] + 16, [](b2::u8 v) { return v == 0; });
+        }
+        CHECK(kept + missing == linear.size() / 16 && kept > missing && missing > linear.size() / 16 / 4);
     }
 
     // 3. 3D texture R8 (32x16x8, gob_depth=4)
@@ -404,19 +413,47 @@ b2::u8* new_buffer(b2::gfx::VkContext& vk, VkDeviceSize size, VkBufferUsageFlags
 // The graphics card must give the same pixels as the CPU, for every size of block. Random blocks have all kinds of contents.
 void test_texture_decoder(b2::gfx::VkContext& vk) {
     using b2::gfx::TextureDecoder;
-    constexpr b2::u32 kSizes[][2] = {{4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {8, 5}, {8, 6}, {8, 8}, {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12}};
-    constexpr b2::u32 kAcross = 130, kDown = 90, kFirstRows = 37;
+    using b2::gfx::vk_init;
+    using b2::u32;
+    constexpr u32 kSizes[][2] = {{4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {8, 5}, {8, 6}, {8, 8}, {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12}};
+    constexpr u32 kAcross = 90, kDown = 70;
     constexpr VkDeviceSize kSlice = 1u << 20;
     VkBuffer blocks = VK_NULL_HANDLE, down = VK_NULL_HANDLE;
     VkDeviceMemory blocks_memory = VK_NULL_HANDLE, down_memory = VK_NULL_HANDLE;
     b2::u8* const written = new_buffer(vk, 2 * kSlice, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, blocks, blocks_memory);
-    const b2::u8* const read = new_buffer(vk, VkDeviceSize{12 * 12 * 4} * kAcross * kDown, VK_BUFFER_USAGE_TRANSFER_DST_BIT, down, down_memory);
+    const b2::u8* const read = new_buffer(vk, VkDeviceSize{12 * 12 * 4} * kAcross * kDown * 3, VK_BUFFER_USAGE_TRANSFER_DST_BIT, down, down_memory);
     TextureDecoder decoder;
     CHECK(!decoder.ready() && decoder.start(vk, blocks, kSlice) && decoder.ready());
+    if (!decoder.ready()) return;
+    b2::gfx::ImageMemory memory;
 
     b2::u64 seed = 1;
+    u32 command_buffer = 0;
     for (const auto& [block_w, block_h] : kSizes) {
-        std::vector<b2::u8> source(kAcross * kDown * 16);
+        // All the levels, down to one pixel, for one layer or for two. Not all pixels of the last blocks are used.
+        TextureDecoder::Texture t;
+        t.width = kAcross * block_w - 3;
+        t.height = kDown * block_h - 2;
+        t.levels = static_cast<u32>(std::bit_width(std::max(t.width, t.height)));
+        t.layers = 1 + block_w % 2;
+        t.block_w = block_w;
+        t.block_h = block_h;
+        t.blocks = (block_w + block_h) % 2 == 0 ? 4096 : kSlice;
+        struct Level {
+            u32 width, height, index, layer;
+            std::size_t first_block, first_byte;
+        };
+        std::vector<Level> levels;
+        std::size_t num_blocks = 0, size = 0;
+        for (u32 layer = 0; layer < t.layers; ++layer) {
+            for (u32 i = 0; i < t.levels; ++i) {
+                const u32 w = std::max(t.width >> i, 1u), h = std::max(t.height >> i, 1u);
+                levels.push_back({w, h, i, layer, num_blocks, size});
+                num_blocks += std::size_t{(w + block_w - 1) / block_w} * ((h + block_h - 1) / block_h);
+                size += std::size_t{w} * h * 4;
+            }
+        }
+        std::vector<b2::u8> source(num_blocks * 16);
         for (std::size_t i = 0; i < source.size(); i += 16) {
             std::array<b2::u8, 12 * 12 * 4> pixels;
             const auto is_wrong = [&] { return pixels[0] == 255 && pixels[1] == 0 && pixels[2] == 255 && pixels[3] == 255; };
@@ -427,50 +464,57 @@ void test_texture_decoder(b2::gfx::VkContext& vk) {
                 b2::gfx::decode_astc_block_2d(&source[i], block_w, block_h, pixels.data());
             } while (--tries > 0 && is_wrong());
         }
-        const VkDeviceSize at = (block_w + block_h) % 2 == 0 ? 4096 : kSlice;
-        std::memcpy(written + at, source.data(), source.size());
+        std::memcpy(written + t.blocks, source.data(), source.size());
 
-        // In two parts. Not all pixels of the last blocks are used.
-        const b2::u32 width = kAcross * block_w - 3, height = kDown * block_h - 2, first_height = kFirstRows * block_h;
+        auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = block_h % 2 == 0 ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        ici.extent = {t.width, t.height, 1};
+        ici.mipLevels = t.levels;
+        ici.arrayLayers = t.layers;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        auto formats = vk_init<VkImageFormatListCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO);
+        TextureDecoder::allow(ici, formats);
+        CHECK(vkCreateImage(vk.device(), &ici, nullptr, &t.image) == VK_SUCCESS);
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(vk.device(), t.image, &req);
+        const auto place = memory.allocate(vk, req, true);
+        vkBindImageMemory(vk.device(), t.image, place.memory, place.offset);
+
         VkCommandBuffer cmd = vk.begin_immediate();
-        const auto first = decoder.decode(cmd, {at, width, first_height, block_w, block_h});
-        const auto second = decoder.decode(cmd, {at + kFirstRows * kAcross * 16, width, height - first_height, block_w, block_h});
-        CHECK(first && second);
-        if (!first || !second) break;
-        decoder.ready_to_copy(cmd);
-        const VkDeviceSize split = VkDeviceSize{width} * first_height * 4, size = VkDeviceSize{width} * height * 4;
-        const VkBufferCopy copies[] = {{*first, 0, split}, {*second, split, size - split}};
-        vkCmdCopyBuffer(cmd, decoder.pixels(), down, 2, copies);
+        decoder.begin(command_buffer++ % TextureDecoder::kCommandBuffers);
+        b2::gfx::transition_raw(cmd, t.image, VK_IMAGE_ASPECT_COLOR_BIT, t.levels, t.layers, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        CHECK(decoder.decode(cmd, t));
+        b2::gfx::transition_raw(cmd, t.image, VK_IMAGE_ASPECT_COLOR_BIT, t.levels, t.layers, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        std::vector<VkBufferImageCopy> copies;
+        for (const Level& l : levels) copies.push_back({l.first_byte, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, l.index, l.layer, 1}, {0, 0, 0}, {l.width, l.height, 1}});
+        vkCmdCopyImageToBuffer(cmd, t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, down, static_cast<u32>(copies.size()), copies.data());
         vk.end_immediate(cmd);
 
         std::vector<b2::u8> want(size);
-        b2::gfx::decode_astc_image_2d(source.data(), source.size(), width, height, block_w, block_h, want.data());
-        b2::u32 wrong = 0, errors = 0;
-        for (VkDeviceSize i = 0; i < size; i += 4) {
+        for (const Level& l : levels) {
+            b2::gfx::decode_astc_image_2d(&source[l.first_block * 16], source.size() - l.first_block * 16, l.width, l.height, block_w, block_h, &want[l.first_byte]);
+        }
+        u32 wrong = 0, errors = 0;
+        for (std::size_t i = 0; i < size; i += 4) {
             wrong += std::memcmp(&want[i], read + i, 4) != 0;
             errors += want[i] == 255 && want[i + 1] == 0 && want[i + 2] == 255 && want[i + 3] == 255;
         }
         if (wrong) std::fprintf(stderr, "%ux%u: %u pixels differ\n", block_w, block_h, wrong);
         CHECK(wrong == 0);
-        CHECK(errors > 0 && errors < width * height / 4);
+        CHECK(errors > 0 && errors < size / 4 / 4);
+        decoder.forget_images();
+        vkDestroyImage(vk.device(), t.image, nullptr);
+        memory.release(vk.device(), place);
     }
-
-    // When it is full there is room again after the copies
-    CHECK(TextureDecoder::rows_at_once(4096, 8) == 256 && TextureDecoder::rows_at_once(16384, 12) >= 1);
-    VkCommandBuffer cmd = vk.begin_immediate();
-    const TextureDecoder::Part half{0, 512, 512 * 8, 8, 8};
-    b2::u32 parts = 0;
-    while (parts < 100 && decoder.decode(cmd, half)) ++parts;
-    CHECK(parts == 4);
-    decoder.ready_to_copy(cmd);
-    CHECK(decoder.decode(cmd, half) == VkDeviceSize{0});
-    vk.end_immediate(cmd);
 
     decoder.stop();
     CHECK(!decoder.ready());
-    for (const auto& [buffer, memory] : {std::pair{blocks, blocks_memory}, std::pair{down, down_memory}}) {
+    memory.shutdown(vk.device());
+    for (const auto& [buffer, bytes] : {std::pair{blocks, blocks_memory}, std::pair{down, down_memory}}) {
         vkDestroyBuffer(vk.device(), buffer, nullptr);
-        vkFreeMemory(vk.device(), memory, nullptr);
+        vkFreeMemory(vk.device(), bytes, nullptr);
     }
 }
 

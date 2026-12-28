@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 
 namespace b2::gfx {
 
@@ -153,8 +154,16 @@ void deswizzle_block_linear_rows(
 
         u8* dst_row = dst_linear + static_cast<std::size_t>(y - first_row) * row_bytes;
 
-        // Process in 16-byte chunks where possible (intra-GOB offset is contiguous for 16 bytes!).
+        // The bytes of a GOB come 16 at a time. Most of a row are whole GOBs, and for those the places inside are the same.
+        const std::size_t first_gob = row_block_base * gobs_per_block + gob_yz_in_blk;
+        u32 inside[kGobWidthBytes / 16u];
+        for (u32 i = 0; i < std::size(inside); ++i) inside[i] = intra_gob_offset(i * 16u, y_in_gob);
         u32 x_byte = 0;
+        for (; x_byte + kGobWidthBytes <= row_bytes; x_byte += kGobWidthBytes) {
+            const std::size_t gob = (first_gob + static_cast<std::size_t>(x_byte / kGobWidthBytes) * gobs_per_block) * kGobBytes;
+            if (gob + kGobBytes > src_size) break;
+            for (u32 i = 0; i < std::size(inside); ++i) std::memcpy(dst_row + x_byte + i * 16u, src_swizzled + gob + inside[i], 16);
+        }
         while (x_byte < row_bytes) {
             const u32 gob_x = x_byte >> 6;
             const u32 x_in_gob = x_byte & 63u;

@@ -32,6 +32,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ranges>
 #include <thread>
 #include <type_traits>
@@ -366,11 +367,12 @@ struct BackingKey {
     u64 pool_offset = 0;
     u32 width = 0, height = 0, depth = 0, levels = 0, array_layers = 0, target = 0;
     VkFormat vk_format = VK_FORMAT_UNDEFINED;
+    bool astc = false;  // The images for those are made in another way
     bool operator==(const BackingKey& o) const {
         return pool_va == o.pool_va && pool_offset == o.pool_offset &&
                width == o.width && height == o.height && depth == o.depth &&
                levels == o.levels && array_layers == o.array_layers &&
-               target == o.target && vk_format == o.vk_format;
+               target == o.target && vk_format == o.vk_format && astc == o.astc;
     }
 };
 
@@ -413,6 +415,7 @@ struct NvnTexture {
     VkFormat vk_format = VK_FORMAT_R8G8B8A8_UNORM;
     bool unpack_rgba4 = false;
     bool decode_astc = false;
+    bool decode_on_card = false;  // By `texture_decoder`, which then writes to the image
     bool is_depth = false;
     bool is_stencil = false;
     bool cube_compatible = false;
@@ -647,7 +650,7 @@ struct NvnVulkanEngine {
     VkSampler dummy_sampler = VK_NULL_HANDLE;
 
     // Per-frame dynamic ring buffer (one 128 MiB slice for each frame in flight + 64 KiB guard)
-    static constexpr u32 kMaxFramesInFlight = 3u;
+    static constexpr u32 kMaxFramesInFlight = TextureDecoder::kCommandBuffers;
     u32 frames_in_flight = 2u;  // 3 with `presenter`, which works on the last one until the next one is there
     static constexpr u64 kRingSliceSize = 128ULL * 1024ULL * 1024ULL;
     static constexpr u64 kRingTailGuard = 65536ULL;
@@ -897,12 +900,8 @@ struct NvnVulkanEngine {
     std::unordered_map<BackingKey, std::weak_ptr<VkImageBacking>, BackingKeyHash> backing_cache;
     std::unordered_map<u64, std::vector<u64>> pool_textures;  // pool_va -> list of tex_va in that pool
     std::vector<TextureRows> pending_rows;
-    struct DecodedPart {
-        NvnTexture* texture;
-        VkBufferImageCopy region;
-    };
-    std::vector<DecodedPart> decoded_parts;  // Of `texture_decoder`, not copied to their images yet
-    u64 decoded_bytes = 0;                   // In this submission
+    std::vector<std::pair<NvnTexture*, u64>> blocks_to_decode;  // For `texture_decoder`, and where they will be in the ring buffer
+    u64 decoded_bytes = 0;                                      // In this submission
     std::vector<u64> dirty_tex_queue;                         // tex_va pending CPU deswizzle/upload
     std::unordered_map<u64, NvnSamplerBuilder> smp_builders;
     std::unordered_map<u64, NvnSampler> samplers;
@@ -1445,31 +1444,20 @@ struct NvnVulkanEngine {
     }
 
     void transition_tex(VkCommandBuffer cmd, NvnTexture& t, VkImageLayout new_l, bool force_barrier = false) {
-        if (!t.backing || t.backing->image == VK_NULL_HANDLE) return;
+        if (const auto b = barrier_of(t, new_l, force_barrier)) image_barriers(cmd, {&*b, 1});
+    }
+
+    // For the caller to write down. Nothing if none is needed.
+    std::optional<VkImageMemoryBarrier2> barrier_of(NvnTexture& t, VkImageLayout new_l, bool force_barrier = false) {
+        if (!t.backing || t.backing->image == VK_NULL_HANDLE) return std::nullopt;
         const VkImageLayout old_l = t.backing->layout;
-        if (old_l == new_l && !force_barrier) return;
+        if (old_l == new_l && !force_barrier) return std::nullopt;
         if (presenter && t.backing->used_in != picture_serial) {
             t.backing->used_in = picture_serial;
             layouts_before.push_back({t.backing.get(), {t.backing->image, tex_aspect(t), t.levels, t.array_layers, old_l, old_l}});
         }
-        if (old_l == new_l) {
-            auto b = vk_init<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
-            b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-            b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
-            b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-            b.dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
-            b.oldLayout = old_l;
-            b.newLayout = new_l;
-            b.image = t.backing->image;
-            b.subresourceRange = {tex_aspect(t), 0, t.levels, 0, t.array_layers};
-            auto dep = vk_init<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
-            dep.imageMemoryBarrierCount = 1;
-            dep.pImageMemoryBarriers = &b;
-            vkCmdPipelineBarrier2(cmd, &dep);
-            return;
-        }
-        transition_raw(cmd, t.backing->image, tex_aspect(t), t.levels, t.array_layers, old_l, new_l);
         t.backing->layout = new_l;
+        return image_barrier(t.backing->image, tex_aspect(t), t.levels, t.array_layers, old_l, new_l);
     }
 
     // The last pictures stay open to be drawn again until the next ones are there. This draws them for the last time. Needed
@@ -1673,6 +1661,7 @@ struct NvnVulkanEngine {
     // The graphics card must be idle
     void destroy_texture_vk(NvnTexture& t) {
         VkDevice dev = vk.device();
+        if (t.decode_on_card) texture_decoder.forget_images();
         larger_pictures.forget(t.tex_va);
         button_pictures.forget(t.tex_va);
         rt::forget_button_picture(t.tex_va);
@@ -1761,6 +1750,7 @@ struct NvnVulkanEngine {
         t.is_stencil = fi.is_stencil;
         t.unpack_rgba4 = false;
         t.decode_astc = false;
+        t.decode_on_card = false;
 
         if (t.vk_format == VK_FORMAT_D24_UNORM_S8_UINT || t.vk_format == VK_FORMAT_X8_D24_UNORM_PACK32) {  // AMD has no 24-bit depth
             if (!vk.image_format_has(t.vk_format, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
@@ -1774,6 +1764,7 @@ struct NvnVulkanEngine {
         if (t.nvn_format >= 121u && t.nvn_format <= 148u) {  // ASTC. Few PC graphics cards read it, so none is asked to.
             t.vk_format = fi.is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
             t.decode_astc = true;
+            t.decode_on_card = texture_decoder.ready() && t.target != 2 && t.levels <= TextureDecoder::kMostLevels;  // Not the 3D ones
         }
         if (t.vk_format == VK_FORMAT_UNDEFINED) t.vk_format = VK_FORMAT_R8G8B8A8_UNORM;
         // Safety guard: never pass an unsupported VkFormat to vkCreateImage on desktop GPUs
@@ -1812,7 +1803,7 @@ struct NvnVulkanEngine {
         }
 
         // Reuse existing VkImageBacking if another live non-packaged NVNtexture aliases this exact VRAM region & format!
-        BackingKey bkey{t.pool_va, t.pool_offset, t.width, t.height, img_depth, t.levels, t.array_layers, t.target, t.vk_format};
+        BackingKey bkey{t.pool_va, t.pool_offset, t.width, t.height, img_depth, t.levels, t.array_layers, t.target, t.vk_format, t.decode_astc};
         if (t.pool_va != 0 && !t.has_packaged) {
             auto bit = backing_cache.find(bkey);
             if (bit != backing_cache.end()) {
@@ -1845,6 +1836,8 @@ struct NvnVulkanEngine {
             ici.tiling = VK_IMAGE_TILING_OPTIMAL;
             ici.usage = usage;
             ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            auto formats = vk_init<VkImageFormatListCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO);
+            if (t.decode_on_card) TextureDecoder::allow(ici, formats);
 
             // Only a block-linear texture from CPU memory is sure to be written whole before the game reads it.
             const bool filled_by_upload = t.dirty_cpu_upload && !is_linear_tex(t.flags, t.stride, t.has_packaged) &&
@@ -1891,7 +1884,7 @@ struct NvnVulkanEngine {
             ivci.viewType = def_vt;
             ivci.format = t.vk_format;
             ivci.subresourceRange = {tex_aspect(t), 0, t.levels, 0, t.array_layers};
-            vkCreateImageView(dev, &ivci, nullptr, &t.attach_view);
+            create_view(t, ivci, t.attach_view);
         }
 
         // Sampled view (Vulkan requires ONLY DEPTH or ONLY STENCIL aspect when sampling depth/stencil!)
@@ -1901,10 +1894,17 @@ struct NvnVulkanEngine {
             ivci.viewType = def_vt;
             ivci.format = t.vk_format;
             ivci.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, t.levels, 0, t.array_layers};
-            vkCreateImageView(dev, &ivci, nullptr, &t.sample_view);
+            create_view(t, ivci, t.sample_view);
         } else {
             t.sample_view = t.attach_view;
         }
+    }
+
+    VkResult create_view(const NvnTexture& t, VkImageViewCreateInfo info, VkImageView& view) {
+        auto usage = vk_init<VkImageViewUsageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO);
+        usage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;  // Only the decoder writes, with views of its own
+        if (t.decode_on_card) info.pNext = &usage;
+        return vkCreateImageView(vk.device(), &info, nullptr, &view);
     }
 
     VkImageView create_custom_view(NvnTexture& t, const PackedTextureView* view, bool for_sampling,
@@ -1970,7 +1970,7 @@ struct NvnVulkanEngine {
                                   : (t.array_layers - base_layer);
         ivci.subresourceRange = {aspect, base_mip, std::max(1u, mip_cnt), base_layer, std::max(1u, layer_cnt)};
         VkImageView iv = VK_NULL_HANDLE;
-        if (vkCreateImageView(vk.device(), &ivci, nullptr, &iv) == VK_SUCCESS) {
+        if (create_view(t, ivci, iv) == VK_SUCCESS) {
             t.extra_views[key] = {iv, ivci.viewType};
             if (out_view_type) *out_view_type = ivci.viewType;
             return iv;
@@ -1981,7 +1981,7 @@ struct NvnVulkanEngine {
 
     // Deswizzle (or linear-copy) all mip levels & array layers of an NVNtexture from CPU pool to VkImage!
     TexelConversion texel_conversion(const NvnTexture& t) const {
-        if (t.decode_astc) return texture_decoder.ready() ? TexelConversion::None : TexelConversion::AstcToRgba8;
+        if (t.decode_astc) return t.decode_on_card ? TexelConversion::None : TexelConversion::AstcToRgba8;
         return t.unpack_rgba4 ? TexelConversion::Rgba4ToRgba8 : TexelConversion::None;
     }
 
@@ -2007,47 +2007,31 @@ struct NvnVulkanEngine {
         return layer_size * t.array_layers;
     }
 
-    // Decodes the blocks that will be at `blocks` in the ring buffer. The image gets the pixels in copy_decoded.
-    void decode_level(VkCommandBuffer cmd, NvnTexture& t, const TextureRows& level, u64 blocks, const VkImageSubresourceLayers& place) {
-        const MipLayout& m = level.mip;
-        const u32 most_rows = TextureDecoder::rows_at_once(m.mip_w, level.block_h);
-        for (u32 z = 0; z < m.mip_d; ++z) {
-            for (u32 row = 0; row < m.blocks_y; row += most_rows) {
-                const u32 y = row * level.block_h;
-                TextureDecoder::Part part{};
-                part.blocks = blocks + (static_cast<u64>(z) * m.blocks_y + row) * m.blocks_x * level.bytes_per_block;
-                part.width = m.mip_w;
-                part.height = std::min(std::min(most_rows, m.blocks_y - row) * level.block_h, m.mip_h - y);
-                part.block_w = level.block_w;
-                part.block_h = level.block_h;
-                auto pixels = texture_decoder.decode(cmd, part);
-                if (!pixels) {
-                    copy_decoded(cmd);
-                    pixels = texture_decoder.decode(cmd, part);
-                }
-                decoded_parts.push_back({&t, {*pixels, 0, 0, place, {0, static_cast<i32>(y), static_cast<i32>(z)}, {part.width, part.height, 1}}});
-                decoded_bytes += static_cast<u64>(part.width) * part.height * 4u;
+    // Needed before the end of the command buffer and before anything uses the textures. All of them wait together, so that the
+    // card can work on many at the same time.
+    void decode_textures(VkCommandBuffer cmd) {
+        if (blocks_to_decode.empty()) return;
+        std::vector<VkImageMemoryBarrier2> barriers;
+        const auto change = [&](VkImageLayout layout) {
+            barriers.clear();
+            for (const auto& [t, _] : blocks_to_decode) {
+                if (const auto b = barrier_of(*t, layout, true)) barriers.push_back(*b);
+            }
+            image_barriers(cmd, barriers);
+        };
+        change(VK_IMAGE_LAYOUT_GENERAL);
+        for (const auto& [t, blocks] : blocks_to_decode) {
+            const auto fi = nvn_format_info(t->nvn_format);
+            if (!texture_decoder.decode(cmd, {t->image, blocks, t->width, t->height, t->levels, t->array_layers, fi.block_w, fi.block_h})) {
+                std::fprintf(stderr, "[b2_gfx] ERROR: no memory to decode a %ux%u texture\n", t->width, t->height);
             }
         }
-    }
-
-    // Needed before the end of the command buffer and before anything uses the textures.
-    void copy_decoded(VkCommandBuffer cmd) {
-        texture_decoder.ready_to_copy(cmd);
-        std::vector<VkBufferImageCopy> regions;
-        for (std::size_t i = 0; i < decoded_parts.size();) {
-            NvnTexture& t = *decoded_parts[i].texture;
-            regions.clear();
-            for (; i < decoded_parts.size() && decoded_parts[i].texture == &t; ++i) regions.push_back(decoded_parts[i].region);
-            transition_tex(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
-            vkCmdCopyBufferToImage(cmd, texture_decoder.pixels(), t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<u32>(regions.size()), regions.data());
-            transition_tex(cmd, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        }
-        decoded_parts.clear();
+        change(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        blocks_to_decode.clear();
     }
 
     // Records the copy, and leaves the pixels to convert_texture_rows(pending_rows) before the submission. With the decoder of the
-    // graphics card, copy_decoded has to follow.
+    // graphics card, decode_textures has to follow.
     void upload_texture_from_cpu(VkCommandBuffer cmd, NvnTexture& t) {
         // The CPU never fills the pictures that are drawn larger: their memory only changes because of its neighbours
         if (t.image == VK_NULL_HANDLE || t.cpu_va == 0 || t.is_depth || t.is_stencil || t.backing->scale != PictureScale{}) {
@@ -2058,7 +2042,11 @@ struct NvnVulkanEngine {
         const u8* src_base = g_mem_base + t.cpu_va;
 
         const bool is_linear = is_linear_tex(t.flags, t.stride, t.has_packaged);
-        const bool on_card = !is_linear && t.decode_astc && texture_decoder.ready();
+        const bool on_card = !is_linear && t.decode_on_card;
+        if (on_card && std::ranges::any_of(blocks_to_decode, [&](const auto& b) { return b.first->backing == t.backing; })) {
+            t.dirty_cpu_upload = false;  // Another texture has the same image, for the same memory
+            return;
+        }
         if (!on_card) transition_tex(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
 
         if (is_linear) {
@@ -2100,7 +2088,8 @@ struct NvnVulkanEngine {
                 rows.dst = ring_mapped + dst_off;
                 add_texture_rows(pending_rows, rows);
                 if (on_card) {
-                    decode_level(cmd, t, rows, dst_off, {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1});
+                    if (layer == 0 && mip == 0) blocks_to_decode.push_back({&t, dst_off});  // The others follow it, without gaps
+                    decoded_bytes += static_cast<u64>(m.mip_w) * m.mip_h * 4u;
                     continue;
                 }
                 VkBufferImageCopy bic{};
@@ -2505,6 +2494,7 @@ struct NvnVulkanEngine {
             vkResetFences(dev, 1, &slot.results_fence);
         }
         vkResetDescriptorPool(dev, frame_ubo_pool, 0);
+        if (texture_decoder.ready()) texture_decoder.begin(cur_slot);
         vkResetCommandBuffer(frame_cmd, 0);
         ring_cursor = ring_slice_base;
 
@@ -2535,7 +2525,7 @@ struct NvnVulkanEngine {
                 const u64 size = upload_size(t);
                 if (ring_cursor + size > part_end) {
                     convert_texture_rows(pending_rows);
-                    copy_decoded(frame_cmd);
+                    decode_textures(frame_cmd);
                     vkEndCommandBuffer(frame_cmd);
                     auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
                     si.commandBufferCount = 1;
@@ -2571,7 +2561,7 @@ struct NvnVulkanEngine {
                 upload_texture_from_cpu(frame_cmd, t);
             }
             convert_texture_rows(pending_rows);
-            copy_decoded(frame_cmd);
+            decode_textures(frame_cmd);
             if (split) vkWaitForFences(dev, 1, &slot.spare_fence, VK_TRUE, UINT64_MAX);  // The draws may use the whole slice
             constexpr u64 kMuchToUpload = 8ULL << 20;  // It would be uploaded again each time the picture is drawn
             if (ring_cursor - ring_slice_base + decoded_bytes > kMuchToUpload) values.reset();

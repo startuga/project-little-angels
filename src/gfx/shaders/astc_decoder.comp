@@ -1,21 +1,22 @@
 #version 460
-// Decodes ASTC blocks to RGBA8 pixels. It does the same as astc_decoder.cpp, with whole numbers only, and must give the same
-// pixels: test_texture_decoder compares them. See texture_decoder.hpp.
+// Decodes ASTC blocks to RGBA8 pixels, straight into the levels of a texture. It does the same as astc_decoder.cpp, with whole
+// numbers only, and must give the same pixels: test_texture_decoder compares them. See texture_decoder.hpp.
 // After a change, `cmake -P cmake/shaders.cmake` writes astc_decoder.inc again. It needs the Vulkan SDK.
 
 layout(local_size_x = 8, local_size_y = 8) in;  // Each invocation decodes one block
+const uint kGroupBlocks = 8u, kLevels = 15u;
 
+// One layer of a texture. The blocks of each level follow those of the one before it.
 layout(push_constant) uniform Part {
-    uint first_block, first_pixel;
-    uint blocks_across, blocks_down;
-    uint width, height;  // In pixels. The blocks at the right and at the bottom can go beyond it.
+    uint first_block, first_group, layer;
+    uint width, height;  // Of the largest level, in pixels. The blocks at the right and at the bottom can go beyond it.
     uint block_width, block_height;
 } part;
 
 layout(set = 0, binding = 0, std430) readonly buffer Blocks { uvec4 blocks[]; };
-layout(set = 0, binding = 1, std430) writeonly buffer Pixels { uint pixels[]; };  // Red in the lowest byte
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2DArray levels[kLevels];
 
-const uint kWrongBlock = 0xFFFF00FFu;
+const uint kWrongBlock = 0xFFFF00FFu;  // Red in the lowest byte
 
 uint read(uvec4 bits, uint at, uint count) {
     if (count == 0u || at >= 128u) return 0u;
@@ -38,94 +39,48 @@ uint bits_of(uint count, uint range) {
     return plain;
 }
 
-void trits_of(uint T, out uint t[5]) {
-    uint C;
+// The five trits in 8 bits, or the three quints in 7. Each one takes 3 bits of the result, the first one the lowest.
+uint trits_of(uint T) {
+    uint C, high;
     if (((T >> 2) & 7u) == 7u) {
         C = (((T >> 5) & 7u) << 2) | (T & 3u);
-        t[4] = 2u;
-        t[3] = 2u;
+        high = (2u << 9) | (2u << 12);
     } else {
         C = T & 0x1Fu;
-        if (((T >> 5) & 3u) == 3u) {
-            t[4] = 2u;
-            t[3] = (T >> 7) & 1u;
-        } else {
-            t[4] = (T >> 7) & 1u;
-            t[3] = (T >> 5) & 3u;
-        }
+        high = ((T >> 5) & 3u) == 3u ? (((T >> 7) & 1u) << 9) | (2u << 12) : (((T >> 5) & 3u) << 9) | (((T >> 7) & 1u) << 12);
     }
     if ((C & 3u) == 3u) {
         const uint c3 = (C >> 3) & 1u, c2 = (C >> 2) & 1u;
-        t[2] = 2u;
-        t[1] = (C >> 4) & 1u;
-        t[0] = (c3 << 1) | (c2 & (1u ^ c3));
-    } else if (((C >> 2) & 3u) == 3u) {
-        t[2] = 2u;
-        t[1] = 2u;
-        t[0] = C & 3u;
-    } else {
-        const uint c1 = (C >> 1) & 1u, c0 = C & 1u;
-        t[2] = (C >> 4) & 1u;
-        t[1] = (C >> 2) & 3u;
-        t[0] = (c1 << 1) | (c0 & (1u ^ c1));
+        return high | (2u << 6) | (((C >> 4) & 1u) << 3) | (c3 << 1) | (c2 & (1u ^ c3));
     }
+    if (((C >> 2) & 3u) == 3u) return high | (2u << 6) | (2u << 3) | (C & 3u);
+    const uint c1 = (C >> 1) & 1u, c0 = C & 1u;
+    return high | (((C >> 4) & 1u) << 6) | (((C >> 2) & 3u) << 3) | (c1 << 1) | (c0 & (1u ^ c1));
 }
 
-void quints_of(uint Q, out uint q[5]) {
-    q[3] = q[4] = 0u;
+uint quints_of(uint Q) {
     if (((Q >> 1) & 3u) == 3u && ((Q >> 5) & 3u) == 0u) {
         const uint q0 = Q & 1u;
-        q[2] = (q0 << 2) | ((((Q >> 4) & 1u) & (1u ^ q0)) << 1) | (((Q >> 3) & 1u) & (1u ^ q0));
-        q[1] = 4u;
-        q[0] = 4u;
-        return;
+        return (((q0 << 2) | ((((Q >> 4) & 1u) & (1u ^ q0)) << 1) | (((Q >> 3) & 1u) & (1u ^ q0))) << 6) | (4u << 3) | 4u;
     }
-    uint C;
+    uint C, high;
     if (((Q >> 1) & 3u) == 3u) {
-        q[2] = 4u;
+        high = 4u << 6;
         C = (((Q >> 3) & 3u) << 3) | ((~(Q >> 5) & 3u) << 1) | (Q & 1u);
     } else {
-        q[2] = (Q >> 5) & 3u;
+        high = ((Q >> 5) & 3u) << 6;
         C = Q & 0x1Fu;
     }
-    if ((C & 7u) == 5u) {
-        q[1] = 4u;
-        q[0] = (C >> 3) & 3u;
-    } else {
-        q[1] = (C >> 3) & 3u;
-        q[0] = C & 7u;
-    }
+    return (C & 7u) == 5u ? high | (4u << 3) | ((C >> 3) & 3u) : high | (((C >> 3) & 3u) << 3) | (C & 7u);
 }
 
-uint values[64];
+// The numbers of each block, up to 64, with 8 bits each. In shared memory because a graphics card is slow with an array of its own
+// for each invocation.
+shared uint numbers[64 * 16];
 
-void read_values(uvec4 bits, uint at, uint count, uint range) {
-    const uint plain = plain_bits(range);
-    const bool trits = has_trits(range);
-    if (!trits && !has_quints(range)) {
-        for (uint i = 0u; i < count; ++i, at += plain) values[i] = read(bits, at, plain);
-        return;
-    }
-    // After the plain bits of each number come some of the bits that the digits share
-    const uint together = trits ? 5u : 3u;
-    const uint shared_bits[5] = trits ? uint[5](2u, 2u, 1u, 2u, 1u) : uint[5](3u, 2u, 2u, 0u, 0u);
-    for (uint i = 0u; i < count; i += together) {
-        const uint n = min(together, count - i);
-        uint low[5], digits[5], packed = 0u, have = 0u;
-        for (uint j = 0u; j < n; ++j) {
-            low[j] = read(bits, at, plain);
-            at += plain;
-            packed |= read(bits, at, shared_bits[j]) << have;
-            at += shared_bits[j];
-            have += shared_bits[j];
-        }
-        if (trits) trits_of(packed, digits);
-        else quints_of(packed, digits);
-        for (uint j = 0u; j < n; ++j) values[i + j] = (digits[j] << plain) | low[j];
-    }
-}
+uint number(uint i) { return (numbers[gl_LocalInvocationIndex * 16u + (i >> 2)] >> ((i & 3u) * 8u)) & 0xFFu; }
 
-// From 0 to 64
+// What a number is worth, from 0 to 64 for a weight and from 0 to 255 for a color
 uint weight_of(uint v, uint range) {
     const uint A = (v & 1u) != 0u ? 0x7Fu : 0u, b = (v >> 1) & 1u, c = (v >> 2) & 1u;
     uint u = 0u, digit = 0u, B = 0u;
@@ -152,7 +107,6 @@ uint with_digit(uint digit, uint C, uint B, uint a) {
     return (A & 0x80u) | (((digit * C + B) ^ A) >> 2);
 }
 
-// From 0 to 255
 uint color_of(uint v, uint range) {
     const uint a = v & 1u, b = (v >> 1) & 1u, c = (v >> 2) & 1u, d = (v >> 3) & 1u, e = (v >> 4) & 1u, f = (v >> 5) & 1u;
     switch (range) {
@@ -173,6 +127,37 @@ uint color_of(uint v, uint range) {
         case 18u: return with_digit(v >> 5, 6u, (e << 8) | (d << 7) | (c << 6) | (b << 5) | e, a);
         case 19u: return with_digit(v >> 6, 5u, (f << 8) | (e << 7) | (d << 6) | (c << 5) | (b << 4) | f, a);
         default: return v & 0xFFu;
+    }
+}
+
+void read_numbers(uvec4 bits, uint at, uint count, uint range, bool weights) {
+    const uint plain = plain_bits(range);
+    const bool trits = has_trits(range), quints = has_quints(range);
+    // After the plain bits of each number come some of the bits that the digits share: 2, 2, 1, 2, 1 or 3, 2, 2
+    const uint together = trits ? 5u : quints ? 3u : 4u, shared_bits = trits ? 0x12122u : quints ? 0x223u : 0u;
+    uint word = 0u;
+    for (uint i = 0u; i < count; i += together) {
+        const uint n = min(together, count - i);
+        uint digits = 0u;
+        if (trits || quints) {
+            uint from = at + plain, packed = 0u, have = 0u;
+            for (uint j = 0u; j < n; ++j) {
+                const uint some = (shared_bits >> (j * 4u)) & 15u;
+                packed |= read(bits, from, some) << have;
+                have += some;
+                from += some + plain;
+            }
+            digits = trits ? trits_of(packed) : quints_of(packed);
+        }
+        for (uint j = 0u; j < n; ++j) {
+            const uint v = (((digits >> (j * 3u)) & 7u) << plain) | read(bits, at, plain), place = i + j;
+            at += plain + ((shared_bits >> (j * 4u)) & 15u);
+            word |= (weights ? weight_of(v, range) : color_of(v, range)) << ((place & 3u) * 8u);
+            if ((place & 3u) == 3u || place + 1u == count) {
+                numbers[gl_LocalInvocationIndex * 16u + (place >> 2)] = word;
+                word = 0u;
+            }
+        }
     }
 }
 
@@ -214,12 +199,14 @@ void bit_transfer(inout int a, inout int b) {
 
 ivec4 blue_contract(ivec4 c) { return ivec4((c.r + c.b) >> 1, (c.g + c.b) >> 1, c.b, c.a); }
 
-// The two colors that a partition goes between. The modes with a high dynamic range are not decoded.
-void colors_of(uint mode, uint colors[18], uint first, out ivec4 e0, out ivec4 e1) {
+uint packed_color(uvec4 c) { return c.r | (c.g << 8) | (c.b << 16) | (c.a << 24); }
+uvec4 parts_of(uint color) { return (uvec4(color) >> uvec4(0u, 8u, 16u, 24u)) & 0xFFu; }
+
+// The two colors that a partition goes between, from its numbers. The modes with a high dynamic range are not decoded.
+uvec2 colors_of(uint mode, uint first, uint count) {
     int v[8];
-    for (uint i = 0u; i < 8u; ++i) v[i] = first + i < 18u ? int(colors[first + i]) : 0;
-    e0 = ivec4(v[0], v[0], v[0], 255);
-    e1 = ivec4(v[1], v[1], v[1], 255);
+    for (uint i = 0u; i < 8u; ++i) v[i] = i < count ? int(number(first + i)) : 0;
+    ivec4 e0 = ivec4(v[0], v[0], v[0], 255), e1 = ivec4(v[1], v[1], v[1], 255);
     if (mode == 1u) {
         const int l0 = (v[0] >> 2) | (v[1] & 0xC0), l1 = min(l0 + (v[1] & 0x3F), 255);
         e0 = ivec4(l0, l0, l0, 255);
@@ -250,21 +237,7 @@ void colors_of(uint mode, uint colors[18], uint first, out ivec4 e0, out ivec4 e
         e0 = in_order ? a : blue_contract(a + more);
         e1 = in_order ? a + more : blue_contract(a);
     }
-    e0 = clamp(e0, 0, 255);
-    e1 = clamp(e1, 0, 255);
-}
-
-uint packed_color(uvec4 c) { return c.r | (c.g << 8) | (c.b << 16) | (c.a << 24); }
-
-void write_pixel(uvec2 p, uint color) {
-    p += gl_GlobalInvocationID.xy * uvec2(part.block_width, part.block_height);
-    if (p.x < part.width && p.y < part.height) pixels[part.first_pixel + p.y * part.width + p.x] = color;
-}
-
-void write_block(uint color) {
-    for (uint y = 0u; y < part.block_height; ++y) {
-        for (uint x = 0u; x < part.block_width; ++x) write_pixel(uvec2(x, y), color);
-    }
+    return uvec2(packed_color(uvec4(clamp(e0, 0, 255))), packed_color(uvec4(clamp(e1, 0, 255))));
 }
 
 // The size of the grid of weights, or 0
@@ -286,90 +259,112 @@ uvec2 grid_of(uint mode) {
     }
 }
 
-void main() {
-    if (gl_GlobalInvocationID.x >= part.blocks_across || gl_GlobalInvocationID.y >= part.blocks_down) return;
-    const uvec4 bits = blocks[part.first_block + gl_GlobalInvocationID.y * part.blocks_across + gl_GlobalInvocationID.x];
-    const uint mode = bits.x & 0x7FFu;
-    if ((mode & 0x1FFu) == 0x1FCu) {  // One color for the whole block, with 16 bits for each part of it
-        write_block(((bits.z >> 8) & 0xFFu) | ((bits.z >> 24) << 8) | (((bits.w >> 8) & 0xFFu) << 16) | ((bits.w >> 24) << 24));
-        return;
-    }
+shared uvec2 pairs[64 * 4];  // The colors of each partition of each block
 
-    // The weights
+void main() {
+    // Which level this group is for
+    uint group = part.first_group + gl_WorkGroupID.x, level = 0u, first_block = part.first_block;
+    const uvec2 block = uvec2(part.block_width, part.block_height);
+    uvec2 size = uvec2(part.width, part.height), across, groups;
+    while (true) {
+        across = (size + block - 1u) / block;
+        groups = (across + kGroupBlocks - 1u) / kGroupBlocks;
+        if (group < groups.x * groups.y || level + 1u == kLevels) break;
+        group -= groups.x * groups.y;
+        first_block += across.x * across.y;
+        size = max(size >> 1, uvec2(1u));
+        ++level;
+    }
+    const uvec2 at = uvec2(group % groups.x, group / groups.x) * kGroupBlocks + gl_LocalInvocationID.xy;
+    if (at.x >= across.x || at.y >= across.y) return;
+
+    const uvec4 bits = blocks[first_block + at.y * across.x + at.x];
+    const uvec2 first_pixel = at * block, end = min(size - first_pixel, block);
+    const uint mode = bits.x & 0x7FFu;
+    uint only_color = kWrongBlock;
+    bool has_weights = false;
+
     const uvec2 grid = grid_of(mode);
     const bool small_ranges = (mode & 3u) == 0u && ((mode >> 7) & 3u) == 2u;  // These bits are the height of the grid
     const bool two_planes = !small_ranges && ((mode >> 10) & 1u) != 0u;
     const uint planes = two_planes ? 2u : 1u;
-    const uint R = (((mode & 3u) != 0u ? mode & 3u : (mode >> 2) & 3u) << 1) | ((mode >> 4) & 1u);
-    const uint weights = grid.x * grid.y * planes;
-    if ((mode & 15u) == 0u || grid.x == 0u || R < 2u || grid.x > part.block_width || grid.y > part.block_height || weights > 64u) {
-        write_block(kWrongBlock);
-        return;
-    }
-    const uint weight_range = R - 2u + (!small_ranges && ((mode >> 9) & 1u) != 0u ? 6u : 0u);
-    const uint weight_bits = bits_of(weights, weight_range);
     const uint partitions = read(bits, 11u, 2u) + 1u;
-    if (weight_bits < 24u || weight_bits > 96u || (partitions == 4u && two_planes)) {
-        write_block(kWrongBlock);
-        return;
-    }
+    uint second_plane = 0u;
 
-    // What kind of colors each partition has
-    uint kinds[4] = uint[4](0u, 0u, 0u, 0u);
-    uint more_bits = 0u;  // Of the kinds, under the weights
-    if (partitions == 1u) {
-        kinds[0] = read(bits, 13u, 4u);
+    if ((mode & 0x1FFu) == 0x1FCu) {  // One color for the whole block, with 16 bits for each part of it
+        only_color = ((bits.z >> 8) & 0xFFu) | ((bits.z >> 24) << 8) | (((bits.w >> 8) & 0xFFu) << 16) | ((bits.w >> 24) << 24);
     } else {
-        const uint field = read(bits, 23u, 6u);
-        if ((field & 3u) != 0u) more_bits = 3u * partitions - 4u;
-        const uint all = (field >> 2) | (read(bits, 128u - weight_bits - more_bits, more_bits) << 4);
-        for (uint i = 0u; i < partitions; ++i) {
-            if ((field & 3u) == 0u) kinds[i] = field >> 2;
-            else kinds[i] = (((field & 3u) - 1u + ((all >> i) & 1u)) << 2) | ((all >> (partitions + i * 2u)) & 3u);
+        const uint R = (((mode & 3u) != 0u ? mode & 3u : (mode >> 2) & 3u) << 1) | ((mode >> 4) & 1u);
+        const uint weights = grid.x * grid.y * planes;
+        const uint weight_range = R - 2u + (!small_ranges && ((mode >> 9) & 1u) != 0u ? 6u : 0u);
+        const uint weight_bits = R < 2u ? 0u : bits_of(weights, weight_range);
+        if ((mode & 15u) != 0u && grid.x != 0u && grid.x <= block.x && grid.y <= block.y && weights <= 64u && weight_bits >= 24u &&
+            weight_bits <= 96u && !(partitions == 4u && two_planes)) {
+            // What kind of colors each partition has, 4 bits for each
+            uint kinds, more_bits = 0u;  // Of the kinds, under the weights
+            if (partitions == 1u) {
+                kinds = read(bits, 13u, 4u);
+            } else {
+                const uint field = read(bits, 23u, 6u);
+                if ((field & 3u) == 0u) {
+                    kinds = (field >> 2) * 0x1111u;
+                } else {
+                    more_bits = 3u * partitions - 4u;
+                    const uint all = (field >> 2) | (read(bits, 128u - weight_bits - more_bits, more_bits) << 4);
+                    kinds = 0u;
+                    for (uint i = 0u; i < partitions; ++i) {
+                        kinds |= ((((field & 3u) - 1u + ((all >> i) & 1u)) << 2) | ((all >> (partitions + i * 2u)) & 3u)) << (i * 4u);
+                    }
+                }
+            }
+            if (two_planes) second_plane = read(bits, 128u - weight_bits - more_bits - 2u, 2u);
+
+            // The colors take what is left, with the largest range that fits
+            uint count = 0u;
+            for (uint i = 0u; i < partitions; ++i) count += (((kinds >> (i * 4u + 2u)) & 3u) + 1u) * 2u;
+            const uint first_bit = partitions == 1u ? 17u : 29u;
+            const uint taken = first_bit + weight_bits + more_bits + (two_planes ? 2u : 0u);
+            uint color_range = 20u;
+            while (color_range >= 4u && (taken >= 128u || bits_of(count, color_range) > 128u - taken)) --color_range;
+            if (count <= 18u && color_range >= 4u) {
+                has_weights = true;
+                read_numbers(bits, first_bit, count, color_range, false);
+                for (uint i = 0u, first = 0u; i < partitions; ++i) {
+                    const uint kind = (kinds >> (i * 4u)) & 15u;
+                    pairs[gl_LocalInvocationIndex * 4u + i] = colors_of(kind, first, count - first);
+                    first += ((kind >> 2) + 1u) * 2u;
+                }
+                read_numbers(bitfieldReverse(bits.wzyx), 0u, weights, weight_range, true);  // From the last bit of the block down
+            }
         }
     }
-    const uint second_plane = two_planes ? read(bits, 128u - weight_bits - more_bits - 2u, 2u) : 0u;
 
-    // The colors take what is left, with the largest range that fits
-    uint count = 0u;
-    for (uint i = 0u; i < partitions; ++i) count += ((kinds[i] >> 2) + 1u) * 2u;
-    const uint first_bit = partitions == 1u ? 17u : 29u;
-    const uint taken = first_bit + weight_bits + more_bits + (two_planes ? 2u : 0u);
-    uint color_range = 20u;
-    while (color_range >= 4u && (taken >= 128u || bits_of(count, color_range) > 128u - taken)) --color_range;
-    if (count > 18u || color_range < 4u) {
-        write_block(kWrongBlock);
-        return;
-    }
-    read_values(bits, first_bit, count, color_range);
-    uint colors[18];
-    for (uint i = 0u; i < 18u; ++i) colors[i] = i < count ? color_of(values[i], color_range) : 0u;
-    ivec4 e0[4], e1[4];
-    for (uint i = 0u, first = 0u; i < partitions; ++i) {
-        colors_of(kinds[i], colors, first, e0[i], e1[i]);
-        first += ((kinds[i] >> 2) + 1u) * 2u;
-    }
-
-    read_values(bitfieldReverse(bits.wzyx), 0u, weights, weight_range);  // From the last bit of the block down
-    for (uint i = 0u; i < weights; ++i) values[i] = weight_of(values[i], weight_range);
-
-    const uvec2 size = uvec2(part.block_width, part.block_height), scale = (1024u + size / 2u) / (size - 1u);
+    const uvec2 scale = (1024u + block / 2u) / (block - 1u);
     const uint seed = read(bits, 13u, 10u) + (partitions - 1u) * 1024u, random = hash52(seed);
-    for (uint y = 0u; y < size.y; ++y) {
-        for (uint x = 0u; x < size.x; ++x) {
-            const uvec2 at = (scale * uvec2(x, y) * (grid - 1u) + 32u) >> 6, base = at >> 4, way = at & 15u;
-            const uint w11 = (way.x * way.y + 8u) >> 4;
-            const uvec4 parts = uvec4(16u - way.x - way.y + w11, way.x - w11, way.y - w11, w11);
-            const uint right = base.x + 1u < grid.x ? planes : 0u, down = base.y + 1u < grid.y ? grid.x * planes : 0u;
-            const uint corner = (base.y * grid.x + base.x) * planes;
-            uvec4 w = uvec4((values[corner] * parts.x + values[corner + right] * parts.y + values[corner + down] * parts.z +
-                             values[corner + down + right] * parts.w + 8u) >> 4);
-            if (two_planes) {
-                w[second_plane] = (values[corner + 1u] * parts.x + values[corner + right + 1u] * parts.y + values[corner + down + 1u] * parts.z +
-                                   values[corner + down + right + 1u] * parts.w + 8u) >> 4;
+    uvec2 pair = has_weights ? pairs[gl_LocalInvocationIndex * 4u] : uvec2(only_color);
+    uvec4 e0 = parts_of(pair.x), e1 = parts_of(pair.y);
+    for (uint y = 0u; y < end.y; ++y) {
+        for (uint x = 0u; x < end.x; ++x) {
+            uvec4 w = uvec4(0u);
+            if (has_weights) {
+                const uvec2 place = (scale * uvec2(x, y) * (grid - 1u) + 32u) >> 6, base = place >> 4, way = place & 15u;
+                const uint w11 = (way.x * way.y + 8u) >> 4;
+                const uvec4 shares = uvec4(16u - way.x - way.y + w11, way.x - w11, way.y - w11, w11);
+                const uint right = base.x + 1u < grid.x ? planes : 0u, down = base.y + 1u < grid.y ? grid.x * planes : 0u;
+                const uvec4 corners = (base.y * grid.x + base.x) * planes + uvec4(0u, right, down, down + right);
+                w = uvec4((number(corners.x) * shares.x + number(corners.y) * shares.y + number(corners.z) * shares.z + number(corners.w) * shares.w + 8u) >> 4);
+                if (two_planes) {
+                    w[second_plane] = (number(corners.x + 1u) * shares.x + number(corners.y + 1u) * shares.y + number(corners.z + 1u) * shares.z +
+                                       number(corners.w + 1u) * shares.w + 8u) >> 4;
+                }
+                if (partitions > 1u) {
+                    pair = pairs[gl_LocalInvocationIndex * 4u + partition_of(seed, random, uvec2(x, y), partitions)];
+                    e0 = parts_of(pair.x);
+                    e1 = parts_of(pair.y);
+                }
             }
-            const uint p = partitions > 1u ? partition_of(seed, random, uvec2(x, y), partitions) : 0u;
-            write_pixel(uvec2(x, y), packed_color((uvec4(e0[p]) * (64u - w) + uvec4(e1[p]) * w + 32u) >> 6));
+            const uvec4 color = (e0 * (64u - w) + e1 * w + 32u) >> 6;
+            imageStore(levels[level], ivec3(first_pixel + uvec2(x, y), part.layer), vec4(color) / 255.0);
         }
     }
 }

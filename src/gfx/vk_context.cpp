@@ -634,8 +634,7 @@ bool VkContext::import_host_buffer(void* ptr, VkDeviceSize size, VkBufferUsageFl
     return false;
 }
 
-void transition_raw(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, u32 levels, u32 layers, VkImageLayout old_l, VkImageLayout new_l) {
-    if (old_l == new_l) return;
+VkImageMemoryBarrier2 image_barrier(VkImage img, VkImageAspectFlags aspect, u32 levels, u32 layers, VkImageLayout old_l, VkImageLayout new_l) {
     auto b = vk_init<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
     b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
@@ -645,10 +644,20 @@ void transition_raw(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect,
     b.newLayout = new_l;
     b.image = img;
     b.subresourceRange = {aspect, 0, levels, 0, layers};
+    return b;
+}
+
+void image_barriers(VkCommandBuffer cmd, std::span<const VkImageMemoryBarrier2> barriers) {
     auto dep = vk_init<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
-    dep.imageMemoryBarrierCount = 1;
-    dep.pImageMemoryBarriers = &b;
+    dep.imageMemoryBarrierCount = static_cast<u32>(barriers.size());
+    dep.pImageMemoryBarriers = barriers.data();
     vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+void transition_raw(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, u32 levels, u32 layers, VkImageLayout old_l, VkImageLayout new_l) {
+    if (old_l == new_l) return;
+    const VkImageMemoryBarrier2 b = image_barrier(img, aspect, levels, layers, old_l, new_l);
+    image_barriers(cmd, {&b, 1});
 }
 
 VkResult VkContext::submit(u32 count, const VkSubmitInfo* infos, VkFence fence) {

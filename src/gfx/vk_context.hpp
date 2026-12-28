@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -26,7 +27,9 @@ constexpr T vk_init(VkStructureType st) {
     return s;
 }
 
-// Everything after it waits for everything before it
+// Everything after a barrier waits for everything before it
+VkImageMemoryBarrier2 image_barrier(VkImage img, VkImageAspectFlags aspect, u32 levels, u32 layers, VkImageLayout old_l, VkImageLayout new_l);
+void image_barriers(VkCommandBuffer cmd, std::span<const VkImageMemoryBarrier2> barriers);
 void transition_raw(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, u32 levels, u32 layers, VkImageLayout old_l, VkImageLayout new_l);
 
 struct VkContextConfig {

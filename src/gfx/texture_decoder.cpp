@@ -11,26 +11,44 @@ constexpr u32 kShader[] = {
 };
 
 constexpr u32 kGroup = 8;  // Blocks on each side of a group of the shader
-constexpr VkDeviceSize kBlockBytes = 16, kPixelBytes = 4;
-constexpr VkDeviceSize kPixelsSize = 32ULL << 20, kAlignment = 256;
+constexpr u32 kSetsPerPool = 64;
+constexpr VkDeviceSize kBlockBytes = 16;
+constexpr VkFormat kWritten = VK_FORMAT_R8G8B8A8_UNORM;  // No card can write to sRGB, so its images get the same bytes through this one
+constexpr VkFormat kFormats[] = {VK_FORMAT_R8G8B8A8_SRGB, kWritten};
+constexpr VkDescriptorType kTypes[] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+constexpr u32 kCounts[] = {1, TextureDecoder::kMostLevels};
 
 struct PartValues {
-    u32 first_block, first_pixel, blocks_across, blocks_down, width, height, block_width, block_height;
+    u32 first_block, first_group, layer, width, height, block_width, block_height;
 };
 
-void wait_for(VkCommandBuffer cmd, VkPipelineStageFlags2 from, VkAccessFlags2 written, VkPipelineStageFlags2 to, VkAccessFlags2 used) {
-    auto b = vk_init<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
-    b.srcStageMask = from;
-    b.srcAccessMask = written;
-    b.dstStageMask = to;
-    b.dstAccessMask = used;
-    auto dep = vk_init<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
-    dep.memoryBarrierCount = 1;
-    dep.pMemoryBarriers = &b;
-    vkCmdPipelineBarrier2(cmd, &dep);
+bool can_make_images(VkPhysicalDevice gpu) {
+    auto image = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+    image.format = VK_FORMAT_R8G8B8A8_SRGB;
+    image.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    auto formats = vk_init<VkImageFormatListCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO);
+    TextureDecoder::allow(image, formats);
+    auto asked = vk_init<VkPhysicalDeviceImageFormatInfo2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2);
+    asked.pNext = image.pNext;
+    asked.format = image.format;
+    asked.type = VK_IMAGE_TYPE_2D;
+    asked.usage = image.usage;
+    asked.flags = image.flags;
+    auto answer = vk_init<VkImageFormatProperties2>(VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2);
+    return vkGetPhysicalDeviceImageFormatProperties2(gpu, &asked, &answer) == VK_SUCCESS;
 }
 
 }  // namespace
+
+void TextureDecoder::allow(VkImageCreateInfo& image, VkImageFormatListCreateInfo& formats) {
+    image.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    if (image.format == kWritten) return;
+    image.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+    formats.viewFormatCount = static_cast<u32>(std::size(kFormats));  // With all of them named, the card can still pack the image
+    formats.pViewFormats = kFormats;
+    formats.pNext = image.pNext;
+    image.pNext = &formats;
+}
 
 bool TextureDecoder::start(VkContext& vk, VkBuffer blocks, VkDeviceSize slice_size) {
     vk_ = &vk;
@@ -43,49 +61,15 @@ bool TextureDecoder::start(VkContext& vk, VkBuffer blocks, VkDeviceSize slice_si
 
 bool TextureDecoder::create() {
     const VkDevice dev = vk_->device();
-    if (slice_size_ > vk_->limits().maxStorageBufferRange) return false;
+    if (slice_size_ > vk_->limits().maxStorageBufferRange || vk_->limits().maxPerStageDescriptorStorageImages < kMostLevels) return false;
+    if (!vk_->features().shaderStorageImageArrayDynamicIndexing || !can_make_images(vk_->physical_device())) return false;
 
-    auto bci = vk_init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
-    bci.size = kPixelsSize;
-    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    if (vkCreateBuffer(dev, &bci, nullptr, &pixels_) != VK_SUCCESS) return false;
-    VkMemoryRequirements req{};
-    vkGetBufferMemoryRequirements(dev, pixels_, &req);
-    auto mai = vk_init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = vk_->find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(dev, &mai, nullptr, &memory_) != VK_SUCCESS) return false;
-    if (vkBindBufferMemory(dev, pixels_, memory_, 0) != VK_SUCCESS) return false;
-
-    constexpr VkDescriptorType kTypes[] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
-    const VkDescriptorSetLayoutBinding bindings[] = {{0, kTypes[0], 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                                                     {1, kTypes[1], 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+    VkDescriptorSetLayoutBinding bindings[2];
+    for (u32 i = 0; i < 2; ++i) bindings[i] = {i, kTypes[i], kCounts[i], VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     auto slci = vk_init<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
     slci.bindingCount = 2;
     slci.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(dev, &slci, nullptr, &set_layout_) != VK_SUCCESS) return false;
-    const VkDescriptorPoolSize sizes[] = {{kTypes[0], 1}, {kTypes[1], 1}};
-    auto dpci = vk_init<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
-    dpci.maxSets = 1;
-    dpci.poolSizeCount = 2;
-    dpci.pPoolSizes = sizes;
-    if (vkCreateDescriptorPool(dev, &dpci, nullptr, &sets_) != VK_SUCCESS) return false;
-    auto dsai = vk_init<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
-    dsai.descriptorPool = sets_;
-    dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts = &set_layout_;
-    if (vkAllocateDescriptorSets(dev, &dsai, &set_) != VK_SUCCESS) return false;
-    const VkDescriptorBufferInfo buffers[] = {{blocks_, 0, slice_size_}, {pixels_, 0, kPixelsSize}};
-    VkWriteDescriptorSet writes[2];
-    for (u32 i = 0; i < 2; ++i) {
-        writes[i] = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-        writes[i].dstSet = set_;
-        writes[i].dstBinding = i;
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = kTypes[i];
-        writes[i].pBufferInfo = &buffers[i];
-    }
-    vkUpdateDescriptorSets(dev, 2, writes, 0, nullptr);
 
     const VkPushConstantRange values{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PartValues)};
     auto plci = vk_init<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
@@ -110,45 +94,112 @@ bool TextureDecoder::create() {
     return made == VK_SUCCESS;
 }
 
+void TextureDecoder::release(InUse& used) {
+    for (VkImageView v : used.views) vkDestroyImageView(vk_->device(), v, nullptr);
+    used.views.clear();
+    for (u32 i = 0; i * kSetsPerPool < used.sets; ++i) vkResetDescriptorPool(vk_->device(), used.pools[i], 0);
+    used.sets = 0;
+}
+
 void TextureDecoder::stop() {
     if (!vk_) return;
     const VkDevice dev = vk_->device();
+    for (InUse& used : in_use_) {
+        release(used);
+        for (VkDescriptorPool p : used.pools) vkDestroyDescriptorPool(dev, p, nullptr);
+    }
     vkDestroyPipeline(dev, pipeline_, nullptr);
     vkDestroyPipelineLayout(dev, layout_, nullptr);
-    vkDestroyDescriptorPool(dev, sets_, nullptr);
     vkDestroyDescriptorSetLayout(dev, set_layout_, nullptr);
-    vkDestroyBuffer(dev, pixels_, nullptr);
-    vkFreeMemory(dev, memory_, nullptr);
     *this = {};
 }
 
-u32 TextureDecoder::rows_at_once(u32 width, u32 block_h) {
-    return static_cast<u32>(std::max<VkDeviceSize>(kPixelsSize / (VkDeviceSize{width} * block_h * kPixelBytes), 1));
+void TextureDecoder::begin(u32 command_buffer) {
+    now_ = &in_use_[command_buffer];
+    release(*now_);
 }
 
-std::optional<VkDeviceSize> TextureDecoder::decode(VkCommandBuffer cmd, const Part& part) {
-    const VkDeviceSize at = (used_ + kAlignment - 1) & ~(kAlignment - 1), size = VkDeviceSize{part.width} * part.height * kPixelBytes;
-    if (at + size > kPixelsSize) return std::nullopt;
-    if (used_ == 0) {  // The copies of what was there before, also those of the submissions before this one
-        wait_for(cmd, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+void TextureDecoder::forget_images() {
+    for (InUse& used : in_use_) release(used);
+}
+
+VkDescriptorSet TextureDecoder::new_set() {
+    if (now_->sets == now_->pools.size() * kSetsPerPool) {
+        VkDescriptorPoolSize sizes[2];
+        for (u32 i = 0; i < 2; ++i) sizes[i] = {kTypes[i], kCounts[i] * kSetsPerPool};
+        auto dpci = vk_init<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+        dpci.maxSets = kSetsPerPool;
+        dpci.poolSizeCount = 2;
+        dpci.pPoolSizes = sizes;
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        if (vkCreateDescriptorPool(vk_->device(), &dpci, nullptr, &pool) != VK_SUCCESS) return VK_NULL_HANDLE;
+        now_->pools.push_back(pool);
     }
-    used_ = at + size;
-
-    const u32 slice = static_cast<u32>(part.blocks / slice_size_ * slice_size_);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &set_, 1, &slice);
-    const PartValues values{static_cast<u32>((part.blocks - slice) / kBlockBytes), static_cast<u32>(at / kPixelBytes),
-                            (part.width + part.block_w - 1) / part.block_w, (part.height + part.block_h - 1) / part.block_h,
-                            part.width, part.height, part.block_w, part.block_h};
-    vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(values), &values);
-    vkCmdDispatch(cmd, (values.blocks_across + kGroup - 1) / kGroup, (values.blocks_down + kGroup - 1) / kGroup, 1);
-    return at;
+    auto dsai = vk_init<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+    dsai.descriptorPool = now_->pools[now_->sets / kSetsPerPool];
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &set_layout_;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(vk_->device(), &dsai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+    ++now_->sets;
+    return set;
 }
 
-void TextureDecoder::ready_to_copy(VkCommandBuffer cmd) {
-    if (used_ == 0) return;
-    wait_for(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-    used_ = 0;
+bool TextureDecoder::decode(VkCommandBuffer cmd, const Texture& t) {
+    const VkDescriptorSet set = new_set();
+    if (set == VK_NULL_HANDLE) return false;
+    VkDescriptorImageInfo images[kMostLevels];
+    for (u32 i = 0; i < kMostLevels; ++i) {
+        if (i >= t.levels) {  // The shader does not use these places, but they cannot be empty
+            images[i] = images[0];
+            continue;
+        }
+        auto usage = vk_init<VkImageViewUsageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO);
+        usage.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+        auto ivci = vk_init<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+        ivci.pNext = &usage;
+        ivci.image = t.image;
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        ivci.format = kWritten;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, i, 1, 0, t.layers};
+        VkImageView view = VK_NULL_HANDLE;
+        if (vkCreateImageView(vk_->device(), &ivci, nullptr, &view) != VK_SUCCESS) return false;
+        now_->views.push_back(view);
+        images[i] = {VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+    }
+    const VkDescriptorBufferInfo blocks{blocks_, 0, slice_size_};
+    VkWriteDescriptorSet writes[2];
+    for (u32 i = 0; i < 2; ++i) {
+        writes[i] = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = kCounts[i];
+        writes[i].descriptorType = kTypes[i];
+    }
+    writes[0].pBufferInfo = &blocks;
+    writes[1].pImageInfo = images;
+    vkUpdateDescriptorSets(vk_->device(), 2, writes, 0, nullptr);
+
+    // One dispatch for all the levels of a layer, because most of them only have a few blocks
+    u32 groups = 0, blocks_per_layer = 0;
+    for (u32 i = 0; i < t.levels; ++i) {
+        const u32 across = (std::max(t.width >> i, 1u) + t.block_w - 1) / t.block_w, down = (std::max(t.height >> i, 1u) + t.block_h - 1) / t.block_h;
+        blocks_per_layer += across * down;
+        groups += ((across + kGroup - 1) / kGroup) * ((down + kGroup - 1) / kGroup);
+    }
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+    const u32 most = vk_->limits().maxComputeWorkGroupCount[0];
+    for (u32 layer = 0; layer < t.layers; ++layer) {
+        const VkDeviceSize at = t.blocks + VkDeviceSize{layer} * blocks_per_layer * kBlockBytes;
+        const u32 slice = static_cast<u32>(at / slice_size_ * slice_size_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &set, 1, &slice);
+        for (u32 first = 0; first < groups; first += most) {
+            const PartValues values{static_cast<u32>((at - slice) / kBlockBytes), first, layer, t.width, t.height, t.block_w, t.block_h};
+            vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(values), &values);
+            vkCmdDispatch(cmd, std::min(groups - first, most), 1, 1);
+        }
+    }
+    return true;
 }
 
 }  // namespace b2::gfx
