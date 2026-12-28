@@ -2,6 +2,7 @@
 
 #include "platform/host_audio.hpp"
 #include "platform/host_input.hpp"
+#include "runtime/game_options.hpp"
 #include "runtime/image_loader.hpp"
 #include "runtime/memory.hpp"
 
@@ -185,7 +186,9 @@ void hle_hid_get_npad_state(CpuContext& ctx) {
     std::memset(g_mem_base + st, 0, 0x28);
     if (id != 0u && id != 0x20u) return;
 
-    const auto snap = b2::platform::input_get_npad_snapshot();
+    if (g_image_base != 0) b2::platform::input_set_menu(b2::rt::menu_waiting());
+    const auto snap = id == 0u ? b2::platform::input_take_npad_snapshot() : b2::platform::input_get_npad_snapshot();
+    if (id == 0u) b2::rt::g_mouse_turn = {snap.mouse_yaw, snap.mouse_pitch, snap.mouse_on_stick};
     mem_write<i64>(st + 0x00, snap.sampling_number);
     mem_write<u64>(st + 0x08, snap.buttons);
     mem_write<i32>(st + 0x10, snap.stick_lx);

@@ -162,14 +162,15 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     for (const SoundOutput& o : kSoundOutputs) outputs.push_back({std::string(o.name), std::string(o.label)});
     add("audio", "output", "Sound Output", "The speakers the game mixes its sound for. If something sounds wrong, go back to Original.",
         std::move(outputs), kSoundOutputs[s.sound_output].name);
-    std::vector<float> speeds = {s.mouse_sensitivity};
-    for (float v = 0.25f; v <= 10; v += v < 3 ? 0.25f : 1.0f) {
-        if (v != s.mouse_sensitivity) speeds.push_back(v);
+    std::vector<float> speeds = {s.mouse_speed};
+    for (int tenths = 1; tenths <= 100; tenths += tenths < 20 ? 1 : tenths < 50 ? 5 : 10) {
+        const float v = static_cast<float>(tenths) / 10.0f;
+        if (v != s.mouse_speed) speeds.push_back(v);
     }
     std::ranges::sort(speeds);
     std::vector<Choice> speed_choices;
     for (const float v : speeds) speed_choices.push_back({written(v), written(v)});
-    add("mouse", "sensitivity", "Mouse Sensitivity", "Speed of the camera with the mouse.", std::move(speed_choices), written(s.mouse_sensitivity));
+    add("mouse", "speed", "Mouse Speed", "How fast the mouse turns the camera.", std::move(speed_choices), written(s.mouse_speed));
     add("mouse", "invert_y", "Invert Mouse", "Swaps up and down in the camera.", on_off, as_switch(s.invert_mouse_y));
 
     // The launcher shows these on a page of its own

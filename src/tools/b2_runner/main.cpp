@@ -133,7 +133,7 @@ static void apply_settings(const b2::platform::Settings& s) {
     audio.muted = s.mute;
     audio.channels = b2::platform::kSoundOutputs[s.sound_output].channels;
     auto& input = b2::platform::input_config();
-    input.mouse_sensitivity = s.mouse_sensitivity;
+    input.mouse_speed = s.mouse_speed;
     input.invert_mouse_y = s.invert_mouse_y;
     b2::hle::set_system_language(s.language);
 }
@@ -153,7 +153,7 @@ int main(int argc, char** argv) {
         if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: b2_runner [<path_to_main_nso>] [--config <file>] [--romfs <dir>] [--save <dir>] "
                          "[--mode window|borderless|fullscreen] [--language CODE] [--mute] [--volume F] "
-                         "[--mouse-sens F] [--invert-mouse-y] [--quiet] "
+                         "[--mouse-speed F] [--invert-mouse-y] [--quiet] "
                          "[--max-frames N] [--vsync-ms N] [--headless] [--uncapped] [--vk-validation] "
                          "[--screenshot <dir>] [--dump-gfx <dir>] [--auto-input SCRIPT] [--profile]\n"
                          "What is not given here comes from b2recomp.ini, next to the program.\n";
@@ -226,8 +226,8 @@ int main(int argc, char** argv) {
             explicit_audio_flag = true;
         } else if (arg == "--volume" && i + 1 < argc) {
             aud_cfg.master_volume = std::strtof(argv[++i], nullptr);
-        } else if (arg == "--mouse-sens" && i + 1 < argc) {
-            in_cfg.mouse_sensitivity = std::strtof(argv[++i], nullptr);
+        } else if (arg == "--mouse-speed" && i + 1 < argc) {
+            in_cfg.mouse_speed = std::strtof(argv[++i], nullptr);
         } else if (arg == "--invert-mouse-y") {
             in_cfg.invert_mouse_y = true;
         } else if (arg == "--auto-input" && i + 1 < argc) {

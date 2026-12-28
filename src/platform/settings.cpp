@@ -216,7 +216,7 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
     if (is("log", "file")) return parse_switch(value, s.log);
     if (is("log", "performance")) return parse_switch(value, s.log_performance);
     if (is("log", "game_calls")) return parse_switch(value, s.log_game_calls);
-    if (is("mouse", "sensitivity")) return parse_number<float>(value, 0.1f, 20.0f, s.mouse_sensitivity);
+    if (is("mouse", "speed")) return parse_number<float>(value, 0.1f, 20.0f, s.mouse_speed);
     if (is("mouse", "invert_y")) return parse_switch(value, s.invert_mouse_y);
     known = false;
     return false;
@@ -227,6 +227,8 @@ constexpr std::string_view kAboutResolution =
     "; borderless: the monitor keeps its own, and this is only the size of the window after Alt+Enter.\n"
     "; auto is 1280x720 for the window and the own resolution of the monitor for fullscreen, or for example 1920x1080.\n"
     "; What the monitor cannot show counts as auto.\n";
+
+constexpr std::string_view kAboutMouse = "; How fast the mouse turns the camera, 0.1 to 20. With 1, a tenth of a degree for each step the mouse counts.\n";
 
 // Files of before 2026-12-25 have one resolution for the window and another for fullscreen. The one of their mode stays.
 std::string with_one_resolution(std::string text) {
@@ -252,6 +254,25 @@ std::string with_one_resolution(std::string text) {
     std::string_view kept = same_text(mode, "fullscreen") ? screen : window;
     if (kept.empty() || kept == "1280x720") kept = "auto";
     if (!done) out.insert(place, std::string(kAboutResolution) + "resolution = " + std::string(kept) + "\n");
+    return out;
+}
+
+// Until 2026-12-28 the mouse had a sensitivity, with other steps: the same number would now be many times faster
+std::string with_mouse_speed(std::string text) {
+    std::string_view section;
+    std::string out;
+    std::size_t place = std::string::npos;
+    bool done = false;
+    for_each_line(text, [&](const Line& line, std::size_t start, std::size_t end) {
+        if (!line.section.empty()) section = line.section;
+        const bool mouse = same_text(section, "mouse");
+        done |= mouse && same_text(line.key, "speed");
+        const std::string_view raw = std::string_view(text).substr(start, end - start + 1);
+        if (mouse && same_text(line.key, "sensitivity")) place = out.size();
+        else if (!mouse || !raw.starts_with("; 0.1 to 20")) out += raw;
+    });
+    if (place == std::string::npos) return text;
+    if (!done) out.insert(place, std::string(kAboutMouse) + "speed = 1.0\n");
     return out;
 }
 
@@ -357,8 +378,7 @@ mute = off
 output = original
 
 [mouse]
-; 0.1 to 20
-sensitivity = 1.0
+)" + std::string(kAboutMouse) + R"(speed = 1.0
 invert_y = off
 
 [launcher]
@@ -425,7 +445,7 @@ SettingsFile::SettingsFile(std::filesystem::path path) : path_(std::move(path)) 
         writable_ = in.good() || in.eof();
         std::erase(text_, '\r');  // save() writes them again
         const std::string as_read = text_;
-        text_ = with_one_resolution(std::move(text_));
+        text_ = with_mouse_speed(with_one_resolution(std::move(text_)));
         changed_ = text_ != as_read;
     } else {
         text_ = default_settings_text();

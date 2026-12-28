@@ -17,12 +17,26 @@ struct GameOptions {
 };
 extern GameOptions g_game_options;
 
-// For the changes in recomp/game_patches.cpp. All of them do nothing with the original options.
+// For the changes in recomp/game_patches.cpp. All of them do nothing with the original options, except those of the mouse.
 bool scene_running_now();  // Drawn by the game, not a recorded movie: those always have 30 pictures per second
 inline bool scenes_at_60() { return g_game_options.scenes_60fps && scene_running_now(); }
 u32 scene_base_step(u32 original);  // Sixtieths a picture lasts: 2 too when the computer only reaches 30 fps
 float scene_step(float original);  // Sixtieths the game moves in this picture. More than 1 when the computer is too slow.
 void keep_scene_time();  // Changes the step the game has just measured, so that all of them together last what the sound does
+
+bool menu_waiting();  // A menu is open, over the game or not, and can be used
+
+// What the mouse moved since the game last read its controller, in degrees. To the right and up are more than 0.
+struct MouseTurn {
+    float yaw = 0, pitch = 0;
+    bool on_stick = false;  // The right stick has it too
+};
+extern MouseTurn g_mouse_turn;
+// The game has just written how much its right stick turns a camera in this step. The mouse turns it exactly what it moved,
+// without the limits of a stick. Without a mouse nothing changes.
+void turn_with_mouse(u64 camera, bool up_and_down, bool sideways);  // In the directions that the place allows
+// The game takes a third of a second to bring a camera to where it has to be. What the mouse turned is already there.
+void follow_mouse(u64 camera);
 
 // Angles in radians, from the one the game wants to the one that is shown
 float camera_angle(u64 camera, float original);  // For each camera in each picture. The main one goes first.

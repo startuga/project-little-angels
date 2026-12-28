@@ -19,8 +19,8 @@ constexpr u64 Y           = 1ULL << 3;   // Shoot / Action
 constexpr u64 StickL      = 1ULL << 4;   // Gravity Reset (L3)
 constexpr u64 StickR      = 1ULL << 5;   // Reset Camera / First-Person (R3)
 constexpr u64 L           = 1ULL << 6;   // Taunt / Umbran Climax
-constexpr u64 R           = 1ULL << 7;   // Lock-On
-constexpr u64 ZL          = 1ULL << 8;   // Change Weapon Set
+constexpr u64 R           = 1ULL << 7;   // Change Weapon Set
+constexpr u64 ZL          = 1ULL << 8;   // Lock-On
 constexpr u64 ZR          = 1ULL << 9;   // Evade / Dodge
 constexpr u64 Plus        = 1ULL << 10;  // Pause Menu
 constexpr u64 Minus       = 1ULL << 11;  // Game Menu
@@ -46,10 +46,14 @@ struct NpadSnapshot {
     i32 stick_rx = 0;  // -32767..+32767 (Right = +)
     i32 stick_ry = 0;  // -32767..+32767 (Up = +)
     u32 attributes = 1;  // bit 0 = IsConnected
+    // What the mouse moved, in degrees (Right = +, Up = +), for the cameras that can turn exactly that much. The right stick
+    // follows the mouse too, unless something else moves it, for what the game only does with a stick.
+    float mouse_yaw = 0, mouse_pitch = 0;
+    bool mouse_on_stick = false;
 };
 
 struct InputConfig {
-    float mouse_sensitivity = 1.0f;
+    float mouse_speed = 1.0f;  // Tenths of a degree the camera turns for each step of the mouse
     bool invert_mouse_y = false;
     // Optional scripted inputs for automated/headless testing:
     // Format: "frame:BUTTON:duration,frame2:BUTTON2:duration2"
@@ -71,17 +75,19 @@ void input_end_frame(u64 frame_number, SDL_Window* window);
 
 // Thread-safe snapshot queries used by nn::hid HLE
 NpadSnapshot input_get_npad_snapshot();
+// The same, for when the game reads its controller. Until it does, no press nor movement of the mouse is forgotten.
+NpadSnapshot input_take_npad_snapshot();
+// While a menu waits for a choice, the left button of the mouse is OK, the right one goes back and R is X alone
+void input_set_menu(bool open);
 void input_get_keyboard_bitmap(u64 out_bits[4]);
 void input_set_rumble(float low_amp, float high_amp);
 
-// Clean-room unit-testable mapping helper (pure function, no SDL dependency needed!)
-NpadSnapshot map_bayonetta_pc_controls(
-    const bool keys[512],
-    u32 mouse_buttons,  // bit0=LMB, bit1=MMB, bit2=RMB
-    float mouse_dx,
-    float mouse_dy,
-    float mouse_sens,
-    bool invert_mouse_y);
+// Clean-room unit-testable mapping helpers (pure functions, no SDL dependency needed!)
+constexpr u32 kMouseLeft = 1, kMouseMiddle = 2, kMouseRight = 4, kMouseChoose = 8, kMouseBack = 16;  // The last two: in a menu
+constexpr int kMenuKeyR = 511;  // R pressed in a menu. No key has this number.
+NpadSnapshot map_bayonetta_pc_controls(const bool keys[512], u32 mouse_buttons);
+void add_mouse_motion(NpadSnapshot& s, float mouse_dx, float mouse_dy, float mouse_speed, bool invert_mouse_y);
+void apply_round_deadzone(float& x, float& y);  // -1..+1
 
 // Parse scripted auto-input string ("frame:BTN:dur,...") and evaluate at a given frame
 u64 eval_auto_input_script(const std::string& script, u64 frame_number,

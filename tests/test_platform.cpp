@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -34,30 +35,30 @@ void test_bayonetta_pc_keyboard_mouse_bindings() {
 
     // 1. Movement WASD + Diagonal Normalization + Walk (Ctrl)
     keys[SDL_SCANCODE_W] = true;
-    auto s = map_bayonetta_pc_controls(keys, 0, 0.0f, 0.0f, 1.0f, false);
+    auto s = map_bayonetta_pc_controls(keys, 0);
     CHECK(s.stick_lx == 0 && s.stick_ly == 32767);
     CHECK((s.buttons & npad_btn::StickLUp) != 0);
 
     keys[SDL_SCANCODE_D] = true;
-    s = map_bayonetta_pc_controls(keys, 0, 0.0f, 0.0f, 1.0f, false);
+    s = map_bayonetta_pc_controls(keys, 0);
     const double diag = std::sqrt(double(s.stick_lx) * s.stick_lx + double(s.stick_ly) * s.stick_ly);
     CHECK(diag > 32700.0 && diag <= 32768.0);
 
     keys[SDL_SCANCODE_LCTRL] = true;  // Walk modifier scales stick to ~45%
-    s = map_bayonetta_pc_controls(keys, 0, 0.0f, 0.0f, 1.0f, false);
+    s = map_bayonetta_pc_controls(keys, 0);
     const double walk_mag = std::sqrt(double(s.stick_lx) * s.stick_lx + double(s.stick_ly) * s.stick_ly);
     CHECK(walk_mag > 14000.0 && walk_mag < 15500.0);
 
     // 2. Combat bindings from official Bayonetta PC screenshots
     std::memset(keys, 0, sizeof(keys));
-    CHECK((map_bayonetta_pc_controls(keys, 1u, 0, 0, 1, false).buttons & npad_btn::X) != 0);  // LMB = Punch (X)
-    CHECK((map_bayonetta_pc_controls(keys, 4u, 0, 0, 1, false).buttons & npad_btn::A) != 0);  // RMB = Kick (A)
-    CHECK((map_bayonetta_pc_controls(keys, 2u, 0, 0, 1, false).buttons & npad_btn::Y) != 0);  // MMB = Action (Y)
+    CHECK((map_bayonetta_pc_controls(keys, 1u).buttons & npad_btn::X) != 0);  // LMB = Punch (X)
+    CHECK((map_bayonetta_pc_controls(keys, 4u).buttons & npad_btn::A) != 0);  // RMB = Kick (A)
+    CHECK((map_bayonetta_pc_controls(keys, 2u).buttons & npad_btn::Y) != 0);  // MMB = Action (Y)
 
     auto test_key = [&](int sc, b2::u64 expected) {
         std::memset(keys, 0, sizeof(keys));
         keys[sc] = true;
-        const auto res = map_bayonetta_pc_controls(keys, 0, 0, 0, 1.0f, false);
+        const auto res = map_bayonetta_pc_controls(keys, 0);
         CHECK((res.buttons & expected) == expected);
     };
 
@@ -68,9 +69,9 @@ void test_bayonetta_pc_keyboard_mouse_bindings() {
     test_key(SDL_SCANCODE_R,         npad_btn::X | npad_btn::A);       // R = Chance Attack (X+A)
     test_key(SDL_SCANCODE_F,         npad_btn::StickL);                // F = Gravity Reset (L3)
     test_key(SDL_SCANCODE_Q,         npad_btn::L);                     // Q = Taunt / Umbran Climax (L)
-    test_key(SDL_SCANCODE_COMMA,     npad_btn::ZL);                    // , = Change Weapon (ZL)
-    test_key(SDL_SCANCODE_PERIOD,    npad_btn::ZL);                    // . = Change Weapon (ZL)
-    test_key(SDL_SCANCODE_LALT,      npad_btn::R);                     // Alt = Lock-On (R)
+    test_key(SDL_SCANCODE_COMMA,     npad_btn::R);                     // , = Change Weapon (R)
+    test_key(SDL_SCANCODE_PERIOD,    npad_btn::R);                     // . = Change Weapon (R)
+    test_key(SDL_SCANCODE_LALT,      npad_btn::ZL);                    // Alt = Lock-On (ZL)
     test_key(SDL_SCANCODE_LSHIFT,    npad_btn::ZR);                    // Shift = Evade (ZR)
     test_key(SDL_SCANCODE_INSERT,    npad_btn::StickR);                // Insert = Reset Camera (R3)
     test_key(SDL_SCANCODE_1,         npad_btn::Left);                  // 1 = Use Item (Left)
@@ -79,25 +80,66 @@ void test_bayonetta_pc_keyboard_mouse_bindings() {
     test_key(SDL_SCANCODE_TAB,       npad_btn::Minus);                 // Tab = Game Menu (Minus)
     test_key(SDL_SCANCODE_ESCAPE,    npad_btn::Plus);                  // Esc = Pause Menu (Plus)
 
-    // 3. Camera keyboard keys (Home/End/Delete/PageDown) + Mouse motion
+    // 3. Camera keyboard keys (Home/End/Delete/PageDown)
     std::memset(keys, 0, sizeof(keys));
     keys[SDL_SCANCODE_HOME] = true;
-    CHECK(map_bayonetta_pc_controls(keys, 0, 0, 0, 1.0f, false).stick_ry == 32767);
+    CHECK(map_bayonetta_pc_controls(keys, 0).stick_ry == 32767);
     keys[SDL_SCANCODE_HOME] = false;
     keys[SDL_SCANCODE_END] = true;
-    CHECK(map_bayonetta_pc_controls(keys, 0, 0, 0, 1.0f, false).stick_ry == -32767);
+    CHECK(map_bayonetta_pc_controls(keys, 0).stick_ry == -32767);
     keys[SDL_SCANCODE_END] = false;
     keys[SDL_SCANCODE_DELETE] = true;
-    CHECK(map_bayonetta_pc_controls(keys, 0, 0, 0, 1.0f, false).stick_rx == -32767);
+    CHECK(map_bayonetta_pc_controls(keys, 0).stick_rx == -32767);
     keys[SDL_SCANCODE_DELETE] = false;
     keys[SDL_SCANCODE_PAGEDOWN] = true;
-    CHECK(map_bayonetta_pc_controls(keys, 0, 0, 0, 1.0f, false).stick_rx == 32767);
+    CHECK(map_bayonetta_pc_controls(keys, 0).stick_rx == 32767);
     keys[SDL_SCANCODE_PAGEDOWN] = false;
 
-    const auto m_norm = map_bayonetta_pc_controls(keys, 0, 10.0f, -10.0f, 1.0f, false);
-    CHECK(m_norm.stick_rx > 0 && m_norm.stick_ry > 0);
-    const auto m_inv = map_bayonetta_pc_controls(keys, 0, 10.0f, -10.0f, 1.0f, true);
-    CHECK(m_inv.stick_rx > 0 && m_inv.stick_ry < 0);
+
+    // 4. In a menu the left button is OK and the right one goes back
+    CHECK(map_bayonetta_pc_controls(keys, kMouseChoose).buttons == npad_btn::A);
+    CHECK(map_bayonetta_pc_controls(keys, kMouseBack).buttons == npad_btn::B);
+    keys[kMenuKeyR] = true;
+    CHECK(map_bayonetta_pc_controls(keys, 0).buttons == npad_btn::X);
+}
+
+void test_mouse_motion() {
+    using namespace b2::platform;
+    const auto close_to = [](float a, float b) { return std::fabs(a - b) < 0.001f; };
+    const auto moved = [](float x, float y, float speed, bool invert, NpadSnapshot s = {}) {
+        add_mouse_motion(s, x, y, speed, invert);
+        return s;
+    };
+    auto s = moved(10, -20, 1, false);
+    CHECK(close_to(s.mouse_yaw, 1) && close_to(s.mouse_pitch, 2) && s.mouse_on_stick);
+    CHECK(s.stick_rx > 0 && s.stick_ry > s.stick_rx);
+    s = moved(10, -20, 2.5f, true);
+    CHECK(close_to(s.mouse_yaw, 2.5f) && close_to(s.mouse_pitch, -5) && s.stick_ry == -32767);
+    s = moved(1, 0, 0.1f, false);  // The game ignores a stick below a fifth
+    CHECK(s.stick_rx > 32767 / 5 && s.stick_rx < 32767 / 4 && s.stick_ry == 0);
+    s = moved(-5000, 0, 1, false);
+    CHECK(close_to(s.mouse_yaw, -500) && s.stick_rx == -32767);
+    CHECK(!moved(0, 0, 1, false).mouse_on_stick);
+
+    // A stick that is in use keeps its movement, and the mouse adds its own
+    NpadSnapshot pushed;
+    pushed.stick_rx = 20000;
+    s = moved(-10, 0, 1, false, pushed);
+    CHECK(close_to(s.mouse_yaw, -1) && !s.mouse_on_stick && s.stick_rx == 20000 && s.stick_ry == 0);
+}
+
+void test_round_deadzone() {
+    using namespace b2::platform;
+    const auto pushed = [](float x, float y) {
+        apply_round_deadzone(x, y);
+        return std::pair(x, y);
+    };
+    CHECK(pushed(0, 0) == std::pair(0.0f, 0.0f) && pushed(0.05f, -0.05f) == std::pair(0.0f, 0.0f));
+    const auto [x, y] = pushed(0.3f, 0.1f);
+    CHECK(x > 0.2f && x < 0.3f && std::fabs(x - 3 * y) < 0.001f);  // The same direction
+    CHECK(pushed(-1, 0).first == -1.0f && pushed(0, 1).second == 1.0f);
+    const auto [dx, dy] = pushed(0.7071f, -0.7071f);
+    CHECK(std::hypot(dx, dy) > 0.999f && dy < 0);  // A full diagonal stays full: the character runs from about 0.9
 }
 
 void test_auto_input_script() {
@@ -112,6 +154,32 @@ void test_auto_input_script() {
     CHECK(ly == 32767);
 }
 
+b2::platform::NpadSnapshot next_picture(SDL_Window* window) {
+    b2::platform::input_end_frame(1, window);
+    return b2::platform::input_take_npad_snapshot();
+}
+
+SDL_Event key_event(SDL_EventType type, SDL_Scancode key) {
+    SDL_Event ev{};
+    ev.type = type;
+    ev.key.scancode = key;
+    return ev;
+}
+
+SDL_Event click_event(SDL_EventType type, b2::u8 button) {
+    SDL_Event ev{};
+    ev.type = type;
+    ev.button.button = button;
+    return ev;
+}
+
+SDL_Event motion_event(float x) {
+    SDL_Event ev{};
+    ev.type = SDL_EVENT_MOUSE_MOTION;
+    ev.motion.xrel = x;
+    return ev;
+}
+
 // Attacking with a free cursor could hit the window close button and end the game in the middle of a fight.
 void test_click_locks_mouse() {
     using namespace b2::platform;
@@ -121,31 +189,190 @@ void test_click_locks_mouse() {
     CHECK(window != nullptr);
     input_init(window);
 
-    SDL_Event motion{};
-    motion.type = SDL_EVENT_MOUSE_MOTION;
-    motion.motion.xrel = 200.0f;
     const auto camera_x = [&] {
-        input_handle_sdl_event(motion, window);
-        input_end_frame(1, window);
-        return input_get_npad_snapshot().stick_rx;
+        input_handle_sdl_event(motion_event(200), window);
+        return next_picture(window).mouse_yaw;
     };
     CHECK(!SDL_GetWindowRelativeMouseMode(window));
     CHECK(camera_x() == 0);
 
-    SDL_Event click{};
-    click.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
-    click.button.button = SDL_BUTTON_LEFT;
-    input_handle_sdl_event(click, window);
+    input_handle_sdl_event(click_event(SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_LEFT), window);
     CHECK(SDL_GetWindowRelativeMouseMode(window));
     CHECK(camera_x() > 0);
-    CHECK((input_get_npad_snapshot().buttons & npad_btn::X) != 0);  // the click still punches
+    CHECK(input_get_npad_snapshot().buttons == 0 || input_get_npad_snapshot().buttons == npad_btn::StickRRight);  // This click does not punch
+    input_handle_sdl_event(click_event(SDL_EVENT_MOUSE_BUTTON_UP, SDL_BUTTON_LEFT), window);
+    input_handle_sdl_event(click_event(SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_LEFT), window);
+    CHECK((next_picture(window).buttons & npad_btn::X) != 0);  // The next one does
+    input_handle_sdl_event(click_event(SDL_EVENT_MOUSE_BUTTON_UP, SDL_BUTTON_LEFT), window);
 
-    SDL_Event escape{};
-    escape.type = SDL_EVENT_KEY_DOWN;
-    escape.key.scancode = SDL_SCANCODE_ESCAPE;
-    input_handle_sdl_event(escape, window);
+    // Esc is the pause menu, and the mouse has to turn the camera as soon as it closes
+    input_handle_sdl_event(key_event(SDL_EVENT_KEY_DOWN, SDL_SCANCODE_ESCAPE), window);
+    CHECK(SDL_GetWindowRelativeMouseMode(window));
+    CHECK((next_picture(window).buttons & npad_btn::Plus) != 0);
+    input_handle_sdl_event(key_event(SDL_EVENT_KEY_UP, SDL_SCANCODE_ESCAPE), window);
+    input_handle_sdl_event(key_event(SDL_EVENT_KEY_DOWN, SDL_SCANCODE_F1), window);
     CHECK(!SDL_GetWindowRelativeMouseMode(window));
 
+    // Over the whole monitor it does not wait for a click. A window does, because it may be there to be moved.
+    const auto window_event = [&](SDL_EventType type) {
+        SDL_Event ev{};
+        ev.type = type;
+        input_handle_sdl_event(ev, window);
+        return SDL_GetWindowRelativeMouseMode(window);
+    };
+    CHECK(!window_event(SDL_EVENT_WINDOW_FOCUS_GAINED));
+    SDL_ShowWindow(window);
+    CHECK(SDL_SetWindowFullscreen(window, true));
+    CHECK((SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0);
+    CHECK(window_event(SDL_EVENT_WINDOW_FOCUS_GAINED));
+    CHECK(!window_event(SDL_EVENT_WINDOW_FOCUS_LOST));
+    CHECK(window_event(SDL_EVENT_WINDOW_FOCUS_GAINED));
+
+    input_shutdown();
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+}
+
+void test_nothing_is_lost_between_pictures() {
+    using namespace b2::platform;
+    input_init(nullptr);
+    next_picture(nullptr);
+
+    // Pressed and released before the picture ends
+    const auto tap = [] {
+        input_handle_sdl_event(key_event(SDL_EVENT_KEY_DOWN, SDL_SCANCODE_SPACE), nullptr);
+        input_handle_sdl_event(key_event(SDL_EVENT_KEY_UP, SDL_SCANCODE_SPACE), nullptr);
+        input_handle_sdl_event(click_event(SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_LEFT), nullptr);
+        input_handle_sdl_event(click_event(SDL_EVENT_MOUSE_BUTTON_UP, SDL_BUTTON_LEFT), nullptr);
+    };
+    tap();
+    CHECK(next_picture(nullptr).buttons == (npad_btn::B | npad_btn::X));
+    CHECK(next_picture(nullptr).buttons == 0);
+
+    // The game skips a picture: the press waits for it, but not for long
+    tap();
+    input_end_frame(1, nullptr);
+    CHECK(next_picture(nullptr).buttons == (npad_btn::B | npad_btn::X));
+    CHECK(next_picture(nullptr).buttons == 0);
+    tap();
+    for (int i = 0; i < 30; ++i) input_end_frame(1, nullptr);
+    CHECK(input_take_npad_snapshot().buttons == 0);
+
+    // Held for as long as it is down
+    input_handle_sdl_event(key_event(SDL_EVENT_KEY_DOWN, SDL_SCANCODE_LALT), nullptr);
+    for (int i = 0; i < 30; ++i) CHECK(next_picture(nullptr).buttons == npad_btn::ZL);
+    input_handle_sdl_event(key_event(SDL_EVENT_KEY_UP, SDL_SCANCODE_LALT), nullptr);
+    CHECK(next_picture(nullptr).buttons == 0);
+    input_shutdown();
+}
+
+void test_mouse_in_menus() {
+    using namespace b2::platform;
+    input_init(nullptr);
+    const auto down = [](b2::u8 button) { input_handle_sdl_event(click_event(SDL_EVENT_MOUSE_BUTTON_DOWN, button), nullptr); };
+    const auto up = [](b2::u8 button) { input_handle_sdl_event(click_event(SDL_EVENT_MOUSE_BUTTON_UP, button), nullptr); };
+    input_set_menu(true);
+    down(SDL_BUTTON_LEFT);
+    CHECK(next_picture(nullptr).buttons == npad_btn::A);
+    input_set_menu(false);  // "Return to Game" with the button still down must not punch
+    CHECK(next_picture(nullptr).buttons == npad_btn::A);
+    up(SDL_BUTTON_LEFT);
+    CHECK(next_picture(nullptr).buttons == 0);
+    down(SDL_BUTTON_LEFT);
+    down(SDL_BUTTON_RIGHT);
+    CHECK(next_picture(nullptr).buttons == (npad_btn::X | npad_btn::A));  // Punch and kick again
+    input_set_menu(true);
+    CHECK(next_picture(nullptr).buttons == (npad_btn::X | npad_btn::A));
+    up(SDL_BUTTON_LEFT);
+    up(SDL_BUTTON_RIGHT);
+    down(SDL_BUTTON_RIGHT);
+    CHECK(next_picture(nullptr).buttons == npad_btn::B);
+    up(SDL_BUTTON_RIGHT);
+
+    SDL_Event r = key_event(SDL_EVENT_KEY_DOWN, SDL_SCANCODE_R);
+    input_handle_sdl_event(r, nullptr);
+    CHECK(next_picture(nullptr).buttons == npad_btn::X);
+    input_set_menu(false);
+    r.key.repeat = true;
+    input_handle_sdl_event(r, nullptr);
+    CHECK(next_picture(nullptr).buttons == npad_btn::X);
+    input_handle_sdl_event(key_event(SDL_EVENT_KEY_UP, SDL_SCANCODE_R), nullptr);
+    CHECK(next_picture(nullptr).buttons == 0);
+    r.key.repeat = false;
+    input_handle_sdl_event(r, nullptr);
+    CHECK(next_picture(nullptr).buttons == (npad_btn::X | npad_btn::A));
+    input_handle_sdl_event(key_event(SDL_EVENT_KEY_UP, SDL_SCANCODE_R), nullptr);
+    input_shutdown();
+}
+
+// The game may read its controller twice, or not at all, for one picture
+void test_mouse_turns_once() {
+    using namespace b2::platform;
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+    CHECK(SDL_Init(SDL_INIT_VIDEO));
+    SDL_Window* window = SDL_CreateWindow("test", 64, 64, SDL_WINDOW_HIDDEN);
+    input_init(window);
+    input_handle_sdl_event(click_event(SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_LEFT), window);
+    input_handle_sdl_event(motion_event(30), window);
+    input_end_frame(1, window);
+    input_handle_sdl_event(motion_event(20), window);
+    CHECK(std::fabs(next_picture(window).mouse_yaw - 5.0f) < 0.001f);
+    CHECK(input_take_npad_snapshot().mouse_yaw == 0);
+    CHECK(next_picture(window).mouse_yaw == 0);
+    input_shutdown();
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+}
+
+// Virtual controllers: every one is ready, and the last one touched plays
+void test_several_gamepads() {
+    using namespace b2::platform;
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");  // This window never has the focus
+    // Without the real ones of this computer
+    for (const char* hint : {SDL_HINT_JOYSTICK_HIDAPI, SDL_HINT_XINPUT_ENABLED, SDL_HINT_JOYSTICK_RAWINPUT, SDL_HINT_JOYSTICK_DIRECTINPUT, SDL_HINT_JOYSTICK_WGI, SDL_HINT_JOYSTICK_GAMEINPUT}) {
+        SDL_SetHint(hint, "0");
+    }
+    CHECK(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD));
+    SDL_Window* window = SDL_CreateWindow("test", 64, 64, SDL_WINDOW_HIDDEN);
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    const SDL_JoystickID ids[2] = {SDL_AttachVirtualJoystick(&desc), SDL_AttachVirtualJoystick(&desc)};
+    CHECK(ids[0] != 0 && ids[1] != 0);
+    input_init(window);
+    const auto picture = [&] {
+        SDL_Event ev;
+        SDL_UpdateGamepads();
+        while (SDL_PollEvent(&ev)) input_handle_sdl_event(ev, window);
+        return next_picture(window);
+    };
+    picture();
+    SDL_Joystick* pads[2] = {SDL_GetJoystickFromID(ids[0]), SDL_GetJoystickFromID(ids[1])};
+    CHECK(pads[0] && pads[1]);
+    if (pads[0] && pads[1]) {
+        for (SDL_Joystick* pad : {pads[0], pads[1], pads[0]}) {
+            SDL_SetJoystickVirtualButton(pad, SDL_GAMEPAD_BUTTON_EAST, true);
+            CHECK(picture().buttons == npad_btn::A);
+            SDL_SetJoystickVirtualButton(pad, SDL_GAMEPAD_BUTTON_EAST, false);
+            CHECK(picture().buttons == 0);
+            SDL_SetJoystickVirtualAxis(pad, SDL_GAMEPAD_AXIS_LEFTX, 32767);
+            CHECK(picture().stick_lx == 32767);
+            SDL_SetJoystickVirtualAxis(pad, SDL_GAMEPAD_AXIS_LEFTX, 0);
+            CHECK(picture().stick_lx == 0);
+        }
+        // A worn stick of the one that is not in use does not disturb
+        SDL_SetJoystickVirtualAxis(pads[1], SDL_GAMEPAD_AXIS_LEFTX, 9000);
+        CHECK(picture().stick_lx == 0);
+        SDL_SetJoystickVirtualButton(pads[0], SDL_GAMEPAD_BUTTON_EAST, true);
+        picture();
+        SDL_DetachVirtualJoystick(ids[0]);  // Unplugged with a button down
+        CHECK((picture().buttons & npad_btn::A) == 0);
+        SDL_SetJoystickVirtualButton(pads[1], SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, true);
+        CHECK((picture().buttons & npad_btn::L) != 0);
+    }
     input_shutdown();
     SDL_DestroyWindow(window);
     SDL_Quit();
@@ -193,7 +420,7 @@ void test_settings_text() {
                                 "internal_resolution = 3840x2160\nshadow_resolution = 4X\nanisotropic_filtering = 16x\ncutscene_fps = 60\nfield_of_view = 65\naspect_ratio = Screen\n"
                                 "shadow_distance = 3x\nshadow_patches = Fixed\nshadow_culling = Off\nobject_distance = Max\ntexture_quality = Enhanced\nhud_quality = Enhanced\nframe_rate = Unlimited\n"
                                 "monitor = 2\nvsync = no\ntexture_decoding = GPU\n[audio]\n; volume = 5\nvolume = 35\nmute = on\noutput = Stereo\n"
-                                "[mouse]\nsensitivity = 2.5\ninvert_y = TRUE\n[launcher]\nambience = off\nmenu_sounds = off\nborders = off\n"
+                                "[mouse]\nspeed = 2.5\ninvert_y = TRUE\n[launcher]\nambience = off\nmenu_sounds = off\nborders = off\n"
                                 "[log]\nfile = off\nperformance = off\ngame_calls = off", problems);
     CHECK(problems.empty());
     CHECK(s.main_file == "C:\\Jogos\\Ação; #1 = (En,Ja)\\main");
@@ -203,14 +430,14 @@ void test_settings_text() {
     CHECK(s.internal_height == 2160 && s.shadow_scale == 4 && s.anisotropy == 16 && s.cutscenes_60fps && s.field_of_view == 65);
     CHECK(s.shadow_distance == 3 && s.clean_shadows && s.steady_shadows && s.object_distance == 1000 && s.sharper_textures && s.hud_quality == HudQuality::Enhanced && s.frame_rate == 0);
     CHECK(kAspectRatios[s.aspect_ratio].name == "screen" && kAspectRatios[s.aspect_ratio].width == 0);
-    CHECK(s.volume == 35 && s.mute && s.mouse_sensitivity == 2.5f && s.invert_mouse_y);
+    CHECK(s.volume == 35 && s.mute && s.mouse_speed == 2.5f && s.invert_mouse_y);
     CHECK(kSoundOutputs[s.sound_output].channels == 2 && kSoundOutputs[Settings{}.sound_output].channels == 6);
     CHECK(!s.launcher_ambience && !s.launcher_menu_sounds && !s.launcher_borders);
     CHECK(!s.log && !s.log_performance && !s.log_game_calls);
 
     // Nonsense keeps the default and is reported
     s = parse_settings("[video]\nmode = big\nresolution = 0x0\nresolution = 1920\nmonitor = -1\nvsync =\n"
-                       "[audio]\nvolume = 101\nvolume = 5O\n[mouse]\nsensitivity = nan\n[game]\nlanguage = pt\ncheats = on\nmain",
+                       "[audio]\nvolume = 101\nvolume = 5O\n[mouse]\nspeed = nan\n[game]\nlanguage = pt\ncheats = on\nmain",
                        problems);
     CHECK(s == Settings{});
     CHECK(problems.size() == 10);
@@ -389,6 +616,19 @@ void test_settings_file() {
     CHECK(adopted("fullscreen", "1600x900", "2560x1440") == "2560x1440");
     CHECK(adopted("fullscreen", "1600x900", "auto") == "0x0");
     CHECK(adopted("window", "1280x720", "2560x1440") == "0x0");  // It was not chosen: every file had it
+
+    // The mouse had a sensitivity with other steps, which is not the speed of now
+    std::ofstream(file, std::ios::binary) << "[video]\r\nresolution = auto\r\n[mouse]\r\n; 0.1 to 20\r\nsensitivity = 10\r\ninvert_y = on\r\n; mine\r\n";
+    {
+        SettingsFile s(file);
+        CHECK(s.values().mouse_speed == 1.0f && s.values().invert_mouse_y);
+        s.save();
+    }
+    const std::string now = read();
+    CHECK(now.starts_with("[video]\r\nresolution = auto\r\n[mouse]\r\n; How fast the mouse") && now.ends_with("\r\nspeed = 1.0\r\ninvert_y = on\r\n; mine\r\n"));
+    CHECK(now.find("sensitivity") == std::string::npos && now.find("; 0.1 to 20\r\n") == std::string::npos);
+    std::ofstream(file, std::ios::binary) << "[mouse]\r\nspeed = 2.5\r\nsensitivity = 10";
+    CHECK(SettingsFile(file).values().mouse_speed == 2.5f);
     fs::remove_all(dir);
 }
 
@@ -436,7 +676,7 @@ void test_options() {
     odd.resolution_height = 850;
     odd.monitor = 3;
     odd.volume = 37;
-    odd.mouse_sensitivity = 1.1f;
+    odd.mouse_speed = 1.1f;
     const std::vector<Option> custom = list(odd);
     CHECK(custom[1].choices[custom[1].current].value == "1500x850");
     CHECK(custom[15].choices[custom[15].current].value == "3");
@@ -500,7 +740,13 @@ int main() {
     CHECK(GetACP() == CP_UTF8);  // utf8.manifest reaches every program, so paths and arguments may use any language
     test_bayonetta_pc_keyboard_mouse_bindings();
     test_auto_input_script();
+    test_mouse_motion();
+    test_round_deadzone();
     test_click_locks_mouse();
+    test_nothing_is_lost_between_pictures();
+    test_mouse_in_menus();
+    test_mouse_turns_once();
+    test_several_gamepads();
     test_host_audio_muted();
     test_two_audio_outputs();
     test_settings_text();

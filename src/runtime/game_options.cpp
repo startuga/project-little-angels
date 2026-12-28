@@ -11,11 +11,12 @@
 namespace b2::rt {
 
 GameOptions g_game_options;
+MouseTurn g_mouse_turn;
 
 namespace {
 
 // Where the game 1.2.0 keeps the addresses of these variables
-constexpr u64 kFlags = 0x18668e0;  // u64. Bit 37: a scene or a movie is running
+constexpr u64 kFlags = 0x18668e0;  // u64. Bit 37: a scene or a movie is running. In the next u64, bit 29: a menu can be used
 constexpr u64 kCamera = 0x18668f0;  // The main one: its place is a vector at 0x170, what it looks at another at 0x180
 constexpr u64 kAngle = 0x94;  // In a camera: from top to bottom, in radians
 constexpr u64 kMovie = 0x18694b0;  // u32. Not 0: it is a movie
@@ -26,6 +27,16 @@ u64 variable(u64 pointer) { return mem_read<u64>(g_image_base + pointer); }
 // In the flags: scripted shot without control of the character, scene, main menus, end of a chapter and loading screen
 constexpr u64 kNotPlaying = u64{1} << 24 | u64{1} << 37 | u64{1} << 58 | u64{1} << 59 | u64{1} << 60;
 
+// The book of weapons, the pause menu, the options and the main menus, with the shop
+constexpr u64 kMenu = u64{1} << 4 | u64{1} << 9 | u64{1} << 42 | u64{1} << 58;
+
+// In a camera that follows the character
+constexpr u64 kTurn = 0xd70;  // How much the right stick turns it in this step, down and to the right, in radians
+constexpr u64 kStickOff = 0xf34;  // u32. Not 0: the stick does not turn it
+constexpr u64 kStickMoved[] = {0xd5c, 0xd68};  // u32. 1: the player is choosing where it looks
+// Its place and what it looks at: where they have to be, where they had to be in the last step, and where they are on the way
+constexpr u64 kWantedPlace = 0x590, kWantedTarget = 0x5a0, kLastPlace = 0xac0, kLastTarget = 0xad0, kPlaceNow = 0x4f0, kTargetNow = 0x500;
+
 // In an effect
 constexpr u64 kUpdate = 0x18;  // In the table of its class: the function that moves it
 constexpr u64 kEffects = 0x38;  // What keeps all of them. There, at 0x1ec8, is the entry of the object that is always where the camera is.
@@ -35,6 +46,7 @@ constexpr u64 kEffectPlace = 0x1c0, kEffectSize = 0x220;  // In the world, and m
 constexpr u64 kEmitterUpdate = 0xe97f0c;
 
 constexpr float kScreen = 16.0f / 9.0f;
+constexpr float kDegree = std::numbers::pi_v<float> / 180.0f;
 
 std::atomic<float> g_wider = 1.0f;  // How many times more is seen now. Only the main camera changes it; several threads read it.
 
@@ -78,6 +90,24 @@ float shadow_growth(u64 shadows, int zone) {
     return zone == 0 ? std::clamp(g_game_options.shadow_resolution / 2.0f, 1.0f, growth) : growth;
 }
 
+// What the mouse turned in this step of the game, in radians
+struct {
+    u64 camera = 0;
+    float yaw = 0, pitch = 0;
+} g_turned;
+
+// From what a camera looks at to its place
+struct Orbit {
+    float yaw, pitch, distance;
+};
+
+Orbit orbit(u64 place, u64 target) {
+    float d[3];
+    for (int i = 0; i < 3; ++i) d[i] = mem_read<float>(place + 4 * i) - mem_read<float>(target + 4 * i);
+    const float flat = std::hypot(d[0], d[2]);
+    return {std::atan2(d[0], d[2]), std::atan2(d[1], flat), std::hypot(flat, d[1])};
+}
+
 // How many times larger than in the original each point of the picture is, or 1 if it is smaller
 float shadow_coarseness(float growth) { return std::max(1.0f, growth / g_game_options.shadow_resolution); }
 
@@ -85,6 +115,40 @@ float shadow_coarseness(float growth) { return std::max(1.0f, growth / g_game_op
 
 bool scene_running_now() {
     return ((mem_read<u64>(variable(kFlags)) >> 37) & 1) != 0 && mem_read<u32>(variable(kMovie)) == 0;
+}
+
+bool menu_waiting() {
+    const u64 flags = variable(kFlags);
+    return (mem_read<u64>(flags) & kMenu) != 0 && ((mem_read<u64>(flags + 8) >> 29) & 1) != 0;
+}
+
+void turn_with_mouse(u64 camera, bool up_and_down, bool sideways) {
+    const MouseTurn moved = g_mouse_turn;
+    if ((moved.yaw == 0 && moved.pitch == 0) || mem_read<u32>(camera + kStickOff) != 0) return;
+    // As slow as the game makes its stick where the picture is enlarged
+    const float enlarged = mem_read<float>(camera + kAngle) / (kGameFieldOfView * kDegree);
+    const float speed = std::clamp(enlarged < 0.8f ? enlarged / 2.0f : enlarged, 0.1f, 1.0f) * kDegree;
+    const auto turn = [&](u64 place, float degrees, bool allowed) {
+        if (allowed) mem_write<float>(place, (moved.on_stick ? 0.0f : mem_read<float>(place)) + degrees * speed);
+    };
+    turn(camera + kTurn, -moved.pitch, up_and_down);
+    turn(camera + kTurn + 4, moved.yaw, sideways);
+    for (const u64 flag : kStickMoved) mem_write<u32>(camera + flag, 1);
+    g_turned = {camera, moved.yaw * speed, moved.pitch * speed};
+}
+
+void follow_mouse(u64 camera) {
+    const auto turned = std::exchange(g_turned, {});
+    if (turned.camera != camera) return;
+    // The camera may have other reasons to turn, or not turn because of a limit
+    const Orbit wanted = orbit(camera + kWantedPlace, camera + kWantedTarget), last = orbit(camera + kLastPlace, camera + kLastTarget);
+    const auto part = [](float whole, float mouse) { return std::copysign(std::min(std::fabs(whole), std::fabs(mouse)), whole); };
+    Orbit now = orbit(camera + kPlaceNow, camera + kTargetNow);
+    now.yaw += part(std::remainder(wanted.yaw - last.yaw, 360.0f * kDegree), turned.yaw);
+    now.pitch = std::clamp(now.pitch + part(wanted.pitch - last.pitch, turned.pitch), -89.0f * kDegree, 89.0f * kDegree);
+    const float flat = now.distance * std::cos(now.pitch);
+    const float d[3] = {flat * std::sin(now.yaw), now.distance * std::sin(now.pitch), flat * std::cos(now.yaw)};
+    for (int i = 0; i < 3; ++i) mem_write<float>(camera + kPlaceNow + 4 * i, mem_read<float>(camera + kTargetNow + 4 * i) + d[i]);
 }
 
 float scene_step(float original) { return scenes_at_60() ? mem_read<float>(variable(kClock) + 0xc8) : original; }

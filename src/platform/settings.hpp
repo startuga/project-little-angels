@@ -72,7 +72,7 @@ struct Settings {
     bool log_performance = true;
     bool log_game_calls = true;
 
-    float mouse_sensitivity = 1.0f;
+    float mouse_speed = 1.0f;  // Tenths of a degree for each step of the mouse
     bool invert_mouse_y = false;
 
     bool operator==(const Settings&) const = default;

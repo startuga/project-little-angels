@@ -18,6 +18,8 @@ namespace {
 // Wider pictures. The game keeps working with 1280x720 pixels, which the graphics make wider.
 //
 // Distance of the objects and of the shadows. Each object has its own limits, and each place those of its shadows.
+//
+// Mouse. A stick has a speed and a mouse has a movement, which is lost when it goes through a stick.
 constexpr GamePatch kPatches[] = {
     // How many sixtieths a picture lasts. A shot ends that long before its length is over.
     {0x7b47d0, 0x11000500, false, "ctx.x[0] = scene_base_step(u32(ctx.x[0]));"},
@@ -25,6 +27,11 @@ constexpr GamePatch kPatches[] = {
     {0x7d6e88, 0x94051a18, false, "picture_to_interface(ctx.x[19]);"},
     // An effect that bends what is behind it, such as water on the lens, when its place and its size are known
     {0x907cdc, 0xa9437bfd, false, "keep_in_picture(ctx.x[19]);"},
+    // Just before a camera starts on its way to a new place
+    {0x9238e4, 0xf00059e8, false, "follow_mouse(ctx.x[19]);"},
+    // How much the right stick turns a camera in this step: for almost all of them, and for one with limits of its own
+    {0x93c27c, 0xf9400008, false, "turn_with_mouse(ctx.x[19], u32(ctx.x[1]) != 0, u32(ctx.x[2]) != 0);"},
+    {0x9492d0, 0xf9400008, false, "turn_with_mouse(ctx.x[19], u32(ctx.x[1]) != 0, u32(ctx.x[2]) != 0);"},
     // How much of the height of the picture an object fills, in percent. The game compares it with the limits of the object to
     // choose among up to four models, from the most to the least detailed.
     {0x962798, 0xbd02a260, false, "ctx.v[0].set_scalar_zero<float>(object_reach(ctx.v[0].f32_at(0)));"},

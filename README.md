@@ -20,10 +20,29 @@ ctest --test-dir build/clang-release --output-on-failure
 ## Alterações ao jogo
 O jogo é traduzido instrução a instrução, tal como é. As poucas alterações estão em `src/recomp/game_patches.cpp`, cada uma
 presa ao endereço e à instrução que o jogo lá tem, e só fazem alguma coisa quando o jogador escolhe a opção respetiva
-(`src/runtime/game_options.hpp`). Depois de mudar essa lista é preciso traduzir outra vez:
+ou mexe o rato (`src/runtime/game_options.hpp`). Depois de mudar essa lista é preciso traduzir outra vez:
 ```powershell
 build/mingw-release/b2_recomp.exe <main da v1.2.0> generated --shards 96
 ```
+
+## Controlos
+| Ação | Teclado e rato | Botão da Switch |
+|---|---|---|
+| Andar, devagar | W A S D, com Ctrl | manípulo esquerdo |
+| Câmara, repor | rato ou Home End Delete PageDown, Insert | manípulo direito, carregar nele |
+| Murro, pontapé | botão esquerdo, botão direito ou Shift direito | X, A |
+| Saltar, disparar ou agir | Espaço, E ou botão do meio | B, Y |
+| Esquivar, mirar | Shift esquerdo, Alt | ZR, ZL |
+| Trocar de armas, Umbran Climax | `,` ou `.`, Q | R, L |
+| Murro e pontapé juntos | R | X + A |
+| Mudar a gravidade | F | carregar no manípulo esquerdo |
+| Objetos | 1 2 3 4 ou setas | cruz |
+| Livro, pausa | Tab, Esc | −, + |
+
+Nos menus o botão esquerdo é OK, o direito volta atrás e R é só X. O rato fica preso ao jogo (F1 solta-o): logo ao abrir se ocupa o
+monitor todo, com o primeiro clique se é uma janela. A câmara roda exatamente o que o rato anda, sem passar pelo manípulo, que tem
+velocidade máxima, zona morta e suavização (`turn_with_mouse` e `follow_mouse` em `src/runtime/game_options.cpp`); por isso
+o "Camera Speed" do jogo só serve para o comando, e o rato tem o seu Mouse Speed. Com vários comandos ligados joga o último em que se mexeu.
 
 ## Instalador e launcher
 ```powershell

@@ -366,6 +366,10 @@ void test_game_patches() {
         const std::string margins = lift_one(0xb9000c08u, pc);
         expect(margins.rfind("mem_write") < margins.find("shadow_margins") && margins.find("shadow_margins") != std::string::npos, "The margins too");
     }
+    for (const u32 pc : {0x93c27cu, 0x9492d0u}) {
+        expect(lift_one(0xf9400008u, pc).find("turn_with_mouse(ctx.x[19], u32(ctx.x[1]) != 0, u32(ctx.x[2]) != 0)") != std::string::npos, "The mouse turns the camera");
+    }
+    expect(lift_one(0xf00059e8u, 0x9238e4).find("follow_mouse(ctx.x[19])") != std::string::npos, "And the camera follows it at once");
     expect(lift_one(0x11000900u, 0x7b47d0).find("scene_") == std::string::npos, "Another instruction there stays as it is");
     expect(lift_one(0x11000500u, 0x7b47d4).find("scene_") == std::string::npos, "The same instruction elsewhere stays as it is");
 }
@@ -422,6 +426,87 @@ void test_scenes_at_60() {
     state(true, false, false);
     moved({1.0f});
     g_game_options = {};
+    g_image_base = old_base;
+    mem_release_arena();
+}
+
+void test_mouse_turns_camera() {
+    expect(mem_reserve_arena(0x2000000) && mem_commit_range(0x1866000, 0xb000), "Memory for a camera");
+    const u64 old_base = std::exchange(g_image_base, 0);
+    constexpr u64 kFlags = 0x1870000, kCamera = 0x186e000;
+    constexpr float kDegree = 0.01745329252f;
+    float angle = 50.0f * kDegree;
+    u32 stick_off = 0;
+    // What the camera turns, in degrees up and to the right, if the stick alone would turn it 1 and 2
+    const auto turned = [&](MouseTurn mouse, bool up_and_down = true, bool sideways = true) {
+        mem_write<float>(kCamera + 0x94, angle);
+        mem_write<float>(kCamera + 0xd70, up_and_down ? -1 * kDegree : 0);
+        mem_write<float>(kCamera + 0xd74, sideways ? 2 * kDegree : 0);
+        mem_write<u32>(kCamera + 0xf34, stick_off);
+        mem_write<u32>(kCamera + 0xd5c, 0);
+        mem_write<u32>(kCamera + 0xd68, 0);
+        g_mouse_turn = mouse;
+        turn_with_mouse(kCamera, up_and_down, sideways);
+        return std::pair(-mem_read<float>(kCamera + 0xd70) / kDegree, mem_read<float>(kCamera + 0xd74) / kDegree);
+    };
+    const auto close = [](std::pair<float, float> got, float up, float right) {
+        return std::fabs(got.first - up) < 0.001f && std::fabs(got.second - right) < 0.001f;
+    };
+    const auto noticed = [] { return mem_read<u32>(kCamera + 0xd5c) == 1 && mem_read<u32>(kCamera + 0xd68) == 1; };
+    expect(close(turned({}), 1, 2) && !noticed(), "Without a mouse the stick turns the camera as always");
+    expect(close(turned({.yaw = 30, .pitch = -0.1f, .on_stick = true}), -0.1f, 30) && noticed(), "The mouse has no slowest nor fastest movement");
+    expect(close(turned({.yaw = 30, .pitch = -5}), -4, 32), "And adds to a stick that is in use");
+    expect(close(turned({.yaw = 30, .pitch = 5, .on_stick = true}, false), 0, 30), "A place where the camera only turns sideways");
+    expect(close(turned({.yaw = 30, .pitch = 5, .on_stick = true}, true, false), 5, 0), "Or only up and down");
+    angle = 30.0f * kDegree;
+    expect(close(turned({.yaw = 30, .pitch = 10, .on_stick = true}), 3, 9), "Slower where the picture is enlarged");
+    stick_off = 1;
+    expect(close(turned({.yaw = 30, .pitch = 10, .on_stick = true}), 1, 2) && !noticed(), "Not when the game holds the camera");
+
+    // A camera that is on its way, 4 metres from what it looks at: from where it was in the last step to where it has to be
+    stick_off = 0;
+    angle = 50.0f * kDegree;
+    const auto put = [](u64 place, float yaw, float pitch, float distance) {  // What it looks at is 0x10 bytes after it
+        const float target[3] = {100, 20, -30};
+        const float d[3] = {std::cos(pitch * kDegree) * std::sin(yaw * kDegree), std::sin(pitch * kDegree), std::cos(pitch * kDegree) * std::cos(yaw * kDegree)};
+        for (int i = 0; i < 3; ++i) {
+            mem_write<float>(kCamera + place + 4 * i, target[i] + distance * d[i]);
+            mem_write<float>(kCamera + place + 0x10 + 4 * i, target[i]);
+        }
+    };
+    const auto now_at = [&](float yaw, float pitch) {
+        float got[3], wanted[3];
+        for (int i = 0; i < 3; ++i) got[i] = mem_read<float>(kCamera + 0x4f0 + 4 * i);
+        put(0x4f0, yaw, pitch, 4);
+        for (int i = 0; i < 3; ++i) wanted[i] = mem_read<float>(kCamera + 0x4f0 + 4 * i);
+        return std::fabs(got[0] - wanted[0]) + std::fabs(got[1] - wanted[1]) + std::fabs(got[2] - wanted[2]) < 0.001f;
+    };
+    const auto step = [&](float yaw, float pitch, MouseTurn mouse) {  // The game turns what it wants from (170, 10) to there
+        put(0xac0, 170, 10, 5);
+        put(0x590, yaw, pitch, 5);
+        put(0x4f0, 160, 5, 4);
+        turned(mouse);
+        follow_mouse(kCamera);
+    };
+    step(-160, 0, {.yaw = -30, .pitch = 10, .on_stick = true});
+    expect(now_at(-170, -5), "What the mouse turned is there at once, and the rest of the way stays as it was");
+    follow_mouse(kCamera);
+    expect(now_at(-170, -5), "Only once");
+    step(-150, 10, {.yaw = -30, .pitch = 10, .on_stick = true});
+    expect(now_at(-170, 5), "Not past a limit, and what else turns the camera takes its time");
+    step(-160, 0, {});
+    expect(now_at(160, 5), "Without a mouse nothing changes");
+
+    mem_write<u64>(0x18668e0, kFlags);
+    const auto menu = [](u64 first, u64 second) {
+        mem_write<u64>(kFlags, first);
+        mem_write<u64>(kFlags + 8, second);
+        return menu_waiting();
+    };
+    constexpr u64 kWaiting = u64{1} << 29;
+    expect(menu(u64{1} << 9, kWaiting) && menu(u64{1} << 58, kWaiting) && menu(u64{1} << 4, ~u64{0}), "Menus that can be used");
+    expect(!menu(u64{1} << 9, 0) && !menu(0, kWaiting) && !menu(u64{1} << 37, kWaiting), "Fights, scenes and menus that are opening");
+    g_mouse_turn = {};
     g_image_base = old_base;
     mem_release_arena();
 }
@@ -751,6 +836,7 @@ int main() {
     test_reciprocal_estimate_lifting();
     test_lifter_smoke();
     test_game_patches();
+    test_mouse_turns_camera();
     test_distances();
     test_field_of_view();
     test_effects_in_picture();
