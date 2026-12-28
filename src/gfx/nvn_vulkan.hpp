@@ -16,6 +16,11 @@ struct NvnBackendConfig {
     u32 height = 0;
     u32 monitor = 1;            // 1 = main monitor
     bool vsync = true;
+    b2::platform::Hdr hdr = b2::platform::Hdr::Off;  // What is brighter than white stays so, on a screen with HDR
+    u32 hdr_peak = 0;           // Nits of the brightest that the screen can show, 0 = what Windows says
+    u32 hdr_picture = 0;        // Nits of white in the picture, 0 = that of the other programs
+    u32 hdr_hud = 0;            // Nits of white in the HUD, 0 = that of the picture
+    bool hdr_srgb_gamma = false;  // As Windows shows the other programs in HDR, and not 2.2 as a TV
     u32 internal_height = 720;  // The game draws at 1280x720; more is sharper
     u32 shape_width = 16;       // Shape of the picture, from 16:9 to 32:9; 0 = that of the window or screen
     u32 shape_height = 9;

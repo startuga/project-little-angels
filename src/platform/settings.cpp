@@ -91,6 +91,13 @@ bool parse_times(std::string_view s, u32& times) {  // "4x", or "original" for 1
     return parse_number<u32>(s.substr(0, s.size() - 1), 1, 1000, times);
 }
 
+// A brightness, or the word for the one that is not chosen here
+bool parse_nits(std::string_view s, std::string_view automatic, u32& nits) {
+    if (!same_text(s, automatic)) return parse_number<u32>(s, kLeastNits, kMostNits, nits);
+    nits = 0;
+    return true;
+}
+
 // False when the value makes no sense; `known` tells whether the setting exists.
 bool apply_setting(Settings& s, std::string_view section, std::string_view key, std::string_view value, bool& known) {
     const auto is = [&](std::string_view sec, std::string_view k) { return same_text(section, sec) && same_text(key, k); };
@@ -211,6 +218,22 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
     }
     if (is("video", "monitor")) return parse_number<u32>(value, 1, 16, s.monitor);
     if (is("video", "vsync")) return parse_switch(value, s.vsync);
+    if (is("video", "hdr")) {
+        if (same_text(value, "off")) s.hdr = Hdr::Off;
+        else if (same_text(value, "hdr10")) s.hdr = Hdr::Hdr10;
+        else if (same_text(value, "scrgb")) s.hdr = Hdr::ScRgb;
+        else return false;
+        return true;
+    }
+    if (is("video", "hdr_peak_brightness")) return parse_nits(value, "auto", s.hdr_peak);
+    if (is("video", "hdr_picture_brightness")) return parse_nits(value, "auto", s.hdr_picture);
+    if (is("video", "hdr_hud_brightness")) return parse_nits(value, "picture", s.hdr_hud);
+    if (is("video", "hdr_gamma")) {
+        const bool srgb = same_text(value, "srgb");
+        if (!srgb && value != "2.2") return false;
+        s.hdr_srgb_gamma = srgb;
+        return true;
+    }
     if (is("audio", "volume")) return parse_number<u32>(value, 0, 100, s.volume);
     if (is("audio", "mute")) return parse_switch(value, s.mute);
     if (is("audio", "output")) {
@@ -376,6 +399,21 @@ field_of_view = original
 monitor = 1
 ; off lowers the delay a little, but the picture may tear
 vsync = on
+; More brightness than white for what shines, on a screen with HDR: off, hdr10 or scrgb. It takes HDR turned on in the display
+; settings of Windows, and without it the picture is the one of off. The two only differ in how Windows gets the picture:
+; hdr10 is the one of games and movies, and scrgb is for when it does not work. If something looks wrong, go back to off.
+hdr = off
+; The rest is only for hdr10 and scrgb, in nits, the unit of the brightness of a screen: from 80 to 10000.
+; The brightest that the screen can show. auto is what the screen says to Windows, which is not always right.
+hdr_peak_brightness = auto
+; White in the picture, and everything darker with it. auto is the brightness of the other programs, which is the slider for
+; SDR content in the display settings of Windows. What shines gets the room between this and the peak.
+hdr_picture_brightness = auto
+; White in the life bar, the menus and the letters. picture is the same as in the picture.
+hdr_hud_brightness = picture
+; How the values of the picture become light: 2.2, as on the screens the game was made for, or srgb, as Windows shows the other
+; programs while HDR is on. They differ mostly in the dark tones, which srgb makes a little lighter.
+hdr_gamma = 2.2
 ; Who decodes the textures that a graphics card of a PC cannot read as they are: cpu or gpu. The picture is the same with
 ; both. With gpu the screen stays black for less time when an area loads, most of all with a CPU of few cores. An old or
 ; integrated graphics card can take longer than the CPU. If something looks wrong, go back to cpu.

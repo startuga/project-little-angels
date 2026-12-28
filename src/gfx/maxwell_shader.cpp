@@ -200,6 +200,9 @@ constexpr u32 GLSL_FMax = 40;
 constexpr u32 GLSL_FClamp = 43;
 constexpr u32 GLSL_FMix = 46;
 constexpr u32 GLSL_Fma = 50;
+constexpr u32 GLSL_NMin = 79;
+constexpr u32 GLSL_NMax = 80;
+constexpr u32 GLSL_NClamp = 81;
 
 // Image Dim
 constexpr u32 Dim2D = 1;
@@ -343,16 +346,22 @@ public:
         return id;
     }
 
+    bool more_light = false;  // The last two PushValues are there
     u32 ensure_push_constants() {
         if (pc_var_) return pc_var_;
-        // struct Push { float point_scale; float alpha_ref; uint alpha_func; uint flags; }
+        // PushValues
         const u32 st = alloc_id();
-        emit_op(types_, spv::OpTypeStruct, {st, t_f32_, t_f32_, t_u32_, t_u32_});
+        if (more_light) emit_op(types_, spv::OpTypeStruct, {st, t_f32_, t_f32_, t_u32_, t_u32_, t_f32_, t_f32_});
+        else emit_op(types_, spv::OpTypeStruct, {st, t_f32_, t_f32_, t_u32_, t_u32_});
         decorate(st, spv::DecBlock);
         member_decorate(st, 0, spv::DecOffset, {0});
         member_decorate(st, 1, spv::DecOffset, {4});
         member_decorate(st, 2, spv::DecOffset, {8});
         member_decorate(st, 3, spv::DecOffset, {12});
+        if (more_light) {
+            member_decorate(st, 4, spv::DecOffset, {16});
+            member_decorate(st, 5, spv::DecOffset, {20});
+        }
         const u32 ptr = alloc_id();
         emit_op(types_, spv::OpTypePointer, {ptr, spv::SCPushConstant, st});
         pc_var_ = add_global_var(ptr, spv::SCPushConstant);
@@ -1248,6 +1257,19 @@ struct ShaderState {
         return op(spv::OpCompositeInsert, v4, {moved, texel, 0});
     }
 
+    // See PushValues
+    void to_picture_with_light(u32 (&color)[4]) {
+        const u32 f32 = sb.t_f32_;
+        const auto pushed = [&](u32 member) { return op(spv::OpLoad, f32, {op(spv::OpAccessChain, sb.t_ptr_pc_f32_, {sb.ensure_push_constants(), sb.const_u32(member)})}); };
+        const u32 light = pushed(4), most = pushed(5);
+        const u32 changes = op(spv::OpFOrdNotEqual, sb.t_bool_, {light, sb.c_f0_});
+        for (u32 c = 0; c < 4; ++c) {
+            const u32 changed = c == 3 ? sb.glsl3(f32, spv::GLSL_NClamp, color[c], sb.c_f0_, sb.c_f1_)
+                                       : op(spv::OpFMul, f32, {sb.glsl2(f32, spv::GLSL_NMin, sb.glsl2(f32, spv::GLSL_NMax, color[c], sb.c_f0_), most), light});
+            color[c] = op(spv::OpSelect, f32, {changes, changed, color[c]});
+        }
+    }
+
     // The first texture of every material of the game is what is painted on it. The others are its relief, its baked light and
     // masks, which are not pictures to look at, and in a few of them a second layer of paint.
     bool is_painted(u32 handle_word) const { return slot_of(handle_word) == 0u; }
@@ -1345,6 +1367,7 @@ struct ShaderState {
                 }
                 if (rt == 0) rt0_alpha = comps[3];
                 if ((fs_rt_mask & (1u << rt)) != 0u) {
+                    if (rt == 0 && sb.more_light) to_picture_with_light(comps);
                     const u32 out_var = ensure_out_attr(rt);
                     const u32 vec = sb.alloc_id();
                     SpirvBuilder::emit_op(sb.body_, spv::OpCompositeConstruct,
@@ -2515,7 +2538,8 @@ bool compile_maxwell_to_spirv(
     u32 fs_rt_mask,
     u32 extra_outputs,
     bool sharper_textures,
-    bool clean_shadows) {
+    bool clean_shadows,
+    bool more_light) {
     out = CompiledShader{};
     if (!ctrl_data || ctrl_size < 0x720 || !gpu_data || gpu_size < 0x90) {
         err = "Invalid NVN shader control/code buffer";
@@ -2546,6 +2570,7 @@ bool compile_maxwell_to_spirv(
     st.sint_attr_mask = sint_attr_mask;
     st.fs_rt_mask = fs_rt_mask;
     st.sharper_textures = sharper_textures;
+    st.sb.more_light = more_light;
     std::memcpy(st.sph, gpu_data + sph_off, 80);
     const u32 st_code = (st.sph[0] >> 10) & 0xFu;
     switch (st_code) {

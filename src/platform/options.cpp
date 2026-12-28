@@ -147,6 +147,27 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     for (u32 i = 1; i <= std::max(monitors, s.monitor); ++i) monitor_choices.push_back({std::to_string(i), i == 1 ? "1 (main)" : std::to_string(i)});
     add("video", "monitor", "Monitor", "Where the game appears.", std::move(monitor_choices), std::to_string(s.monitor));
     add("video", "vsync", "V-Sync", "Off lowers the delay a little, but the picture may tear.", on_off, as_switch(s.vsync));
+    constexpr std::string_view kHdr[] = {"off", "hdr10", "scrgb"};
+    add("video", "hdr", "HDR", s.hdr != Hdr::Off ? "Needs HDR turned on in the display settings of Windows, or nothing changes."
+                                               : "What shines gets brighter than white, on a screen with HDR.",
+        {{"off", "Off"}, {"hdr10", "HDR10"}, {"scrgb", "scRGB"}}, kHdr[static_cast<usize>(s.hdr)]);
+    const auto add_nits = [&](std::string_view key, std::string_view label, std::string_view help, const Choice& automatic, std::vector<u32> nits, u32 now) {
+        const std::string current = now == 0 ? automatic.value : std::to_string(now);
+        std::vector<Choice> choices = {automatic};
+        if (now != 0) nits.push_back(now);
+        std::ranges::sort(nits);
+        nits.erase(std::ranges::unique(nits).begin(), nits.end());
+        for (const u32 v : nits) choices.push_back({std::to_string(v), std::to_string(v) + " nits"});
+        add("video", key, label, help, std::move(choices), current);
+    };
+    add_nits("hdr_peak_brightness", "HDR Peak Brightness", "The brightest the screen can show. Automatic is what the screen says to Windows.", {"auto", "Automatic"},
+             {400, 500, 600, 700, 800, 1000, 1200, 1400, 1600, 2000, 3000, 4000}, s.hdr_peak);
+    const std::vector<u32> whites = {80, 100, 120, 140, 160, 180, 203, 220, 250, 300, 350, 400, 450, 500};
+    add_nits("hdr_picture_brightness", "HDR Picture Brightness", "How bright white is. Automatic is the SDR brightness of the display settings of Windows.", {"auto", "Automatic"},
+             whites, s.hdr_picture);
+    add_nits("hdr_hud_brightness", "HDR HUD Brightness", "How bright white is in the life bar, the menus and the letters.", {"picture", "Same as the Picture"}, whites, s.hdr_hud);
+    add("video", "hdr_gamma", "HDR Gamma", "2.2 is what the game was made for. sRGB makes the darkest tones a little lighter.",
+        {{"2.2", "2.2 (TV)"}, {"srgb", "sRGB (Windows)"}}, s.hdr_srgb_gamma ? "srgb" : "2.2");
     add("video", "texture_decoding", "Texture Decoding", s.gpu_texture_decoding ? "Areas load a little faster. If something looks wrong, go back to CPU."
                                                                                  : "The picture is the same with both. With GPU areas load a little faster.",
         {{"cpu", "CPU"}, {"gpu", "GPU"}}, s.gpu_texture_decoding ? "gpu" : "cpu");

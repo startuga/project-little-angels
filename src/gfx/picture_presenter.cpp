@@ -34,60 +34,8 @@ void barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 from, VkAccessFlags2 wri
 
 }  // namespace
 
-VkRect2D place_in_window(VkExtent2D picture, VkExtent2D window) {
-    const double scale = std::min(static_cast<double>(window.width) / picture.width, static_cast<double>(window.height) / picture.height);
-    const i32 width = std::clamp(static_cast<i32>(std::lround(picture.width * scale)), 1, static_cast<i32>(window.width));
-    const i32 height = std::clamp(static_cast<i32>(std::lround(picture.height * scale)), 1, static_cast<i32>(window.height));
-    return {{(static_cast<i32>(window.width) - width) / 2, (static_cast<i32>(window.height) - height) / 2},
-            {static_cast<u32>(width), static_cast<u32>(height)}};
-}
-
-u32 halvings(VkExtent2D picture, VkExtent2D window) {
-    const u32 width = place_in_window(picture, window).extent.width;
-    u32 n = 0;
-    while ((picture.width >> n) > 2 * width) ++n;
-    return n;
-}
-
-void copy_to_window(VkCommandBuffer cmd, const ShownPicture& picture, VkImage window_image, VkExtent2D window) {
-    const VkRect2D place = place_in_window(picture.size, window);
-    const auto copy = [&](VkImage from, VkExtent2D from_size, VkImage to, VkRect2D to_place) {
-        VkImageBlit bl{};
-        bl.srcSubresource = bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        bl.srcOffsets[1] = {static_cast<i32>(from_size.width), static_cast<i32>(from_size.height), 1};
-        bl.dstOffsets[0] = {to_place.offset.x, to_place.offset.y, 0};
-        bl.dstOffsets[1] = {to_place.offset.x + static_cast<i32>(to_place.extent.width), to_place.offset.y + static_cast<i32>(to_place.extent.height), 1};
-        vkCmdBlitImage(cmd, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
-    };
-
-    VkImage source = picture.image;
-    VkExtent2D size = picture.size;
-    const u32 steps = std::min(halvings(picture.size, window), static_cast<u32>(picture.halves.size()));
-    for (u32 i = 0; i < steps; ++i) {
-        const VkImage half = picture.halves[i];
-        const VkExtent2D half_size{size.width / 2, size.height / 2};
-        transition_raw(cmd, half, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        copy(source, size, half, {{0, 0}, half_size});
-        transition_raw(cmd, half, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        source = half;
-        size = half_size;
-    }
-
-    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (place.extent.width < window.width || place.extent.height < window.height) {  // Black bars, even if only 1 pixel wide
-        transition_raw(cmd, window_image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, layout, VK_IMAGE_LAYOUT_GENERAL);
-        layout = VK_IMAGE_LAYOUT_GENERAL;
-        const VkClearColorValue black{};
-        const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(cmd, window_image, layout, &black, 1, &whole);
-    }
-    transition_raw(cmd, window_image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    copy(source, size, window_image, place);
-    transition_raw(cmd, window_image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-}
-
-PicturePresenter::PicturePresenter(VkContext& vk, VkBuffer values, double rate, bool by_count)
-    : vk_(vk), values_(values), rate_(rate), by_count_(by_count) {
+PicturePresenter::PicturePresenter(VkContext& vk, VkBuffer values, double rate, bool by_count, LightOutput* light)
+    : vk_(vk), values_(values), light_(light), rate_(rate), by_count_(by_count) {
     ready_ = create();
     if (ready_) thread_ = std::thread([this] { run(); });
 }
@@ -419,7 +367,8 @@ void PicturePresenter::draw(double moment) {
             vkCreateSemaphore(dev, &sci, nullptr, &drawn_sems_.emplace_back());
         }
         transition_raw(shot.after, p.shown.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, p.shown_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        copy_to_window(shot.after, p.shown, vk_.swapchain_images()[index], vk_.swapchain_extent());
+        if (light_) light_->show(shot.after, shot_, p.shown, index);
+        else copy_to_window(shot.after, p.shown, vk_.swapchain_images()[index], vk_.swapchain_extent());
         transition_raw(shot.after, p.shown.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, p.shown_layout);
         vkEndCommandBuffer(shot.after);
     }

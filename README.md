@@ -91,13 +91,20 @@ todos numa só imagem, e a placa gráfica fica com uma cópia maior dela para ca
 com o programa. Os botões vão pelo lugar que têm no comando: o A do jogo é o da direita, que é o B de um Xbox e o círculo de uma
 PlayStation. O rato faz nos menus coisas diferentes das que faz nos combates, e `src/runtime/button_signs.cpp` distingue os dois casos.
 
+HDR deixa o que brilha ficar mais claro do que o branco, num ecrã com HDR ligado nas definições do Windows. O jogo soma a luz e o
+brilho à volta dela e corta o resultado no branco; com HDR10 ou scRGB a imagem acabada é guardada em vírgula flutuante e esse corte
+não se faz. O que está abaixo do branco fica igual. As duas só diferem na maneira de entregar a imagem ao Windows, e se uma faltar o
+jogo usa a outra. O brilho máximo e o do branco vêm do Windows, ou escolhem-se, e o HUD pode ter um branco diferente do da imagem. O
+que passa do máximo do ecrã é comprimido com a curva da ITU-R BT.2408, todas as cores por igual para não mudarem de tom. As contas
+estão em `src/gfx/window_output.cpp` e `src/gfx/shaders/window_output.frag`, e `b2_gfx_tests` lê de volta o que sai delas.
+
 Texture Decoding escolhe quem descodifica as texturas ASTC, que quase nenhuma placa gráfica de PC lê: CPU
 (`src/gfx/astc_decoder.cpp`) ou GPU (`src/gfx/texture_decoder.cpp` e `src/gfx/shaders/astc_decoder.comp`). Os pixels são os
 mesmos, e `b2_gfx_tests` compara-os. Com GPU o ecrã preto à entrada de cada zona dura menos, sobretudo se o CPU tiver poucos
 núcleos.
 
-Depois de mudar um `.comp`, `cmake -P cmake/shaders.cmake` volta a escrever o `.inc` que entra na compilação; só isso precisa do
-Vulkan SDK.
+Depois de mudar um shader dessa pasta, `cmake -P cmake/shaders.cmake` volta a escrever o `.inc` que entra na compilação; só isso
+precisa do Vulkan SDK.
 
 Com uma versão nova da pasta, REBUILD traduz e compila outra vez o jogo já instalado, a partir dos ficheiros que o INSTALL lá
 deixou: não pede os dumps, e os saves e as opções ficam. O launcher sabe onde está o jogo por `%APPDATA%\b2recomp\installed_to.txt`;

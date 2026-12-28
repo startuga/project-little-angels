@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -32,6 +33,16 @@ VkImageMemoryBarrier2 image_barrier(VkImage img, VkImageAspectFlags aspect, u32 
 void image_barriers(VkCommandBuffer cmd, std::span<const VkImageMemoryBarrier2> barriers);
 void transition_raw(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, u32 levels, u32 layers, VkImageLayout old_l, VkImageLayout new_l);
 
+// How bright the window shows the pictures, in nits
+struct ScreenLight {
+    b2::platform::Hdr signal = b2::platform::Hdr::Off;  // How the window takes them now. Off also when Windows has HDR off for its screen.
+    float peak = 0;     // The brightest that the screen can show
+    float picture = 0;  // White in what the game draws
+    float hud = 0;      // White in what it draws over it
+    bool srgb_gamma = false;
+    bool operator==(const ScreenLight&) const = default;
+};
+
 struct VkContextConfig {
     b2::platform::WindowMode window_mode = b2::platform::WindowMode::Window;
     u32 width = 0;  // Of the window, or of the monitor in fullscreen mode; 0 = automatic
@@ -39,6 +50,9 @@ struct VkContextConfig {
     u32 monitor = 1;  // 1 = main monitor
     bool vsync = true;
     bool every_picture = false;  // With vsync, none is left out when they come faster than the screen takes them
+    b2::platform::Hdr hdr = b2::platform::Hdr::Off;
+    u32 hdr_peak = 0, hdr_picture = 0, hdr_hud = 0;  // Nits, or 0 for the ones of Windows
+    bool hdr_srgb_gamma = false;
     bool headless = false;
     bool enable_validation = false;
     std::string title = kProductName;
@@ -76,6 +90,8 @@ public:
     VkSwapchainKHR swapchain() const { return swapchain_; }
     VkFormat swapchain_format() const { return swapchain_format_; }
     VkExtent2D swapchain_extent() const { return swapchain_extent_; }
+    // It changes with the swapchain. Without HDR both whites are the same.
+    const ScreenLight& screen_light() const { return screen_light_; }
     const std::vector<VkImage>& swapchain_images() const { return swapchain_images_; }
     const std::vector<VkImageView>& swapchain_views() const { return swapchain_views_; }
 
@@ -118,6 +134,8 @@ private:
     void set_window_mode(b2::platform::WindowMode mode);
     bool create_swapchain(u32 w, u32 h, std::string& err);
     void destroy_swapchain();
+    ScreenLight read_screen_light() const;
+    void tell_screen_light();  // In the log and to the screen
 
     VkContextConfig cfg_;
     b2::platform::WindowMode window_mode_ = b2::platform::WindowMode::Window;
@@ -141,6 +159,8 @@ private:
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat swapchain_format_ = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D swapchain_extent_{1280, 720};
+    ScreenLight screen_light_;
+    std::optional<ScreenLight> told_light_;
     bool confirm_close();
     void read_refresh_rate();
 
@@ -155,6 +175,7 @@ private:
     VkPhysicalDeviceLimits limits_{};
     bool has_pipeline_library_ = false;
     bool has_full_screen_exclusive_ = false;
+    bool has_hdr_formats_ = false, has_hdr_metadata_ = false;
     VkDeviceSize host_import_align_ = 0;  // 0 = VK_EXT_external_memory_host not available
 };
 

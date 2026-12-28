@@ -492,6 +492,7 @@ void Launcher::change_option(int direction) {
     }
     options_ = platform::list_options(s, monitors_, {static_cast<u32>(area.w), static_cast<u32>(area.h)}, monitor_modes(area));
     std::erase_if(options_, [&](const platform::Option& o) {
+        if (o.key.starts_with("hdr_") && s.hdr == platform::Hdr::Off) return true;  // They come after the option they depend on, so the chosen row stays
         return (o.section == "launcher" || o.section == "log") != (options_page_ == Entry::LauncherOptions);
     });
     if (options_page_ == Entry::LauncherOptions) {

@@ -23,6 +23,17 @@ enum class MaxwellStage : u32 {
 inline constexpr u32 kPushDepthMinusOneToOne = 1u;
 inline constexpr u32 kPushLowerLeftOrigin = 2u;
 
+// Values that every draw gives to its shaders
+struct PushValues {
+    float point_scale;
+    float alpha_ref;
+    u32 alpha_func;
+    u32 flags;
+    // Only for shaders with `more_light`. A picture that can have more light than white cuts nothing of what is drawn to it, so
+    // the shader does it: everything above `most` is lost, and the rest times `light`. With 0 the colors stay as they are.
+    float light, most;
+};
+
 // Size of the bindless descriptor arrays (set 2), shared by the generated SPIR-V and the Vulkan set layout.
 // NVN texture handles hold the texture ID in bits 0-19 and the sampler ID in bits 20-31.
 inline constexpr u32 kMaxBindlessTextures = 16384;  // Bayonetta 2 creates a pool of 10496
@@ -54,6 +65,7 @@ struct CompiledShader {
 // Optional extra_outputs adds Vertex outputs that the code does not write, for a Fragment Shader that reads them.
 // Optional sharper_textures makes a Fragment Shader look at kSharperTexture in the handles of its textures.
 // Optional clean_shadows makes a Fragment Shader that draws the shadows of the sun draw none that a surface makes on itself.
+// Optional more_light makes a Fragment Shader look at the last two PushValues.
 bool compile_maxwell_to_spirv(
     const u8* ctrl_data,
     std::size_t ctrl_size,
@@ -66,6 +78,7 @@ bool compile_maxwell_to_spirv(
     u32 fs_rt_mask = 0xFFu,
     u32 extra_outputs = 0,
     bool sharper_textures = false,
-    bool clean_shadows = false);
+    bool clean_shadows = false,
+    bool more_light = false);
 
 }  // namespace b2::gfx

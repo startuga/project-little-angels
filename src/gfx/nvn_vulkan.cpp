@@ -13,6 +13,7 @@
 #include "gfx/texture_convert.hpp"
 #include "gfx/texture_decoder.hpp"
 #include "gfx/vk_context.hpp"
+#include "gfx/window_output.hpp"
 #include "platform/host_input.hpp"
 #include "runtime/game_options.hpp"
 #include "runtime/memory.hpp"
@@ -88,6 +89,17 @@ void png_push_chunk(std::vector<u8>& out, const char tag[4], const u8* data, std
     if (len > 0) out.insert(out.end(), data, data + len);
     const u32 crc = crc32_compute(out.data() + tag_pos, len + 4);
     png_push_be32(out, crc);
+}
+
+// What a picture of 16-bit floating point numbers is on a screen that cannot show more light than white
+std::vector<u8> cut_to_8_bits(const std::vector<u8>& pixels) {
+    std::vector<u8> out(pixels.size() / 2);
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const u32 half = static_cast<u32>(pixels[2 * i] | pixels[2 * i + 1] << 8), exponent = half >> 10 & 31;
+        const float value = std::ldexp(static_cast<float>((half & 1023) + (exponent ? 1024 : 0)), static_cast<int>(std::max(exponent, 1u)) - 25);
+        out[i] = half >> 15 ? 0 : static_cast<u8>(std::min(value, 1.0f) * 255.0f + 0.5f);
+    }
+    return out;
 }
 
 bool write_rgba8_png(const std::filesystem::path& path, u32 w, u32 h, const u8* rgba, bool swap_rb) {
@@ -420,6 +432,7 @@ struct NvnTexture {
     bool is_stencil = false;
     bool cube_compatible = false;
     bool mutable_format = false;
+    bool more_light = false;  // The game makes it in 8 bits, but here it can have more light than white
     u32 array_layers = 1;
 
     std::shared_ptr<VkImageBacking> backing;
@@ -459,6 +472,7 @@ constexpr u32 kFirstSharpSampler = 3328;
 constexpr u32 kFirstLargerPicture = 12288;
 // Only what the game draws flat over the picture has vertices of this size, in bytes
 constexpr u32 kInterfaceVertex = 48;
+constexpr u32 kPlainVertex = 12;  // Of the effects over the whole picture and of the recorded movies
 
 struct NvnProgramStage {
     MaxwellStage stage = MaxwellStage::Unknown;
@@ -624,6 +638,8 @@ struct NvnVulkanEngine {
     PictureScale screen_scale, shadow_scale;
     std::vector<std::unique_ptr<VkImageBacking>> half_pictures;  // See shown_picture
     LargerPictures larger_pictures;
+    LightOutput light_output;
+    bool hdr = false;  // The finished pictures can have more light than white, whether the window shows it or not
     ButtonPictures button_pictures;
     TextureDecoder texture_decoder;  // Only started when the graphics card is chosen for it
     bool initialized = false;
@@ -994,6 +1010,11 @@ struct NvnVulkanEngine {
         vcfg.monitor = cfg.monitor;
         vcfg.vsync = cfg.vsync;
         vcfg.every_picture = cfg.frame_rate != kGameFrameRate;
+        vcfg.hdr = cfg.hdr;
+        vcfg.hdr_peak = cfg.hdr_peak;
+        vcfg.hdr_picture = cfg.hdr_picture;
+        vcfg.hdr_hud = cfg.hdr_hud;
+        vcfg.hdr_srgb_gamma = cfg.hdr_srgb_gamma;
         vcfg.headless = cfg.headless;
         vcfg.enable_validation = cfg.vk_validation;
 
@@ -1069,13 +1090,13 @@ struct NvnVulkanEngine {
             need(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &bindless_set_layout), "texture layout");
         }
 
-        // 3. Shared VkPipelineLayout: [Set 0 (VS UBOs), Set 1 (FS UBOs), Set 2 (Bindless)] + 16-byte Push Constants
+        // 3. Shared VkPipelineLayout: [Set 0 (VS UBOs), Set 1 (FS UBOs), Set 2 (Bindless)] + PushValues
         {
             VkDescriptorSetLayout sets[3] = {ubo_set_layouts[0], ubo_set_layouts[1], bindless_set_layout};
             VkPushConstantRange pcr{};
             pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
             pcr.offset = 0;
-            pcr.size = 16;
+            pcr.size = sizeof(PushValues);
 
             auto plci = vk_init<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
             plci.setLayoutCount = 3;
@@ -1344,8 +1365,11 @@ struct NvnVulkanEngine {
             std::fprintf(stderr, "[b2_gfx] Texture decoding: %s\n", started ? "graphics card" : "CPU, because the graphics card could not");
         }
 
+        hdr = cfg.hdr != platform::Hdr::Off;
+        if (hdr && !light_output.start(vk)) start_failed("The graphics card \"" + vk.device_name() + "\" could not start HDR.\n\nTurn it off in the options.");
+
         if (cfg.frame_rate != kGameFrameRate) {
-            presenter = std::make_unique<PicturePresenter>(vk, ring_buf, cfg.frame_rate, cfg.headless);
+            presenter = std::make_unique<PicturePresenter>(vk, ring_buf, cfg.frame_rate, cfg.headless, hdr ? &light_output : nullptr);
             if (!presenter->ready()) presenter.reset();
             std::fprintf(stderr, "[b2_gfx] Frame rate: %s\n", !presenter ? "60, no memory for more" : cfg.frame_rate == 0 ? "no limit" : std::to_string(cfg.frame_rate).c_str());
         }
@@ -1368,6 +1392,7 @@ struct NvnVulkanEngine {
         larger_pictures.stop();
         button_pictures.stop();
         texture_decoder.stop();
+        light_output.stop();
 
         for (auto& [_, p] : pipeline_cache) vkDestroyPipeline(dev, p, nullptr);
         pipeline_cache.clear();
@@ -1774,6 +1799,9 @@ struct NvnVulkanEngine {
             t.vk_format = fi.is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
         }
 
+        t.more_light = hdr && t.vk_format == VK_FORMAT_B8G8R8A8_UNORM && is_screen_picture(t);  // Only those of the window have this format
+        if (t.more_light) t.vk_format = LightOutput::kPicture;
+
         t.array_layers = 1;
         t.cube_compatible = false;
         t.mutable_format = false;
@@ -1840,7 +1868,7 @@ struct NvnVulkanEngine {
             if (t.decode_on_card) TextureDecoder::allow(ici, formats);
 
             // Only a block-linear texture from CPU memory is sure to be written whole before the game reads it.
-            const bool filled_by_upload = t.dirty_cpu_upload && !is_linear_tex(t.flags, t.stride, t.has_packaged) &&
+            const bool filled_by_upload = t.dirty_cpu_upload && !t.more_light && !is_linear_tex(t.flags, t.stride, t.has_packaged) &&
                                           !t.is_depth && !t.is_stencil;
             VkImage img = VK_NULL_HANDLE;
             ImageMemory::Allocation mem{};
@@ -1942,7 +1970,7 @@ struct NvnVulkanEngine {
             ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
         }
         ivci.format = t.vk_format;
-        if ((view->flags & 4u) && t.mutable_format && view->format != t.nvn_format) {
+        if ((view->flags & 4u) && t.mutable_format && !t.more_light && view->format != t.nvn_format) {
             const auto base_fi = nvn_format_info(t.nvn_format);
             const auto view_fi = nvn_format_info(view->format);
             if (view_fi.vk_format != VK_FORMAT_UNDEFINED && !view_fi.is_depth && !view_fi.is_stencil &&
@@ -2034,7 +2062,7 @@ struct NvnVulkanEngine {
     // graphics card, decode_textures has to follow.
     void upload_texture_from_cpu(VkCommandBuffer cmd, NvnTexture& t) {
         // The CPU never fills the pictures that are drawn larger: their memory only changes because of its neighbours
-        if (t.image == VK_NULL_HANDLE || t.cpu_va == 0 || t.is_depth || t.is_stencil || t.backing->scale != PictureScale{}) {
+        if (t.image == VK_NULL_HANDLE || t.cpu_va == 0 || t.is_depth || t.is_stencil || t.more_light || t.backing->scale != PictureScale{}) {
             t.dirty_cpu_upload = false;
             return;
         }
@@ -2128,7 +2156,7 @@ struct NvnVulkanEngine {
         }
     }
 
-    static bool translate_shader(const NvnProgramStage& st, CompiledShader& out, std::string& err, u32 uint_attr_mask,
+    bool translate_shader(const NvnProgramStage& st, CompiledShader& out, std::string& err, u32 uint_attr_mask,
                                  u32 sint_attr_mask, u32 fs_rt_mask, u32 extra_outputs, u32& code_sz, u32& sph_off,
                                  std::size_t& gpu_sz) {
         std::memcpy(&code_sz, g_mem_base + st.ctrl_va + 0x6F8, 4);
@@ -2136,7 +2164,7 @@ struct NvnVulkanEngine {
         gpu_sz = std::clamp<std::size_t>(sph_off + 0x50 + code_sz + 0x400, 0x400, 0x40000);
         return compile_maxwell_to_spirv(g_mem_base + st.ctrl_va, 0x1000, g_mem_base + st.gpu_data, gpu_sz,
                                         out, err, uint_attr_mask, sint_attr_mask, fs_rt_mask, extra_outputs, nvn_config().sharper_textures,
-                                        nvn_config().clean_shadows);
+                                        nvn_config().clean_shadows, hdr);
     }
 
     // Starts compiling a shader the game has just loaded. The SPIR-V depends a little on how it is drawn, so this takes
@@ -2797,7 +2825,7 @@ struct NvnVulkanEngine {
         auto place_of_draw = [&]() -> Place {
             if (!cur_scale.wide() || cur_fb_w != kGameWidth || cur_fb_h != kGameHeight || cur_ds.depth_test() || cur_num_streams == 0) return Place::Whole;
             // A recorded movie is a rectangle from 0 to 1, and those of the effects go from -1 to 0
-            constexpr u32 kEffectVertex = 32, kPlainVertex = 12;
+            constexpr u32 kEffectVertex = 32;
             const u32 stride = cur_streams[0].stride;
             const auto texture_in = [&](u32 slot) -> const NvnTexture* {
                 return fs_state.tex_handles[slot] ? bound_tex_slots[handle_tex_slot(fs_state.tex_handles[slot])] : nullptr;
@@ -2830,6 +2858,27 @@ struct NvnVulkanEngine {
             }
             const bool whole_screen = std::abs(last[0] - first[0]) >= kGameWidth && std::abs(last[1] - first[1]) >= kGameHeight;
             return whole_screen && texture && only_a_color(*texture) ? Place::Whole : Place::Middle;
+        };
+
+        // How a draw changes a picture with more light than white, see PushValues
+        struct DrawLight {
+            float times = 0, most = 0;
+            bool operator==(const DrawLight&) const = default;
+        };
+        DrawLight cur_light;
+        // Of the HUD against the picture. The picture itself is left as it is, because the game also makes the background of menus
+        // from it, which would else be changed twice.
+        float hud_light = 1;
+        if (const ScreenLight& s = vk.screen_light(); hdr && s.hud != s.picture) hud_light = value_for_light(s.hud / s.picture, s.srgb_gamma);
+        const auto light_of_draw = [&]() -> DrawLight {
+            if (!hdr || cur_num_rts == 0 || !cur_rts[0] || !cur_rts[0]->more_light) return {};
+            constexpr float kNoMost = 100;
+            if (!(cur_color.blend_enables & 1u)) return {1, kNoMost};  // The 3D scene with its light. All the rest was made to end at white.
+            if (hud_light == 1 || cur_num_streams == 0 || cur_streams[0].stride == kPlainVertex) return {1, 1};  // The last is a recorded movie
+            const u64 handle = fs_state.tex_handles[0];
+            const NvnTexture* texture = handle ? bound_tex_slots[handle_tex_slot(handle)] : nullptr;
+            const bool scene = texture && texture->backing && texture->backing->is_gpu_written && is_screen_picture(*texture);
+            return {scene ? 1 : hud_light, 1};  // The scene again, behind a menu
         };
 
         auto prepare_draw = [&](u32 nvn_prim, VkPipeline& out_pipe) -> bool {
@@ -2937,6 +2986,10 @@ struct NvnVulkanEngine {
                 if (solid_now != draws_solid) fs_state.tex_dirty = true;
                 draws_solid = solid_now;
             }
+            if (const DrawLight light = light_of_draw(); light != cur_light) {
+                cur_light = light;
+                dyn_pc_dirty = true;
+            }
             const float middle = in_the_middle(cur_place) ? cur_scale.middle() : 0.0f;
             if (cur_place == Place::Movie) {  // Nothing else draws at its sides
                 const VkClearAttachment black{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
@@ -3022,14 +3075,15 @@ struct NvnVulkanEngine {
                 dyn_ds_dirty = false;
             }
             if (dyn_all_dirty || dyn_pc_dirty) {
-                struct PushData { float point_scale; float alpha_ref; u32 alpha_func; u32 flags; };
-                PushData pc{};
+                PushValues pc{};
                 pc.point_scale = cur_scale.factor();
                 pc.alpha_ref = alpha_ref;
                 pc.alpha_func = cur_color.alpha_func;
                 pc.flags = (depth_zero_to_one ? 0u : kPushDepthMinusOneToOne) | (window_origin_upper_left ? 0u : kPushLowerLeftOrigin);
+                pc.light = cur_light.times;
+                pc.most = cur_light.most;
                 vkCmdPushConstants(frame_cmd, pipeline_layout,
-                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, &pc);
+                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
                 dyn_pc_dirty = false;
             }
             dyn_all_dirty = false;
@@ -3703,6 +3757,7 @@ struct NvnVulkanEngine {
                 ici.mipLevels = ici.arrayLayers = 1;
                 ici.samples = VK_SAMPLE_COUNT_1_BIT;
                 ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                if (p.format == LightOutput::kPicture) ici.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
                 if (vkCreateImage(vk.device(), &ici, nullptr, &bk->image) != VK_SUCCESS) return p;
                 bk->dev = vk.device();
                 bk->pool = &image_memory;
@@ -3752,11 +3807,12 @@ struct NvnVulkanEngine {
         vkBeginCommandBuffer(slot.present_cmd, &bi);
 
         transition_tex(slot.present_cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        copy_to_window(slot.present_cmd, shown_picture(src), vk.swapchain_images()[img_idx], vk.swapchain_extent());
+        if (hdr) light_output.show(slot.present_cmd, cur_slot, shown_picture(src), img_idx);
+        else copy_to_window(slot.present_cmd, shown_picture(src), vk.swapchain_images()[img_idx], vk.swapchain_extent());
         vkEndCommandBuffer(slot.present_cmd);
 
         VkSemaphore done_sem = render_done_sems[img_idx];
-        const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
         si.waitSemaphoreCount = 1;
         si.pWaitSemaphores = &slot.img_avail_sem;
@@ -3962,7 +4018,7 @@ struct NvnVulkanEngine {
 
     void capture_screenshot(NvnTexture& t, u64 frame_num, const std::string& dir) {
         const VkExtent2D size = scaled_rect(t.backing->scale, 0, 0, t.width, t.height).extent;
-        const u64 bytes = static_cast<u64>(size.width) * size.height * 4ULL;
+        const u64 bytes = static_cast<u64>(size.width) * size.height * (t.more_light ? 8ULL : 4ULL);
         const u64 roff = 65536ULL;  // safe after device idle
         if (bytes == 0 || bytes > frames_in_flight * kRingSliceSize - roff) return;
         wait_idle();
@@ -3985,7 +4041,8 @@ struct NvnVulkanEngine {
         const bool swap_rb = (t.vk_format == VK_FORMAT_B8G8R8A8_UNORM || t.vk_format == VK_FORMAT_B8G8R8A8_SRGB);
 
         // The ring is uncached for the CPU: copy it once instead of reading it byte by byte
-        const std::vector<u8> pixels(ring_mapped + roff, ring_mapped + roff + bytes);
+        std::vector<u8> pixels(ring_mapped + roff, ring_mapped + roff + bytes);
+        if (t.more_light) pixels = cut_to_8_bits(pixels);
 
         // Compute quick non-black pixel percentage for diagnostics
         const u8* px = pixels.data();

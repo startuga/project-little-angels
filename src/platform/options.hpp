@@ -27,6 +27,7 @@ struct Option {
     usize current = 0;  // What the settings have now. It is always one of the choices, also when the user wrote it by hand.
 };
 
+// Those that begin with "hdr_" mean nothing while `hdr` is off.
 // `desktop` is the size the monitor has now and `modes` the ones it can change to.
 std::vector<Option> list_options(const Settings& settings, u32 monitors, ScreenSize desktop, const std::vector<ScreenSize>& modes);
 

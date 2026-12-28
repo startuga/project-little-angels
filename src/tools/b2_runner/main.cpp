@@ -119,6 +119,11 @@ static void apply_settings(const b2::platform::Settings& s) {
     gfx.gpu_texture_decoding = s.gpu_texture_decoding;
     gfx.monitor = s.monitor;
     gfx.vsync = s.vsync;
+    gfx.hdr = s.hdr;
+    gfx.hdr_peak = s.hdr_peak;
+    gfx.hdr_picture = s.hdr_picture;
+    gfx.hdr_hud = s.hdr_hud;
+    gfx.hdr_srgb_gamma = s.hdr_srgb_gamma;
     static_assert(b2::platform::kFrameRates[0] == b2::gfx::kGameFrameRate);
     gfx.frame_rate = s.frame_rate;
     b2::rt::g_game_options.scenes_60fps = s.cutscenes_60fps;

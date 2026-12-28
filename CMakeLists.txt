@@ -127,6 +127,7 @@ add_library(b2_gfx STATIC
     src/gfx/larger_pictures.cpp
     src/gfx/texture_decoder.cpp
     src/gfx/texture_convert.cpp
+    src/gfx/window_output.cpp
 )
 target_include_directories(b2_gfx PUBLIC src)
 target_link_libraries(b2_gfx PUBLIC b2_platform b2_runtime b2_common volk Vulkan::Headers SDL3::SDL3-static b2_warnings)

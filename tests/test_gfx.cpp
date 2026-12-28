@@ -14,6 +14,7 @@
 #include "gfx/texture_convert.hpp"
 #include "gfx/texture_decoder.hpp"
 #include "gfx/vk_context.hpp"
+#include "gfx/window_output.hpp"
 #include "runtime/memory.hpp"
 
 #include <array>
@@ -26,6 +27,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <new>
 #include <set>
@@ -845,7 +847,7 @@ constexpr b2::u64 sass_bra(b2::u32 at, b2::u32 to, b2::u32 pred) { return 0xE240
 
 // `table` holds the constants that come with the shader, in bank 1.
 bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::CompiledShader& out, const std::vector<b2::u32>& table = {}, bool sharper_textures = false,
-                  bool clean_shadows = false) {
+                  bool clean_shadows = false, bool more_light = false) {
     std::vector<b2::u8> ctrl(0x720, 0);
     std::vector<b2::u8> gpu(0x1000, 0);
     auto wr32 = [](std::vector<b2::u8>& buf, std::size_t off, b2::u32 v) { std::memcpy(buf.data() + off, &v, 4); };
@@ -864,7 +866,7 @@ bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::Comp
     }
     for (b2::u32 i = 0; i < code.size(); ++i) std::memcpy(gpu.data() + 0x80 + sass_offset(i), &code[i], 8);
     std::string err;
-    return b2::gfx::compile_maxwell_to_spirv(ctrl.data(), ctrl.size(), gpu.data(), gpu.size(), out, err, 0u, 0u, 0x1u, 0u, sharper_textures, clean_shadows);
+    return b2::gfx::compile_maxwell_to_spirv(ctrl.data(), ctrl.size(), gpu.data(), gpu.size(), out, err, 0u, 0u, 0x1u, 0u, sharper_textures, clean_shadows, more_light);
 }
 
 // A square texture that repeats, for a shader that reads it with this handle
@@ -1020,7 +1022,7 @@ void unbind_texture(VkDevice dev, const TestBindings& b) {
 // Draw one full-screen triangle with the given fragment shader and return the RGBA8 value of a pixel.
 b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>& fs_code, b2::u32 num_unsupported = 0,
                              const std::vector<b2::u32>& table = {}, b2::u32 x = 1, b2::u32 y = 1, b2::u32 flags = 0,
-                             const TestTexture* texture = nullptr) {
+                             const TestTexture* texture = nullptr, const std::array<float, 2>* light = nullptr) {
     using b2::gfx::vk_init;
     VkDevice dev = vk.device();
     b2::gfx::CompiledShader cs[2];
@@ -1029,7 +1031,7 @@ b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>&
     if (texture) vs_code.insert(vs_code.end(), texture->vertex_code.begin(), texture->vertex_code.end());
     vs_code.push_back(kExit);
     CHECK(compile_sass(1u, vs_code, cs[0]));
-    CHECK(compile_sass(5u, fs_code, cs[1], table, texture && texture->sharper, texture && texture->clean_shadows));
+    CHECK(compile_sass(5u, fs_code, cs[1], table, texture && texture->sharper, texture && texture->clean_shadows, light != nullptr));
     CHECK(cs[1].num_unsupported == num_unsupported);
 
     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -1089,7 +1091,7 @@ b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>&
     const float verts[12] = {-1.f, -1.f, 0.5f, 1.f, 3.f, -1.f, 0.5f, 1.f, -1.f, 3.f, 0.5f, 1.f};
     std::memcpy(mapped, verts, sizeof(verts));
 
-    const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+    const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(b2::gfx::PushValues)};
     auto plci = vk_init<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
     plci.pushConstantRangeCount = 1;
     plci.pPushConstantRanges = &pcr;
@@ -1172,7 +1174,7 @@ b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>&
     ri.pColorAttachments = &att;
     vkCmdBeginRendering(cmd, &ri);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    const struct { float y_flip; float alpha_ref; b2::u32 alpha_func; b2::u32 flags; } pc{1.0f, 0.0f, 8u, flags};
+    const b2::gfx::PushValues pc{1.0f, 0.0f, 8u, flags, light ? (*light)[0] : 0.0f, light ? (*light)[1] : 0.0f};
     vkCmdPushConstants(cmd, layout, pcr.stageFlags, 0, sizeof(pc), &pc);
     if (texture) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 2, bindings.sets, 0, nullptr);
     const VkDeviceSize vb_off = 0;
@@ -1762,6 +1764,159 @@ void test_sync_wait_delivers_counters() {
     b2::gfx::nvn_shutdown();
 }
 
+// What is drawn to a picture with more light than white is cut by the shader, and only there
+void test_light_of_draws(b2::gfx::VkContext& vk) {
+    const auto set = [](b2::u32 reg, float v) { return 0x0100000000070F00ULL | (static_cast<b2::u64>(std::bit_cast<b2::u32>(v)) << 20) | reg; };  // MOV32I
+    const std::vector<b2::u64> code = {set(0, 3.0f), set(1, -1.0f), set(2, 0.5f), set(3, 2.0f), kExit};
+    const auto drawn = [&](float light, float most) {
+        const std::array<float, 2> values{light, most};
+        return render_fragment_sass(vk, code, 0, {}, 1, 1, 0, nullptr, &values);
+    };
+    const auto is = [](b2::u32 pixel, int r, int g, int b, int a) {
+        const auto near_to = [&](int shift, int v) { return std::abs(static_cast<int>(pixel >> shift & 0xFF) - v) <= 1; };
+        return near_to(0, r) && near_to(8, g) && near_to(16, b) && near_to(24, a);
+    };
+    CHECK(is(render_fragment_sass(vk, code), 255, 0, 128, 255));
+    CHECK(is(drawn(0, 0), 255, 0, 128, 255));       // As it is, and the card cuts it
+    CHECK(is(drawn(0.25f, 1), 64, 0, 32, 255));     // Cut at white first
+    CHECK(is(drawn(0.25f, 100), 191, 0, 32, 255));  // Not cut
+}
+
+// The colors in a window with HDR, against the same formulas made here
+void test_light_output(b2::gfx::VkContext& vk) {
+    using namespace b2::gfx;
+    using b2::platform::Hdr;
+    using b2::u32;
+    const VkDevice dev = vk.device();
+    CHECK(std::abs(pq_of_nits(100) - 0.508078) < 1e-5 && std::abs(pq_of_nits(203) - 0.580689) < 1e-5 && std::abs(pq_of_nits(10000) - 1) < 1e-9);
+    CHECK(std::abs(nits_of_pq(pq_of_nits(203)) - 203) < 1e-6);
+    CHECK(value_for_light(1, false) == 1 && value_for_light(1, true) == 1 && std::abs(value_for_light(4, false) - 1.8779f) < 1e-3f);
+
+    LightOutput output;
+    CHECK(output.start(vk));
+    ImageMemory memory;
+    std::vector<ImageMemory::Allocation> places;
+    const auto new_image = [&](VkExtent2D size, VkFormat format, VkImageUsageFlags usage) {
+        auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = format;
+        ici.extent = {size.width, size.height, 1};
+        ici.mipLevels = ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.usage = usage;
+        VkImage image = VK_NULL_HANDLE;
+        CHECK(vkCreateImage(dev, &ici, nullptr, &image) == VK_SUCCESS);
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(dev, image, &req);
+        places.push_back(memory.allocate(vk, req, false));
+        vkBindImageMemory(dev, image, places.back().memory, places.back().offset);
+        return image;
+    };
+    using Color = std::array<double, 3>;
+    // Shows a picture whose pixels are `color(x, y)`. Returns those of the window as light in nits, in the colors of the picture.
+    const auto show = [&](VkExtent2D from, VkExtent2D window, const ScreenLight& light, const std::function<Color(u32, u32)>& color) {
+        constexpr VkImageUsageFlags kRead = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        const VkFormat format = light.signal == Hdr::Hdr10 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R16G16B16A16_SFLOAT;
+        ShownPicture picture{new_image(from, LightOutput::kPicture, kRead), LightOutput::kPicture, from, {}};
+        for (u32 n = 1; n <= halvings(from, window); ++n) picture.halves.push_back(new_image({from.width >> n, from.height >> n}, LightOutput::kPicture, kRead));
+        const VkImage to = new_image(window, format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        auto ivci = vk_init<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+        ivci.image = to;
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = format;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView view = VK_NULL_HANDLE;
+        CHECK(vkCreateImageView(dev, &ivci, nullptr, &view) == VK_SUCCESS);
+
+        // With all the bits of 32-bit numbers, and a copy between two images to make 16 of them
+        VkBuffer up = VK_NULL_HANDLE, down = VK_NULL_HANDLE;
+        VkDeviceMemory up_memory = VK_NULL_HANDLE, down_memory = VK_NULL_HANDLE;
+        auto* const written = reinterpret_cast<float*>(new_buffer(vk, VkDeviceSize{16} * from.width * from.height, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, up, up_memory));
+        const b2::u8* const read = new_buffer(vk, VkDeviceSize{8} * window.width * window.height, VK_BUFFER_USAGE_TRANSFER_DST_BIT, down, down_memory);
+        for (u32 y = 0; y < from.height; ++y) {
+            for (u32 x = 0; x < from.width; ++x) {
+                const Color c = color(x, y);
+                for (u32 i = 0; i < 4; ++i) written[(y * from.width + x) * 4 + i] = i < 3 ? static_cast<float>(c[i]) : 1.0f;
+            }
+        }
+        const VkImage exact = new_image(from, VK_FORMAT_R32G32B32A32_SFLOAT, kRead);
+        VkCommandBuffer cmd = vk.begin_immediate();
+        const auto change = [&](VkImage image, VkImageLayout a, VkImageLayout b) { transition_raw(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, a, b); };
+        change(exact, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        change(picture.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {from.width, from.height, 1};
+        vkCmdCopyBufferToImage(cmd, up, exact, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        change(exact, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkImageBlit blit{};
+        blit.srcSubresource = blit.dstSubresource = copy.imageSubresource;
+        blit.srcOffsets[1] = blit.dstOffsets[1] = {static_cast<b2::i32>(from.width), static_cast<b2::i32>(from.height), 1};
+        vkCmdBlitImage(cmd, exact, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, picture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+        change(picture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        CHECK(output.draw(cmd, 1, picture, to, view, format, window, light));
+        change(to, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        copy.imageExtent = {window.width, window.height, 1};
+        vkCmdCopyImageToBuffer(cmd, to, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, down, 1, &copy);
+        vk.end_immediate(cmd);
+
+        std::vector<Color> out(std::size_t{window.width} * window.height);
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            if (light.signal == Hdr::ScRgb) {
+                b2::u16 half[4];
+                std::memcpy(half, read + i * 8, 8);
+                const auto to_double = [](b2::u16 h) { return h < 0x400 ? h * 0x1p-24 : std::ldexp(1024 + (h & 0x3FF), (h >> 10) - 25); };  // None is negative
+                for (u32 c = 0; c < 3; ++c) out[i][c] = 80 * to_double(half[c]);
+                continue;
+            }
+            u32 bits = 0;
+            std::memcpy(&bits, read + i * 4, 4);
+            double wide[3];
+            for (u32 c = 0; c < 3; ++c) wide[c] = nits_of_pq((bits >> (10 * c) & 0x3FF) / 1023.0);
+            constexpr double kFromWide[3][3] = {{1.660491, -0.587641, -0.072850}, {-0.124550, 1.132900, -0.008349}, {-0.018151, -0.100579, 1.118730}};
+            for (u32 c = 0; c < 3; ++c) out[i][c] = kFromWide[c][0] * wide[0] + kFromWide[c][1] * wide[1] + kFromWide[c][2] * wide[2];
+        }
+        for (const VkBuffer b : {up, down}) vkDestroyBuffer(dev, b, nullptr);
+        for (const VkDeviceMemory m : {up_memory, down_memory}) vkFreeMemory(dev, m, nullptr);
+        vkDestroyImageView(dev, view, nullptr);
+        for (const VkImage i : {picture.image, exact, to}) vkDestroyImage(dev, i, nullptr);
+        for (const VkImage i : picture.halves) vkDestroyImage(dev, i, nullptr);
+        for (const auto& p : places) memory.release(dev, p);
+        places.clear();
+        return out;
+    };
+
+    constexpr VkExtent2D kSame{16, 9};
+    const auto greys = [](u32 x, u32 y) { const double v = (y * 16 + x) / 143.0 * 2.8; return Color{v, v, v}; };  // Up to what the game can have
+    const auto light_of = [](double v, bool srgb_gamma) { return srgb_gamma && v <= 1 ? (v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4)) : std::pow(v, 2.2); };
+    for (const Hdr signal : {Hdr::ScRgb, Hdr::Hdr10}) {
+        const double exact = signal == Hdr::ScRgb ? 0.004 : 0.012;  // HDR10 has steps of 1 % there, and moves each pixel by up to half of one
+        for (const bool srgb_gamma : {false, true}) {
+            // A screen that can show all of it changes nothing
+            const auto all = show(kSame, kSame, {signal, 4000, 200, 200, srgb_gamma}, greys);
+            // One that cannot keeps what is not close to its limit, and shows more light where there was more
+            const auto some = show(kSame, kSame, {signal, 800, 200, 200, srgb_gamma}, greys);
+            for (u32 i = 0; i < all.size(); ++i) {
+                const double wanted = 200 * light_of(i / 143.0 * 2.8, srgb_gamma);
+                for (const double nits : all[i]) CHECK(std::abs(nits - wanted) <= 0.05 + exact * wanted);
+                if (wanted < 500) CHECK(std::abs(some[i][1] - wanted) <= 0.05 + exact * wanted);
+                CHECK(some[i][1] < 800 * (1 + exact) && (i == 0 || some[i][1] >= some[i - 1][1] * (1 - 2 * exact) - 0.05));
+            }
+            CHECK(some.back()[1] > 780);
+        }
+        // Colors stay the same color when there is less light
+        const auto colors = show(kSame, kSame, {signal, 400, 200, 200, false}, [](u32 x, u32) { return x % 2 == 0 ? Color{2.4, 1.2, 0.6} : Color{0, 0.5, 1}; });
+        CHECK(std::abs(colors[0][1] / colors[0][0] - std::pow(0.5, 2.2)) < 0.01 && std::abs(colors[0][2] / colors[0][0] - std::pow(0.25, 2.2)) < 0.01 && colors[0][0] < 404);
+        CHECK(std::abs(colors[1][2] - 200) < 4 && std::abs(colors[1][1] - 200 * std::pow(0.5, 2.2)) < 1 && std::abs(colors[1][0]) < 1);
+        // A picture much larger than the window, which has another shape
+        const auto small = show({64, 36}, {20, 9}, {signal, 1000, 100, 50, false}, [](u32, u32) { return Color{1, 1, 1}; });
+        for (u32 i = 0; i < small.size(); ++i) CHECK(std::abs(small[i][0] - (i % 20 < 2 || i % 20 >= 18 ? 0 : 100)) < 1.5);
+    }
+    vk.wait_idle();
+    output.stop();
+    memory.shutdown(dev);
+}
+
 void test_vk_headless_context() {
     b2::gfx::VkContext vk;
     b2::gfx::VkContextConfig cfg{};
@@ -1794,6 +1949,8 @@ void test_vk_headless_context() {
         test_image_memory_of_a_full_card(vk);
         test_texture_decoder(vk);
         test_larger_pictures(vk);
+        test_light_of_draws(vk);
+        test_light_output(vk);
         test_button_icons();
     }
     vk.shutdown();

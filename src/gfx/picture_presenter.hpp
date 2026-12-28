@@ -1,7 +1,7 @@
 #pragma once
 
 #include "gfx/picture_motion.hpp"
-#include "gfx/vk_context.hpp"
+#include "gfx/window_output.hpp"
 
 #include <array>
 #include <atomic>
@@ -14,23 +14,6 @@
 #include <vector>
 
 namespace b2::gfx {
-
-// A finished picture to show, already in the layout for copies
-struct ShownPicture {
-    VkImage image = VK_NULL_HANDLE;
-    VkFormat format = VK_FORMAT_UNDEFINED;
-    VkExtent2D size{};
-    // Images for the picture made half as large again and again, ready to be written. A copy to the window reads only 4 pixels
-    // for each one it writes, so in a window less than half as large it would leave most of them out.
-    std::vector<VkImage> halves;
-};
-
-// The part of the window that the picture takes, in the middle and with its shape
-VkRect2D place_in_window(VkExtent2D picture, VkExtent2D window);
-// How many times the picture has to be halved for it
-u32 halvings(VkExtent2D picture, VkExtent2D window);
-// Leaves the window image ready to be presented
-void copy_to_window(VkCommandBuffer cmd, const ShownPicture& picture, VkImage window_image, VkExtent2D window);
 
 // A picture of the game, with what it takes to draw it more than once
 struct GamePicture {
@@ -59,8 +42,8 @@ public:
     static constexpr double kNoLimit = 0.0;
 
     // `rate` in pictures per second. With `by_count` time does not matter: each picture is drawn the same number of times, as fast
-    // as possible. `values` is the buffer the shaders read their values from.
-    PicturePresenter(VkContext& vk, VkBuffer values, double rate, bool by_count);
+    // as possible. `values` is the buffer the shaders read their values from. `light` is null for pictures without more light than white.
+    PicturePresenter(VkContext& vk, VkBuffer values, double rate, bool by_count, LightOutput* light);
     ~PicturePresenter();
     PicturePresenter(const PicturePresenter&) = delete;
     PicturePresenter& operator=(const PicturePresenter&) = delete;
@@ -112,6 +95,7 @@ private:
 
     VkContext& vk_;
     VkBuffer values_;
+    LightOutput* light_;
     double rate_;
     bool by_count_, ready_ = false;
 

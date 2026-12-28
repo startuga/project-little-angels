@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <utility>
 
 namespace b2::gfx {
 
@@ -175,6 +176,9 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
     const bool has_surface_caps2 = !headless_ && has_extension(avail_exts, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
     if (has_surface_caps2) inst_exts.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
 
+    has_hdr_formats_ = !headless_ && cfg_.hdr != b2::platform::Hdr::Off && has_extension(avail_exts, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+    if (has_hdr_formats_) inst_exts.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+
     std::vector<const char*> layers;
     bool use_debug_utils = false;
     if (validation_enabled_) {
@@ -242,6 +246,8 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
         enabled_dev_exts.push_back(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
         has_full_screen_exclusive_ = true;
     }
+    has_hdr_metadata_ = has_hdr_formats_ && has_extension(dev_exts, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    if (has_hdr_metadata_) enabled_dev_exts.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
     if (has_extension(dev_exts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
         enabled_dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
         auto host_props = vk_init<VkPhysicalDeviceExternalMemoryHostPropertiesEXT>(
@@ -380,13 +386,31 @@ bool VkContext::create_swapchain(u32 w, u32 h, std::string& err) {
     std::vector<VkSurfaceFormatKHR> fmts(fmt_cnt);
     vkGetPhysicalDeviceSurfaceFormatsKHR(phys_dev_, surface_, &fmt_cnt, fmts.data());
 
+    using b2::platform::Hdr;
+    struct Way {
+        Hdr signal;
+        VkFormat format;
+        VkColorSpaceKHR space;
+    };
     // Not an sRGB format: the image of the game is already encoded for the screen
+    std::vector<Way> ways = {{Hdr::Off, VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}, {Hdr::Off, VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
+    const ScreenLight light = read_screen_light();
+    if (light.signal != Hdr::Off) {  // If one of the two does not work the other one shows the same
+        const std::vector<Way> hdr10 = {{Hdr::Hdr10, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT}, {Hdr::Hdr10, VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT}};
+        const Way scrgb{Hdr::ScRgb, VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT};
+        ways.insert(ways.begin(), hdr10.begin(), hdr10.end());
+        ways.insert(light.signal == Hdr::ScRgb ? ways.begin() : ways.begin() + 2, scrgb);
+    }
     const VkSurfaceFormatKHR* chosen = nullptr;
-    for (const VkFormat wanted : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM}) {
+    screen_light_ = light;
+    for (const Way& way : ways) {
         for (const auto& f : fmts) {
-            if (!chosen && f.format == wanted && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) chosen = &f;
+            if (chosen || f.format != way.format || f.colorSpace != way.space) continue;
+            chosen = &f;
+            screen_light_.signal = way.signal;
         }
     }
+    if (screen_light_.signal == Hdr::Off) screen_light_.picture = screen_light_.hud;
     if (!chosen) {
         err = "The graphics card \"" + device_name_ + "\" has no way to show the image of the game in a window.";
         return false;
@@ -444,6 +468,7 @@ bool VkContext::create_swapchain(u32 w, u32 h, std::string& err) {
 
     ++swapchain_serial_;
     read_refresh_rate();
+    tell_screen_light();
 
     u32 real_cnt = 0;
     vkGetSwapchainImagesKHR(device_, swapchain_, &real_cnt, nullptr);
@@ -463,6 +488,47 @@ bool VkContext::create_swapchain(u32 w, u32 h, std::string& err) {
         }
     }
     return true;
+}
+
+// What Windows says of the screen that the window is on, with what was chosen in its place
+ScreenLight VkContext::read_screen_light() const {
+    ScreenLight light;
+    light.srgb_gamma = cfg_.hdr_srgb_gamma;
+    if (!has_hdr_formats_) return light;
+    const SDL_PropertiesID props = SDL_GetWindowProperties(window_);
+    if (SDL_GetBooleanProperty(props, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false)) light.signal = cfg_.hdr;
+    constexpr float kNitsOfOne = 80;  // In scRGB, the unit of these properties
+    const float white = kNitsOfOne * SDL_GetFloatProperty(props, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 1.0f);
+    const auto chosen = [](u32 nits, float automatic) { return nits != 0 ? static_cast<float>(nits) : automatic; };
+    const float times_white = SDL_GetFloatProperty(props, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1.0f);
+    constexpr float kUsualPeak = 1000;  // For a screen that does not say its own
+    light.peak = chosen(cfg_.hdr_peak, times_white > 1 ? white * times_white : kUsualPeak);
+    light.picture = chosen(cfg_.hdr_picture, white);
+    light.hud = chosen(cfg_.hdr_hud, light.picture);
+    return light;
+}
+
+void VkContext::tell_screen_light() {
+    using b2::platform::Hdr;
+    if (cfg_.hdr == Hdr::Off) return;
+    const ScreenLight& l = screen_light_;
+    if (std::exchange(told_light_, l) != l) {  // Not each time that the size of the window changes
+        if (l.signal != Hdr::Off) {
+            std::fprintf(stderr, "[b2_gfx] HDR: %s, up to %.0f nits, white at %.0f in the picture and %.0f in the HUD\n", l.signal == Hdr::Hdr10 ? "HDR10" : "scRGB", l.peak, l.picture, l.hud);
+        } else {
+            std::fprintf(stderr, "[b2_gfx] HDR: off, because %s\n", read_screen_light().signal == Hdr::Off ? "Windows does not have it on for this screen" : "the driver does not offer it");
+        }
+    }
+    if (l.signal != Hdr::Hdr10 || !has_hdr_metadata_) return;
+    // Some screens change the picture by what this says. It asks them for nothing, because it is already made for them.
+    auto metadata = vk_init<VkHdrMetadataEXT>(VK_STRUCTURE_TYPE_HDR_METADATA_EXT);
+    metadata.displayPrimaryRed = {0.708f, 0.292f};  // BT.2020
+    metadata.displayPrimaryGreen = {0.170f, 0.797f};
+    metadata.displayPrimaryBlue = {0.131f, 0.046f};
+    metadata.whitePoint = {0.3127f, 0.3290f};
+    metadata.maxLuminance = metadata.maxContentLightLevel = l.peak;
+    metadata.maxFrameAverageLightLevel = std::min(l.picture, l.peak);
+    vkSetHdrMetadataEXT(device_, 1, &swapchain_, &metadata);
 }
 
 void VkContext::read_refresh_rate() {
@@ -551,6 +617,7 @@ bool VkContext::poll_events() {
         }
         if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && confirm_close()) return false;
         if (ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) swapchain_stale_ = true;
+        if (ev.type == SDL_EVENT_WINDOW_HDR_STATE_CHANGED && has_hdr_formats_) swapchain_stale_ = true;  // Also for a window that goes to another screen
         if (ev.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) read_refresh_rate();
         if (ev.type == SDL_EVENT_WINDOW_RESIZED && window_mode_ == b2::platform::WindowMode::Fullscreen) {
             // Coming back to another resolution can change the display scale, and Windows then resizes the window as well
