@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/types.hpp"
+#include "platform/settings.hpp"
 
 #include <array>
 #include <string>
@@ -52,6 +53,10 @@ struct NpadSnapshot {
     bool mouse_on_stick = false;
 };
 
+// Which buttons the game should show. With a keyboard and a mouse some do one thing in a menu and another in a fight.
+enum class ButtonSet : u32 { Switch, Keyboard, KeyboardInMenu, PlayStation, Xbox };
+inline constexpr u32 kButtonSets = 5;
+
 struct InputConfig {
     float mouse_speed = 1.0f;  // Tenths of a degree the camera turns for each step of the mouse
     bool invert_mouse_y = false;
@@ -79,6 +84,7 @@ NpadSnapshot input_get_npad_snapshot();
 NpadSnapshot input_take_npad_snapshot();
 // While a menu waits for a choice, the left button of the mouse is OK, the right one goes back and R is X alone
 void input_set_menu(bool open);
+ButtonSet input_button_set(ButtonIcons chosen);  // Those of what the player touched last, unless one kind is chosen
 void input_get_keyboard_bitmap(u64 out_bits[4]);
 void input_set_rumble(float low_amp, float high_amp);
 

@@ -280,11 +280,13 @@ void LargerPictures::drop(Picture& picture, u64 submission) {
     picture.state = State::Waiting;
 }
 
-u32 LargerPictures::find(u64 id, const Source& source, u64 submission) {
+u32 LargerPictures::find_version(u64 id, u32 version, const Source& source, const Overlay* overlay, u64 submission) {
     if (!vk_) return kNone;
-    Picture& p = pictures_[id];
+    Picture& p = pictures_[version_id(id, version)];
     if (!p.source.view) {
         p.source = source;
+        p.overlay = overlay;
+        if (version != 0) p.pixels = pictures_[id].pixels;
         p.wait_for = std::max(p.wait_for, submission);
         if (times_for(source.width, source.height, times_) == 0) p.state = State::NotWorthIt;
     }
@@ -296,21 +298,27 @@ u32 LargerPictures::find(u64 id, const Source& source, u64 submission) {
 void LargerPictures::changed(u64 id, std::span<const u8> pixels, u64 submission) {
     if (!vk_) return;
     const u64 number = number_of(pixels);
-    Picture& p = pictures_[id];
-    if (p.pixels == number) return;
-    if (p.state != State::NotWorthIt) drop(p, submission);
-    p.pixels = number;
-    p.wait_for = submission + std::min(kWaitPerChange * p.changes++, kLongestWait);
+    pictures_.try_emplace(id);
+    for (u32 version = 0; version < kVersions; ++version) {
+        const auto it = pictures_.find(version_id(id, version));
+        if (it == pictures_.end() || it->second.pixels == number) continue;
+        Picture& p = it->second;
+        if (p.state != State::NotWorthIt) drop(p, submission);
+        p.pixels = number;
+        p.wait_for = submission + std::min(kWaitPerChange * p.changes++, kLongestWait);
+    }
 }
 
 void LargerPictures::forget(u64 id) {
-    const auto it = pictures_.find(id);
-    if (it == pictures_.end()) return;
-    if (it->second.made.image) {
-        used_ -= it->second.made.memory.size;
-        destroy(it->second.made, it->second.place);
+    for (u32 version = 0; version < kVersions; ++version) {
+        const auto it = pictures_.find(version_id(id, version));
+        if (it == pictures_.end()) continue;
+        if (it->second.made.image) {
+            used_ -= it->second.made.memory.size;
+            destroy(it->second.made, it->second.place);
+        }
+        pictures_.erase(it);
     }
-    pictures_.erase(it);
 }
 
 // Gives up the ones that were not drawn for longest
@@ -318,7 +326,7 @@ bool LargerPictures::make_room(VkDeviceSize size, u64 submission) {
     while (used_ + size > most_) {
         Picture* oldest = nullptr;
         for (auto& [_, p] : pictures_) {
-            if (p.made.image && p.last_use + kUnusedFor < submission && (!oldest || p.last_use < oldest->last_use)) oldest = &p;
+            if (p.made.image && !p.overlay && p.last_use + kUnusedFor < submission && (!oldest || p.last_use < oldest->last_use)) oldest = &p;
         }
         if (!oldest) return false;
         drop(*oldest, submission);
@@ -329,6 +337,7 @@ bool LargerPictures::make_room(VkDeviceSize size, u64 submission) {
 bool LargerPictures::begin_picture(Picture& p, u64 submission) {
     const VkDevice dev = vk_->device();
     for (p.times = times_for(p.source.width, p.source.height, times_); p.times >= 2; --p.times) {
+        if (p.overlay && p.times != p.overlay->times) break;
         const u32 w = p.source.width * p.times, h = p.source.height * p.times;
         if (!make_room(VkDeviceSize{w} * h * 4 * 4 / 3, submission)) continue;
         Made m;
@@ -398,6 +407,22 @@ void LargerPictures::make_part(VkCommandBuffer cmd, const Batch& batch, const Pi
         run(kSharpen);
     }
     run(kFinish);
+}
+
+// The first level is in VK_IMAGE_LAYOUT_GENERAL, and so it stays
+void LargerPictures::lay_over(VkCommandBuffer cmd, const Picture& p) {
+    auto b = vk_init<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+    b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    b.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    b.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    auto dep = vk_init<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &dep);
+    const Overlay& o = *p.overlay;
+    if (!o.copies.empty()) vkCmdCopyImage(cmd, p.made.image, VK_IMAGE_LAYOUT_GENERAL, p.made.image, VK_IMAGE_LAYOUT_GENERAL, static_cast<u32>(o.copies.size()), o.copies.data());
+    if (!o.places.empty()) vkCmdCopyBufferToImage(cmd, o.drawings, p.made.image, VK_IMAGE_LAYOUT_GENERAL, static_cast<u32>(o.places.size()), o.places.data());
 }
 
 void LargerPictures::make_levels(VkCommandBuffer cmd, const Picture& p) {
@@ -477,6 +502,7 @@ void LargerPictures::work(const Progress& progress) {
     for (; b.parts < fit && p.next_part < parts; ++b.parts) make_part(b.cmd, b, p, p.next_part++);
     if (b.times) vkCmdWriteTimestamp2(b.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, b.times, 1);
     if (p.next_part == parts) {
+        if (p.overlay) lay_over(b.cmd, p);
         make_levels(b.cmd, p);
         p.state = State::Ready;
         show_(p.place, p.made.image, p.made.view);

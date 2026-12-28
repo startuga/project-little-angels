@@ -1,4 +1,5 @@
 #include "gfx/astc_decoder.hpp"
+#include "gfx/button_icons.hpp"
 #include "gfx/gpu_caps.hpp"
 #include "gfx/image_memory.hpp"
 #include "gfx/larger_pictures.hpp"
@@ -473,6 +474,35 @@ void test_texture_decoder(b2::gfx::VkContext& vk) {
     }
 }
 
+void test_button_icons() {
+    using namespace b2::platform;
+    using b2::rt::ButtonSign;
+    constexpr b2::u32 kSide = 37, kTimes = 2;
+    const auto icon = [&](ButtonSet set, ButtonSign sign) { return b2::gfx::draw_button_icon(set, sign, kSide, kSide, kTimes); };
+    const auto all = [](ButtonSet) { return b2::rt::kButtonSigns; };
+    for (const ButtonSet set : {ButtonSet::Switch, ButtonSet::Keyboard, ButtonSet::KeyboardInMenu, ButtonSet::PlayStation, ButtonSet::Xbox}) {
+        b2::u32 drawn = 0;
+        for (b2::u32 i = 0; i < b2::rt::kButtonSigns; ++i) {
+            const std::vector<b2::u8> pixels = icon(set, static_cast<ButtonSign>(i));
+            if (pixels.empty()) continue;
+            ++drawn;
+            b2::u32 solid = 0, corners = 0;
+            for (std::size_t p = 3; p < pixels.size(); p += 4) solid += pixels[p] == 255;
+            for (const std::size_t p : {std::size_t{0}, std::size_t{kSide * kTimes - 1}}) corners += pixels[p * 4 + 3];
+            CHECK(pixels.size() == kSide * kTimes * kSide * kTimes * 4 && corners == 0);
+            CHECK(solid > pixels.size() / 4 / 10 && solid < pixels.size() / 4);
+        }
+        // The Switch only needs the tilted stick, and a controller has the sticks of the game
+        CHECK(drawn == (set == ButtonSet::Switch ? 2 : set == ButtonSet::Keyboard || set == ButtonSet::KeyboardInMenu ? all(set) : all(set) - 8));
+    }
+    // The mouse does other things in a menu, but what explains the fight stays
+    for (const ButtonSign s : {ButtonSign::A, ButtonSign::B, ButtonSign::X}) CHECK(icon(ButtonSet::Keyboard, s) != icon(ButtonSet::KeyboardInMenu, s));
+    for (const ButtonSign s : {ButtonSign::FightA, ButtonSign::FightB, ButtonSign::FightX, ButtonSign::Y}) CHECK(icon(ButtonSet::Keyboard, s) == icon(ButtonSet::KeyboardInMenu, s));
+    CHECK(icon(ButtonSet::Keyboard, ButtonSign::A) == icon(ButtonSet::Keyboard, ButtonSign::FightA));
+    // Buttons go by their place: the one below is A on an Xbox controller
+    CHECK(icon(ButtonSet::Xbox, ButtonSign::B) != icon(ButtonSet::Xbox, ButtonSign::A) && icon(ButtonSet::Xbox, ButtonSign::B) != icon(ButtonSet::PlayStation, ButtonSign::B));
+}
+
 void test_larger_pictures(b2::gfx::VkContext& vk) {
     using namespace b2::gfx;
     CHECK(LargerPictures::times_for(16, 16, 4) == 0 && LargerPictures::times_for(17, 8, 4) == 4 && LargerPictures::times_for(512, 1024, 3) == 3);
@@ -579,6 +609,44 @@ void test_larger_pictures(b2::gfx::VkContext& vk) {
         const b2::u8* shadow = seen + ((4 * kTimes) * w + 155 * kTimes) * 4;
         CHECK(shadow[0] == 80 && shadow[1] == 0 && shadow[2] == 0 && shadow[3] == 0);
         CHECK(between > 0 && between < w * h / 20);  // The contour is narrow
+    }
+
+    // A version of the same picture with something over it, and with a part of it in another place
+    {
+        constexpr b2::u32 w = kWidth * kTimes, h = kHeight * kTimes;
+        constexpr VkImageSubresourceLayers kLevel{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        VkBuffer drawings = VK_NULL_HANDLE, copied = VK_NULL_HANDLE;
+        VkDeviceMemory drawings_memory = VK_NULL_HANDLE, copied_memory = VK_NULL_HANDLE;
+        std::memset(new_buffer(vk, 30 * 30 * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, drawings, drawings_memory), 0x55, 30 * 30 * 4);
+        const LargerPictures::Overlay overlay{drawings, {{0, 0, 0, kLevel, {420, 0, 0}, {30, 30, 1}}}, {{kLevel, {0, 90, 0}, kLevel, {420, 60, 0}, {30, 30, 1}}}, kTimes};
+        b2::u32 version = LargerPictures::kNone;
+        for (int i = 0; i < 200 && version == LargerPictures::kNone; ++i, ++submission) {
+            version = larger.find(0, 1, {views[0], kWidth, kHeight}, overlay, submission);
+            larger.work({submission - 1, submission + 1});
+            vk.wait_idle();
+        }
+        CHECK(version < shown.size() && version != place);
+        if (version < shown.size()) {
+            const b2::u8* seen = new_buffer(vk, w * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, copied, copied_memory);
+            cmd = vk.begin_immediate();
+            transition_raw(cmd, shown[version], VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            const VkBufferImageCopy copy{0, 0, 0, kLevel, {0, 0, 0}, {w, h, 1}};
+            vkCmdCopyImageToBuffer(cmd, shown[version], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, copied, 1, &copy);
+            transition_raw(cmd, shown[version], VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            vk.end_immediate(cmd);
+            const auto at = [&](b2::u32 x, b2::u32 y) { return seen[(y * w + x) * 4 + 3]; };
+            CHECK(at(420, 0) == 0x55 && at(449, 29) == 0x55 && at(451, 31) == 0);
+            CHECK(at(435, 75) == 255 && at(435, 100) == 0 && at(15, 105) == 255);
+            // It keeps its memory, also when another picture needs some
+            draw(1, 200);
+            CHECK(larger.find(0, 1, {views[0], kWidth, kHeight}, overlay, submission) == version);
+            vk.wait_idle();
+        }
+        larger.forget(0);
+        vkDestroyBuffer(vk.device(), drawings, nullptr);
+        vkDestroyBuffer(vk.device(), copied, nullptr);
+        vkFreeMemory(vk.device(), drawings_memory, nullptr);
+        vkFreeMemory(vk.device(), copied_memory, nullptr);
     }
 
     draw(1, 200);
@@ -1682,6 +1750,7 @@ void test_vk_headless_context() {
         test_image_memory_of_a_full_card(vk);
         test_texture_decoder(vk);
         test_larger_pictures(vk);
+        test_button_icons();
     }
     vk.shutdown();
     CHECK(!ok || b2::gfx::check_this_pc().empty());  // The installer agrees with the game

@@ -118,6 +118,14 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
                                                  "Sharp contours too, with a higher Internal Resolution. If it looks wrong, go back to Original."};
     add("video", "hud_quality", "HUD Quality", kQualityHelp[static_cast<usize>(s.hud_quality)],
         {{"original", "Original"}, {"smooth", "Smooth"}, {"enhanced", "Enhanced"}}, kQualities[static_cast<usize>(s.hud_quality)]);
+    constexpr std::string_view kIcons[] = {"original", "auto", "keyboard", "playstation", "xbox"};
+    constexpr std::string_view kIconsHelp[] = {"The game shows the buttons of the Switch.",
+                                               "The game shows the buttons of what you touched last: keyboard and mouse, or controller.",
+                                               "The game always shows keys and the mouse.", "The game always shows the buttons of a PlayStation controller.",
+                                               "The game always shows the buttons of an Xbox controller."};
+    add("video", "button_icons", "Button Icons", kIconsHelp[static_cast<usize>(s.button_icons)],
+        {{"original", "Original (Switch)"}, {"auto", "Auto"}, {"keyboard", "Keyboard and Mouse"}, {"playstation", "PlayStation"}, {"xbox", "Xbox"}},
+        kIcons[static_cast<usize>(s.button_icons)]);
     const auto as_rate = [](u32 v) { return v == kFrameRates[0] ? std::string("original") : v == 0 ? std::string("unlimited") : std::to_string(v); };
     std::vector<Choice> rates;
     for (const u32 v : kFrameRates) rates.push_back({as_rate(v), std::to_string(v) + " fps"});

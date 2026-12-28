@@ -20,6 +20,8 @@ namespace {
 // Distance of the objects and of the shadows. Each object has its own limits, and each place those of its shadows.
 //
 // Mouse. A stick has a speed and a mouse has a movement, which is lost when it goes through a stick.
+//
+// Buttons. The graphics draw other ones in the picture that has all of them. Some have to change their place there.
 constexpr GamePatch kPatches[] = {
     // How many sixtieths a picture lasts. A shot ends that long before its length is over.
     {0x7b47d0, 0x11000500, false, "ctx.x[0] = scene_base_step(u32(ctx.x[0]));"},
@@ -68,6 +70,16 @@ constexpr GamePatch kPatches[] = {
     {0xb55b58, 0x7100091f, false, "if (scene_base_step(2) == 1) fz = true;"},
     // The marks that stop at the edges of the screen
     {0xb9f224, 0x97f5f931, false, "picture_to_interface(ctx.x[31] + 0x30ULL);"},
+    // The pieces of a screen, which come one after another
+    {0xb9f828, 0xaa0003f3, false, "layout_starts();"},
+    {0xba046c, 0x9104c3ff, false, "layout_ends();"},
+    // A sign in a text, when its place in the picture is known
+    {0xbd151c, 0xf9001660, false, "sign_of_text(ctx.x[19], ctx.x[24], u32(ctx.x[20]));"},
+    // A piece of a screen: before looking for its picture, and after
+    {0xbd1eac, 0xb9404c0a, false, "cut_of_piece(ctx.x[9], ctx.x[10]);"},
+    {0xbd20d4, 0x320003e8, false, "piece_has_cut(ctx.x[0]);"},
+    // The next character of a text
+    {0xbd5d00, 0xd103c3a1, false, "place_of_character(ctx.x[1], ctx.x[0], mem_read<u64>(ctx.x[31] + 0x148ULL), ctx.x[15]);"},
     // The cone that tells what is in sight, also that of the shadows of the sun
     {0xdb61f8, 0x1e2c1001, false, "ctx.v[0].set_scalar_zero<float>(seen_angle(ctx.v[0].f32_at(0)));"},
     {0xdb6218, 0xbd406261, false, "ctx.v[1].set_scalar_zero<float>(picture_shape(ctx.v[1].f32_at(0)));"},

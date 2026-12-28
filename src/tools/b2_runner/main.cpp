@@ -115,6 +115,7 @@ static void apply_settings(const b2::platform::Settings& s) {
     gfx.anisotropy = s.anisotropy;
     gfx.sharper_textures = s.sharper_textures;
     gfx.hud_quality = s.hud_quality;
+    gfx.button_icons = s.button_icons;
     gfx.gpu_texture_decoding = s.gpu_texture_decoding;
     gfx.monitor = s.monitor;
     gfx.vsync = s.vsync;

@@ -90,6 +90,7 @@ target_include_directories(b2_analysis PUBLIC src)
 target_link_libraries(b2_analysis PUBLIC b2_loader b2_aarch64 b2_common b2_warnings)
 
 add_library(b2_runtime STATIC
+    src/runtime/button_signs.cpp
     src/runtime/memory.cpp
     src/runtime/dispatch.cpp
     src/runtime/game_options.cpp
@@ -115,6 +116,8 @@ add_library(b2_gfx STATIC
     src/gfx/vk_context.cpp
     src/gfx/tegra_swizzle.cpp
     src/gfx/astc_decoder.cpp
+    src/gfx/button_icons.cpp
+    src/gfx/button_pictures.cpp
     src/gfx/maxwell_shader.cpp
     src/gfx/nvn_vulkan.cpp
     src/gfx/picture_motion.cpp

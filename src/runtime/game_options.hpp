@@ -14,6 +14,7 @@ struct GameOptions {
     float object_distance = 1.0f, shadow_distance = 1.0f;  // Times the original
     float shadow_resolution = 1.0f;  // Times the original. The graphics set it too.
     bool steady_shadows = false;  // They do not depend on the area where the camera is
+    bool other_buttons = false;  // Than those of the Switch, in the texts and the menus. The graphics set it when they can draw them.
 };
 extern GameOptions g_game_options;
 

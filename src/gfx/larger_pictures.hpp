@@ -26,6 +26,14 @@ public:
         u64 next = 0;      // The one that is about to be written down
     };
 
+    // What goes over a picture once it is larger, all of it `times` larger than in the original
+    struct Overlay {
+        VkBuffer drawings = VK_NULL_HANDLE;  // In the format of the pictures, VK_FORMAT_R8G8B8A8_UNORM
+        std::vector<VkBufferImageCopy> places;  // Where each one goes
+        std::vector<VkImageCopy> copies;        // From one place of the picture to another one
+        u32 times = 0;
+    };
+
     // `times` is how much larger, from 2 on. `show` puts a picture in the list that the shaders read, at a place of its own.
     using Show = std::function<void(u32 place, VkImage image, VkImageView view)>;
     bool start(VkContext& vk, ImageMemory& memory, u32 times, VkDeviceSize most_memory, u32 places, Show show);
@@ -34,10 +42,14 @@ public:
     // The place of the larger version of a picture, or kNone while there is none. To ask for it is what gets it made. It is of the
     // view that asks first: another one of the same picture, with its colors in another order, gets none.
     static constexpr u32 kNone = ~0u;
-    u32 find(u64 id, const Source& source, u64 submission);
+    u32 find(u64 id, const Source& source, u64 submission) { return find_version(id, 0, source, nullptr, submission); }
+    // A version of the picture with something over it, from 1 to kVersions - 1. `overlay` has to last as long as the picture. These
+    // are few and never give their memory to another one.
+    static constexpr u32 kVersions = 8;
+    u32 find(u64 id, u32 version, const Source& source, const Overlay& overlay, u64 submission) { return find_version(id, version, source, &overlay, submission); }
     // The game wrote the pixels again, which the graphics card gets with this submission. Does nothing if they are the same.
     void changed(u64 id, std::span<const u8> pixels, u64 submission);
-    // The picture is gone. The graphics card must be idle.
+    // The picture is gone, with all its versions. The graphics card must be idle.
     void forget(u64 id);
     // Makes a part of what was asked for. Called before each submission, which can already use what this gives.
     void work(const Progress& progress);
@@ -56,6 +68,7 @@ private:
     };
     struct Picture {
         Source source;
+        const Overlay* overlay = nullptr;
         u64 pixels = 0;          // A number for all of them
         u64 wait_for = 0;        // The submission that brings them, or a later one
         u32 changes = 0;
@@ -79,9 +92,12 @@ private:
     };
 
     bool create(u32 times);
+    static u64 version_id(u64 id, u32 version) { return id ^ (u64{version} << 56); }  // They are addresses of the game, which are smaller
+    u32 find_version(u64 id, u32 version, const Source& source, const Overlay* overlay, u64 submission);
     bool make_image(VkFormat format, u32 width, u32 height, u32 levels, VkImageUsageFlags usage, VkImage& image, ImageMemory::Allocation& memory);
     bool begin_picture(Picture& picture, u64 submission);
     void make_part(VkCommandBuffer cmd, const Batch& batch, const Picture& picture, u32 part);
+    static void lay_over(VkCommandBuffer cmd, const Picture& picture);
     void make_levels(VkCommandBuffer cmd, const Picture& picture);
     bool make_room(VkDeviceSize size, u64 submission);
     void drop(Picture& picture, u64 submission);

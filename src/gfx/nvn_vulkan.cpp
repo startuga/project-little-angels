@@ -2,6 +2,7 @@
 
 #include "gfx/gpu_caps.hpp"
 #include "gfx/image_memory.hpp"
+#include "gfx/button_pictures.hpp"
 #include "gfx/larger_pictures.hpp"
 #include "gfx/maxwell_shader.hpp"
 #include "gfx/nvn_types.hpp"
@@ -620,6 +621,7 @@ struct NvnVulkanEngine {
     PictureScale screen_scale, shadow_scale;
     std::vector<std::unique_ptr<VkImageBacking>> half_pictures;  // See shown_picture
     LargerPictures larger_pictures;
+    ButtonPictures button_pictures;
     TextureDecoder texture_decoder;  // Only started when the graphics card is chosen for it
     bool initialized = false;
     bool window_origin_upper_left = false;  // NVN default 0 = LOWER_LEFT
@@ -785,6 +787,29 @@ struct NvnVulkanEngine {
         }
     }
 
+    // The picture with the buttons is always drawn larger than the one of the game, also when the rest of the interface is not
+    u32 buttons_sampler = 0;
+    platform::ButtonSet buttons_now = platform::ButtonSet::Switch;  // In this submission
+    u64 shown_handle(u64 handle, bool of_interface, bool solid) {
+        const u32 id = handle_tex_slot(handle);
+        if (button_pictures.started() && bound_tex_slots[id] && bound_tex_binding[id] == 0) {
+            const u32 place = button_pictures.place(bound_tex_slots[id]->tex_va, buttons_now);
+            if (place != LargerPictures::kNone) return u64{buttons_sampler} << 20 | (kFirstLargerPicture + place);
+        }
+        return of_interface ? interface_handle(handle) : sharp_handle(handle, solid);
+    }
+
+    // Before the draws of a submission
+    void prepare_buttons() {
+        if (!button_pictures.started()) return;
+        buttons_now = platform::input_button_set(nvn_config().button_icons);
+        const rt::ButtonPicture picture = rt::button_picture();
+        const auto t = textures.find(picture.texture);
+        if (t == textures.end() || !can_be_larger(t->second) || t->second.width != rt::kButtonPictureSize || t->second.height != rt::kButtonPictureSize) return;
+        if (button_pictures.is_new(picture)) wait_idle();
+        button_pictures.prepare(picture, {t->second.sample_view, rt::kButtonPictureSize, rt::kButtonPictureSize}, last_submit.serial + 1);
+    }
+
     // The game shows some pieces of its interface without smoothing between pixels, which is not seen at the size it was made for.
     u64 interface_handle(u64 handle) {
         const u32 sampler = smooth_slots[handle_smp_slot(handle)], id = handle_tex_slot(handle);
@@ -798,35 +823,56 @@ struct NvnVulkanEngine {
         return changed;
     }
 
+    bool start_larger_pictures(u32 times, VkDeviceSize most) {
+        const auto show = [this](u32 place, VkImage, VkImageView view) {
+            const VkDescriptorImageInfo ii{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            auto w = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+            w.dstSet = bindless_set;
+            w.dstBinding = 0;
+            w.dstArrayElement = kFirstLargerPicture + place;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            w.pImageInfo = &ii;
+            vkUpdateDescriptorSets(vk.device(), 1, &w, 0, nullptr);
+        };
+        return larger_pictures.start(vk, image_memory, times, most, kMaxBindlessTextures - kFirstLargerPicture, show);
+    }
+
     void start_hud_quality() {
-        using platform::HudQuality;
+        using platform::ButtonIcons, platform::ButtonSet, platform::HudQuality;
         hud_quality = nvn_config().hud_quality;
-        if (hud_quality == HudQuality::Original) return;
         const char* why = "";
         if (hud_quality == HudQuality::Enhanced && screen_scale.factor() <= 1.0f) {
             hud_quality = HudQuality::Smooth;
             why = ", because its pictures already have the size of the internal resolution";
         }
-        if (hud_quality == HudQuality::Enhanced) {
+        const ButtonIcons icons = nvn_config().button_icons;
+        if (hud_quality == HudQuality::Enhanced || icons != ButtonIcons::Original) {
             const u32 times = std::clamp(static_cast<u32>(std::ceil(screen_scale.factor())), 2u, 4u);
             const VkDeviceSize most = std::clamp<VkDeviceSize>(vk.card_memory() / 16, 256u << 20, 2048u << 20);
-            const auto show = [this](u32 place, VkImage, VkImageView view) {
-                const VkDescriptorImageInfo ii{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                auto w = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-                w.dstSet = bindless_set;
-                w.dstBinding = 0;
-                w.dstArrayElement = kFirstLargerPicture + place;
-                w.descriptorCount = 1;
-                w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-                w.pImageInfo = &ii;
-                vkUpdateDescriptorSets(vk.device(), 1, &w, 0, nullptr);
-            };
-            if (!larger_pictures.start(vk, image_memory, times, most, kMaxBindlessTextures - kFirstLargerPicture, show)) {
+            const bool started = start_larger_pictures(times, most);
+            if (!started && hud_quality == HudQuality::Enhanced) {
                 hud_quality = HudQuality::Smooth;
                 why = ", because this graphics card cannot make its pictures larger";
             }
+            if (icons != ButtonIcons::Original) {
+                std::vector<ButtonSet> sets;
+                if (icons == ButtonIcons::Auto) sets.push_back(ButtonSet::Switch);
+                if (icons == ButtonIcons::Auto || icons == ButtonIcons::Keyboard) sets.insert(sets.end(), {ButtonSet::Keyboard, ButtonSet::KeyboardInMenu});
+                if (icons == ButtonIcons::Auto || icons == ButtonIcons::PlayStation) sets.push_back(ButtonSet::PlayStation);
+                if (icons == ButtonIcons::Auto || icons == ButtonIcons::Xbox) sets.push_back(ButtonSet::Xbox);
+                auto sci = vk_init<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
+                sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                buttons_sampler = started ? smooth_sampler(sci) : 0;
+                if (buttons_sampler != 0) {
+                    button_pictures.start(vk, larger_pictures, times, std::move(sets));
+                    rt::g_game_options.other_buttons = true;
+                }
+                constexpr const char* kNames[] = {"original", "auto", "keyboard", "PlayStation", "Xbox"};
+                std::fprintf(stderr, "[b2_gfx] Button icons: %s\n", buttons_sampler != 0 ? kNames[static_cast<u32>(icons)] : "original, because this graphics card cannot make others");
+            }
         }
-        std::fprintf(stderr, "[b2_gfx] HUD quality: %s%s\n", hud_quality == HudQuality::Smooth ? "smooth" : "enhanced", why);
+        if (hud_quality != HudQuality::Original) std::fprintf(stderr, "[b2_gfx] HUD quality: %s%s\n", hud_quality == HudQuality::Smooth ? "smooth" : "enhanced", why);
     }
 
     void write_sampler_slot(u32 slot, VkSampler sampler) {
@@ -1321,6 +1367,7 @@ struct NvnVulkanEngine {
         presenter.reset();
         vk.wait_idle();
         larger_pictures.stop();
+        button_pictures.stop();
         texture_decoder.stop();
 
         for (auto& [_, p] : pipeline_cache) vkDestroyPipeline(dev, p, nullptr);
@@ -1627,6 +1674,8 @@ struct NvnVulkanEngine {
     void destroy_texture_vk(NvnTexture& t) {
         VkDevice dev = vk.device();
         larger_pictures.forget(t.tex_va);
+        button_pictures.forget(t.tex_va);
+        rt::forget_button_picture(t.tex_va);
         for (u32 i = 0; i < kMaxBindlessTextures; ++i) {
             if (bound_tex_slots[i] == &t) {
                 const u32 old_b = bound_tex_binding[i];
@@ -2434,6 +2483,7 @@ struct NvnVulkanEngine {
         ++prof_submits;
         VkDevice dev = vk.device();
         if (handed_over.draws != VK_NULL_HANDLE) close_pictures();  // Two submissions for one picture
+        prepare_buttons();
         ++picture_serial;
         layouts_before.clear();
         std::shared_ptr<PictureValues> values = presenter ? presenter->spare_values() : nullptr;
@@ -3025,7 +3075,7 @@ struct NvnVulkanEngine {
                             std::array<u64, 32> handles = sb.tex_handles;
                             const u32 of_interface = draws_interface && set_idx == 1 ? sb.prog_stage->compiled.tex_slots : 0;
                             const bool solid = draws_solid && set_idx == 1;
-                            for (u32 i = 0; i < handles.size(); ++i) handles[i] = of_interface >> i & 1 ? interface_handle(handles[i]) : sharp_handle(handles[i], solid);
+                            for (u32 i = 0; i < handles.size(); ++i) handles[i] = shown_handle(handles[i], (of_interface >> i & 1) != 0, solid);
                             std::memcpy(ring_mapped + ring_off + 0x20u, handles.data(), sizeof handles);
                             sb.cached_c2_off = ring_off;
                             sb.tex_dirty = false;

@@ -12,7 +12,9 @@
 #include <map>
 #include <random>
 #include <sstream>
+#include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -370,6 +372,12 @@ void test_game_patches() {
         expect(lift_one(0xf9400008u, pc).find("turn_with_mouse(ctx.x[19], u32(ctx.x[1]) != 0, u32(ctx.x[2]) != 0)") != std::string::npos, "The mouse turns the camera");
     }
     expect(lift_one(0xf00059e8u, 0x9238e4).find("follow_mouse(ctx.x[19])") != std::string::npos, "And the camera follows it at once");
+    for (const auto& [pc, insn, text] : {std::tuple(0xb9f828u, 0xaa0003f3u, "layout_starts()"), {0xba046cu, 0x9104c3ffu, "layout_ends()"},
+                                         {0xbd151cu, 0xf9001660u, "sign_of_text(ctx.x[19], ctx.x[24], u32(ctx.x[20]))"}, {0xbd1eacu, 0xb9404c0au, "cut_of_piece(ctx.x[9], ctx.x[10])"},
+                                         {0xbd20d4u, 0x320003e8u, "piece_has_cut(ctx.x[0])"}, {0xbd5d00u, 0xd103c3a1u, "place_of_character(ctx.x[1], ctx.x[0], "}}) {
+        const std::string lifted = lift_one(insn, pc);
+        expect(lifted.find(text) != std::string::npos && lifted.find(text) > lifted.find("ctx.x["), "The buttons of the texts and of the screens");
+    }
     expect(lift_one(0x11000900u, 0x7b47d0).find("scene_") == std::string::npos, "Another instruction there stays as it is");
     expect(lift_one(0x11000500u, 0x7b47d4).find("scene_") == std::string::npos, "The same instruction elsewhere stays as it is");
 }
@@ -427,6 +435,121 @@ void test_scenes_at_60() {
     moved({1.0f});
     g_game_options = {};
     g_image_base = old_base;
+    mem_release_arena();
+}
+
+// What the game has in its memory for its buttons: the list of cuts, texts and pieces of screens
+void test_button_signs() {
+    expect(mem_reserve_arena(0x2000000) && mem_commit_range(0x1000000, 0x10000), "Memory for the signs");
+    constexpr u64 kList = 0x1000000, kPicture = 0x1004000, kHolder = 0x1004100, kTexture = 0x1234560, kText = 0x1004200, kLine = 0x1004300, kWords = 0x1004400,
+                  kCharacter = 0x1004800, kPiece = 0x1004900, kEntries = 0x20;
+    const auto number = [](std::string name) {  // As the game does it
+        u32 crc = ~0u;
+        for (const char c : name) {
+            crc ^= static_cast<u8>(c);
+            for (int i = 0; i < 8; ++i) crc = crc >> 1 ^ (crc & 1 ? 0xEDB88320 : 0);
+        }
+        return ~crc & 0x7fffffff;
+    };
+    u32 count = 0;
+    const auto add = [&](const std::string& name, float x, float y, float w, float h) {
+        const u64 entry = kList + kEntries + 0x60 * count++;
+        mem_write<u32>(entry + 0x40, number(name));
+        mem_write<u32>(entry + 0x44, number("core_sys_btn"));
+        const float place[] = {x, y, w, h};
+        for (int i = 0; i < 4; ++i) mem_write<float>(entry + 0x48 + 4 * i, place[i]);
+        mem_write<u32>(kList + 4, count);
+    };
+    mem_write<u32>(kList + 8, kEntries);
+    // The game has 022 in another picture, and 025 and 026 are not buttons
+    for (const char* n : {"001", "002", "003", "004", "005", "006", "007", "008", "009", "010", "011", "012", "013", "014", "015", "016", "017", "018", "019", "020",
+                          "021", "023", "024", "027", "028"}) {
+        add(std::string("btn_") + n, static_cast<float>(count % 6 * 40), static_cast<float>(count / 6 * 40), count < 4 ? 32.0f : 37.0f, count < 4 ? 32.0f : 37.0f);
+    }
+    const auto places = places_of_signs(kList);
+    expect(places.has_value(), "All the signs are in the list, and there is room for the new ones");
+    if (!places) return;
+    bool apart = true;
+    for (u32 i = 0; i < kButtonSigns; ++i) {
+        const SignPlace& a = (*places)[i];
+        apart &= a.w != 0 && a.x + a.w <= kButtonPictureSize && a.y + a.h <= kButtonPictureSize;
+        for (u32 j = 0; j < i; ++j) {
+            const SignPlace& b = (*places)[j];
+            apart &= a.x >= b.x + b.w || b.x >= a.x + a.w || a.y >= b.y + b.h || b.y >= a.y + a.h;
+        }
+    }
+    expect(apart, "Each one has a place of its own");
+    const auto place = [&](ButtonSign s) { return (*places)[static_cast<u32>(s)]; };
+    expect(place(ButtonSign::A) == SignPlace{40, 0, 32, 32} && place(ButtonSign::FightA).w == 32, "The new ones are as large as the ones they come from");
+    add("icon_large", 0, 168, 256, 88);
+    expect(!places_of_signs(kList), "Nothing changes when the new ones do not fit");
+    mem_write<u32>(kList + 4, 24);
+    expect(!places_of_signs(kList), "Nor when the game does not have one of the signs");
+    mem_write<u32>(kList + 4, 25);
+
+    mem_write<u32>(kPicture + 0x64, number("core_sys_btn"));
+    mem_write<u64>(kPicture + 0x18, kHolder);
+    mem_write<u64>(kHolder + 8, kTexture);
+    // A line of a text: letters, and signs as 0x8003
+    const auto sign_at = [&](std::vector<u16> line, u32 letter, u32 code) {
+        for (std::size_t i = 0; i < line.size(); ++i) mem_write<u16>(kWords + 4 * i, line[i]);
+        mem_write<u64>(kText + 8, kWords);
+        mem_write<u32>(kLine - 0x14, 0);
+        mem_write<u64>(kCharacter + 0x28, kPicture);
+        for (int i = 0; i < 4; ++i) mem_write<float>(kCharacter + 0xc + 4 * i, -1);
+        place_of_character(kCharacter, kText, kLine, kWords + 4 * letter);
+        sign_of_text(kCharacter, kList, code);
+        const float x = mem_read<float>(kCharacter + 0xc), y = mem_read<float>(kCharacter + 0x10);
+        return std::pair(x, y);
+    };
+    const auto in_picture = [&](ButtonSign s) { return std::pair(static_cast<float>(place(s).x) / 256, static_cast<float>(place(s).y) / 256); };
+    constexpr std::pair kSame{-1.0f, -1.0f};
+    set_new_signs_drawn(true);
+    expect(sign_at({0x8003, 'O', 'K', 0x8000}, 0, 0) == kSame && button_picture().texture == 0, "Without the option the texts stay");
+    g_game_options.other_buttons = true;
+    expect(sign_at({0x8003, 'O', 'K', 0x8000}, 0, 0) == kSame, "What a button does in a menu");
+    expect(button_picture().texture == kTexture && button_picture().places == *places, "The graphics get to know the picture");
+    expect(sign_at({'A', 0x8003, 0x8000}, 1, 3) == in_picture(ButtonSign::FightA), "A button in a sentence is one of the fight");
+    expect(sign_at({0x8003, '+', 0x8003, 0x8000}, 0, 5) == in_picture(ButtonSign::FightX), "And so are two in a line");
+    expect(sign_at({'A', 0x8003, 0x8000}, 1, 4) == kSame && sign_at({'A', 0x8003, 0x8000}, 1, 0x72) == kSame, "The others are the same in a menu");
+    set_new_signs_drawn(false);
+    expect(sign_at({'A', 0x8003, 0x8000}, 1, 3) == kSame, "Not before the graphics have them");
+    set_new_signs_drawn(true);
+
+    // The game looks for the cut of a piece, and has found it
+    const auto piece = [&](const char* picture, const char* name) {
+        u64 number_of_picture = number(picture), cut = number(name);
+        mem_write<u32>(kPiece + 0x4c, static_cast<u32>(cut));
+        mem_write<u8>(kPiece + 0x2c, 1);
+        cut_of_piece(number_of_picture, cut);
+        mem_write<u64>(kPiece + 0x58, kList);
+        mem_write<u64>(kPiece + 0x70, number_of_picture == number("core_sys_btn") ? kPicture : 0);
+        for (int i = 0; i < 4; ++i) mem_write<float>(kPiece + 0x78 + 4 * i, -1);
+        piece_has_cut(kPiece);
+        return std::pair(mem_read<float>(kPiece + 0x78) / 256, mem_read<float>(kPiece + 0x7c) / 256);
+    };
+    constexpr std::pair kSamePiece{-1.0f / 256, -1.0f / 256};
+    layout_starts();
+    expect(piece("core_sys_btn", "btn_002") == kSamePiece, "A button on a screen stays where it is");
+    expect(piece("hud1_main", "hud1_actbutton_zr") == in_picture(ButtonSign::ZR) && mem_read<u8>(kPiece + 0x2c) == 0 && mem_read<float>(kPiece + 8) == 50,
+           "A large one of a fight comes from the same picture, with its size");
+    expect(piece("tutorial_btn", "btn_029") == in_picture(ButtonSign::LeftStickUp) && mem_read<float>(kPiece + 8) == 38, "And the tilted stick");
+    expect(piece("sub_main", "sub_parts_02_r") == in_picture(ButtonSign::R) && mem_read<float>(kPiece + 8) == 50, "And what turns the pages of the book");
+    expect(piece("hud1_main", "hud1_life") == kSamePiece && mem_read<u8>(kPiece + 0x2c) == 1, "The rest of the interface does not change");
+    layout_starts();
+    piece("option_main", "pad_01");
+    layout_ends();
+    layout_starts();
+    expect(piece("core_sys_btn", "btn_002") == in_picture(ButtonSign::FightA) && piece("core_sys_btn", "btn_003") == kSamePiece, "The screen of the controls explains the fight");
+    layout_ends();
+    layout_ends();
+    layout_starts();
+    expect(piece("core_sys_btn", "btn_002") == kSamePiece, "The next screen does not");
+    layout_ends();
+    forget_button_picture(kTexture);
+    expect(button_picture().texture == 0, "The game gave up the picture");
+    set_new_signs_drawn(false);
+    g_game_options = {};
     mem_release_arena();
 }
 
@@ -837,6 +960,7 @@ int main() {
     test_lifter_smoke();
     test_game_patches();
     test_mouse_turns_camera();
+    test_button_signs();
     test_distances();
     test_field_of_view();
     test_effects_in_picture();

@@ -372,6 +372,41 @@ void test_several_gamepads() {
         CHECK((picture().buttons & npad_btn::A) == 0);
         SDL_SetJoystickVirtualButton(pads[1], SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, true);
         CHECK((picture().buttons & npad_btn::L) != 0);
+
+        // The game shows the buttons of what was touched last
+        CHECK(input_button_set(ButtonIcons::Auto) == ButtonSet::Xbox && input_button_set(ButtonIcons::Original) == ButtonSet::Switch);
+        CHECK(input_button_set(ButtonIcons::PlayStation) == ButtonSet::PlayStation && input_button_set(ButtonIcons::Keyboard) == ButtonSet::Keyboard);
+        const auto send = [&](SDL_Event ev) {
+            input_handle_sdl_event(ev, window);
+            picture();
+            return input_button_set(ButtonIcons::Auto);
+        };
+        CHECK(send(key_event(SDL_EVENT_KEY_DOWN, SDL_SCANCODE_W)) == ButtonSet::Keyboard);
+        send(key_event(SDL_EVENT_KEY_UP, SDL_SCANCODE_W));
+        SDL_SetJoystickVirtualAxis(pads[1], SDL_GAMEPAD_AXIS_LEFTX, 9000);
+        picture();
+        CHECK(input_button_set(ButtonIcons::Auto) == ButtonSet::Keyboard);
+        SDL_SetJoystickVirtualAxis(pads[1], SDL_GAMEPAD_AXIS_LEFTX, 32767);
+        picture();
+        CHECK(input_button_set(ButtonIcons::Auto) == ButtonSet::Xbox);
+        send(click_event(SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_LEFT));  // The mouse is locked from now on
+        send(click_event(SDL_EVENT_MOUSE_BUTTON_UP, SDL_BUTTON_LEFT));
+        CHECK(send(motion_event(3)) == ButtonSet::Xbox);  // The table shook
+        CHECK(send(motion_event(30)) == ButtonSet::Keyboard);
+        input_set_menu(true);
+        picture();
+        CHECK(input_button_set(ButtonIcons::Auto) == ButtonSet::KeyboardInMenu && input_button_set(ButtonIcons::Xbox) == ButtonSet::Xbox);
+        input_set_menu(false);
+        picture();
+        CHECK(input_button_set(ButtonIcons::Keyboard) == ButtonSet::KeyboardInMenu);  // The menu is still fading
+        for (int i = 0; i < 40; ++i) picture();
+        CHECK(input_button_set(ButtonIcons::Keyboard) == ButtonSet::Keyboard);
+        SDL_SetJoystickVirtualButton(pads[1], SDL_GAMEPAD_BUTTON_EAST, true);
+        picture();
+        CHECK(input_button_set(ButtonIcons::Auto) == ButtonSet::Xbox);
+        SDL_DetachVirtualJoystick(ids[1]);
+        picture();
+        CHECK(input_button_set(ButtonIcons::Auto) == ButtonSet::Keyboard);
     }
     input_shutdown();
     SDL_DestroyWindow(window);
@@ -418,7 +453,7 @@ void test_settings_text() {
     Settings s = parse_settings("\xEF\xBB\xBF[game]\r\nmain = C:\\Jogos\\Ação; #1 = (En,Ja)\\main\r\nlanguage=ZH-hant\r\n"
                                 "[Video]\n  Mode =  Fullscreen \nresolution = 2560 x 1440\n"
                                 "internal_resolution = 3840x2160\nshadow_resolution = 4X\nanisotropic_filtering = 16x\ncutscene_fps = 60\nfield_of_view = 65\naspect_ratio = Screen\n"
-                                "shadow_distance = 3x\nshadow_patches = Fixed\nshadow_culling = Off\nobject_distance = Max\ntexture_quality = Enhanced\nhud_quality = Enhanced\nframe_rate = Unlimited\n"
+                                "shadow_distance = 3x\nshadow_patches = Fixed\nshadow_culling = Off\nobject_distance = Max\ntexture_quality = Enhanced\nhud_quality = Enhanced\nbutton_icons = PlayStation\nframe_rate = Unlimited\n"
                                 "monitor = 2\nvsync = no\ntexture_decoding = GPU\n[audio]\n; volume = 5\nvolume = 35\nmute = on\noutput = Stereo\n"
                                 "[mouse]\nspeed = 2.5\ninvert_y = TRUE\n[launcher]\nambience = off\nmenu_sounds = off\nborders = off\n"
                                 "[log]\nfile = off\nperformance = off\ngame_calls = off", problems);
@@ -429,6 +464,7 @@ void test_settings_text() {
     CHECK(s.resolution_width == 2560 && s.resolution_height == 1440);
     CHECK(s.internal_height == 2160 && s.shadow_scale == 4 && s.anisotropy == 16 && s.cutscenes_60fps && s.field_of_view == 65);
     CHECK(s.shadow_distance == 3 && s.clean_shadows && s.steady_shadows && s.object_distance == 1000 && s.sharper_textures && s.hud_quality == HudQuality::Enhanced && s.frame_rate == 0);
+    CHECK(s.button_icons == ButtonIcons::PlayStation);
     CHECK(kAspectRatios[s.aspect_ratio].name == "screen" && kAspectRatios[s.aspect_ratio].width == 0);
     CHECK(s.volume == 35 && s.mute && s.mouse_speed == 2.5f && s.invert_mouse_y);
     CHECK(kSoundOutputs[s.sound_output].channels == 2 && kSoundOutputs[Settings{}.sound_output].channels == 6);
@@ -493,6 +529,15 @@ void test_settings_text() {
     CHECK(parse_settings("[video]\nhud_quality = smooth", problems).hud_quality == HudQuality::Smooth);
     CHECK(problems.empty());
     for (const char* quality : {"on", "2x", ""}) CHECK(parse_settings(std::string("[video]\nhud_quality = ") + quality, problems) == Settings{});
+    CHECK(problems.size() == 3);
+
+    problems.clear();
+    CHECK(parse_settings("[video]\nbutton_icons = Original", problems) == Settings{});
+    CHECK(parse_settings("[video]\nbutton_icons = auto", problems).button_icons == ButtonIcons::Auto);
+    CHECK(parse_settings("[video]\nbutton_icons = keyboard", problems).button_icons == ButtonIcons::Keyboard);
+    CHECK(parse_settings("[video]\nbutton_icons = xbox", problems).button_icons == ButtonIcons::Xbox);
+    CHECK(problems.empty());
+    for (const char* icons : {"on", "switch", ""}) CHECK(parse_settings(std::string("[video]\nbutton_icons = ") + icons, problems) == Settings{});
     CHECK(problems.size() == 3);
 
     problems.clear();
@@ -640,7 +685,7 @@ void test_options() {
     const std::vector<ScreenSize> modes = {{640, 480}, {1920, 1080}, {1280, 1024}, {1920, 1080}, {3840, 2160}, {1366, 768}};
     const auto list = [&](const Settings& s) { return list_options(s, 2, {2560, 1440}, modes); };
     const std::vector<Option> options = list(Settings{});
-    CHECK(options.size() == 30);
+    CHECK(options.size() == 31);
     for (std::size_t i = 0; i < options.size(); ++i) {
         CHECK(options[i].choices.size() >= 2);
         for (std::size_t c = 0; c < options[i].choices.size(); ++c) {
@@ -653,7 +698,7 @@ void test_options() {
             CHECK(after.choices.size() == options[i].choices.size());
         }
     }
-    for (const int i : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}) CHECK(options[i].current == 0 && options[i].choices[0].value == "original");  // What the game has on the console
+    for (const int i : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}) CHECK(options[i].current == 0 && options[i].choices[0].value == "original");  // What the game has on the console
     CHECK(options[2].choices.size() == 4 && options[2].choices[1].value == "21:9" && options[2].choices.back().value == "screen");
     CHECK(options[3].choices.size() == 8 && options[3].choices.back().value == "7680x4320");
     CHECK(options[4].choices[0].label == "Original (1024)" && options[4].choices.back().label == "8x (8192)");
@@ -664,11 +709,12 @@ void test_options() {
     CHECK(options[9].choices.size() == 5 && options[9].choices.back().value == "16x");
     CHECK(options[10].key == "texture_quality" && options[10].choices.size() == 2 && options[10].choices.back().value == "enhanced");
     CHECK(options[11].key == "hud_quality" && options[11].choices.size() == 3 && options[11].choices.back().value == "enhanced");
-    CHECK(options[12].choices.size() == 8 && options[12].choices[2].value == "120" && options[12].choices.back().value == "unlimited");
-    CHECK(options[13].choices.size() == 2 && options[13].choices.back().value == "60");
-    CHECK(options[14].choices.size() == 5 && options[14].choices[0].label == "Original (50°)" && options[14].choices.back().value == "70");
-    CHECK(options[17].key == "texture_decoding" && options[17].choices.size() == 2 && options[17].choices[options[17].current].value == "cpu");
-    CHECK(options[21].key == "output" && options[21].current == 0 && options[21].choices.size() == 7 && options[21].choices[0].label == "Original (5.1)");
+    CHECK(options[12].key == "button_icons" && options[12].choices.size() == 5 && options[12].choices[1].value == "auto" && options[12].choices.back().value == "xbox");
+    CHECK(options[13].choices.size() == 8 && options[13].choices[2].value == "120" && options[13].choices.back().value == "unlimited");
+    CHECK(options[14].choices.size() == 2 && options[14].choices.back().value == "60");
+    CHECK(options[15].choices.size() == 5 && options[15].choices[0].label == "Original (50°)" && options[15].choices.back().value == "70");
+    CHECK(options[18].key == "texture_decoding" && options[18].choices.size() == 2 && options[18].choices[options[18].current].value == "cpu");
+    CHECK(options[22].key == "output" && options[22].current == 0 && options[22].choices.size() == 7 && options[22].choices[0].label == "Original (5.1)");
 
     // Values written by hand stay selected
     Settings odd;
@@ -679,18 +725,18 @@ void test_options() {
     odd.mouse_speed = 1.1f;
     const std::vector<Option> custom = list(odd);
     CHECK(custom[1].choices[custom[1].current].value == "1500x850");
-    CHECK(custom[15].choices[custom[15].current].value == "3");
-    CHECK(custom[19].choices[custom[19].current].value == "37");
-    CHECK(custom[22].choices[custom[22].current].value == "1.1");
-    CHECK(custom[19].choices[custom[19].current - 1].value == "35");
+    CHECK(custom[16].choices[custom[16].current].value == "3");
+    CHECK(custom[20].choices[custom[20].current].value == "37");
+    CHECK(custom[23].choices[custom[23].current].value == "1.1");
+    CHECK(custom[20].choices[custom[20].current - 1].value == "35");
 
     // Without a log there is nothing to choose for its parts, but what was chosen is not forgotten
     Settings no_log;
     no_log.log = no_log.log_performance = false;
     const std::vector<Option> parts = list(no_log);
-    CHECK(parts[27].key == "file" && parts[27].choices.size() == 2 && parts[27].choices[parts[27].current].value == "off");
-    CHECK(parts[28].choices.size() == 1 && parts[28].choices[0].value == "off" && parts[28].choices[0].label == "Off");
-    CHECK(parts[29].choices.size() == 1 && parts[29].choices[0].value == "on" && parts[29].choices[0].label == "Off");
+    CHECK(parts[28].key == "file" && parts[28].choices.size() == 2 && parts[28].choices[parts[28].current].value == "off");
+    CHECK(parts[29].choices.size() == 1 && parts[29].choices[0].value == "off" && parts[29].choices[0].label == "Off");
+    CHECK(parts[30].choices.size() == 1 && parts[30].choices[0].value == "on" && parts[30].choices[0].label == "Off");
 }
 
 // One resolution: of the window, or of the monitor in fullscreen mode

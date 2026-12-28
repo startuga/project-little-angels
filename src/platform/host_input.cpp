@@ -53,9 +53,11 @@ struct HostInputState {
     int waiting = 0;  // Pictures the game has not read
     bool mouse_captured = false;
     bool menu = false;
+    int since_menu = 1000;  // Pictures since the last one with a menu
 
     std::vector<SDL_Gamepad*> gamepads;  // All that are connected
     SDL_Gamepad* gamepad = nullptr;      // The one in use, which is the last one touched
+    bool gamepad_last = false;           // It was touched after the keyboard and the mouse
 
     std::vector<AutoInputEntry> script_entries;
     std::string parsed_script;
@@ -145,6 +147,11 @@ void set_mouse_capture_unlocked(SDL_Window* window, bool capture) {
     set_window_title(window, capture);
 }
 
+void use_gamepad_unlocked(SDL_Gamepad* gp) {
+    g_in.gamepad = gp;
+    g_in.gamepad_last = true;
+}
+
 constexpr struct { SDL_GamepadButton button; u64 npad; } kPadButtons[] = {
     // By their place, which is what matters in a fight: the right one is A of the Switch, B of an Xbox and Circle of a PlayStation
     {SDL_GAMEPAD_BUTTON_EAST, npad_btn::A},
@@ -171,7 +178,7 @@ void open_gamepads_unlocked() {
         SDL_Gamepad* gp = SDL_OpenGamepad(ids[i]);
         if (!gp) continue;
         g_in.gamepads.push_back(gp);
-        if (!g_in.gamepad) g_in.gamepad = gp;
+        if (!g_in.gamepad) use_gamepad_unlocked(gp);
         const char* name = SDL_GetGamepadName(gp);
         std::fprintf(stderr, "[b2_input] Connected SDL3 Gamepad: \"%s\"\n", name ? name : "Unknown");
         std::fflush(stderr);
@@ -357,6 +364,8 @@ void input_init(SDL_Window* window) {
     release_all_unlocked();
     g_in.taken = true;
     g_in.menu = false;
+    g_in.gamepad_last = false;
+    g_in.since_menu = 1000;
     g_in.mouse_captured = false;
     g_in.parsed_script = input_config().auto_input_script;
     g_in.script_entries = parse_auto_script(g_in.parsed_script);
@@ -434,7 +443,7 @@ void input_handle_sdl_event(const SDL_Event& ev, SDL_Window* window) {
             break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
             if (SDL_Gamepad* gp = SDL_GetGamepadFromID(ev.gbutton.which)) {
-                g_in.gamepad = gp;
+                use_gamepad_unlocked(gp);
                 for (const auto& b : kPadButtons) {
                     if (b.button == ev.gbutton.button) g_in.recent.pad_buttons |= b.npad;
                 }
@@ -442,7 +451,7 @@ void input_handle_sdl_event(const SDL_Event& ev, SDL_Window* window) {
             break;
         case SDL_EVENT_GAMEPAD_AXIS_MOTION:
             if (std::abs(int{ev.gaxis.value}) >= kDigitalThresh) {
-                if (SDL_Gamepad* gp = SDL_GetGamepadFromID(ev.gaxis.which)) g_in.gamepad = gp;
+                if (SDL_Gamepad* gp = SDL_GetGamepadFromID(ev.gaxis.which)) use_gamepad_unlocked(gp);
             }
             break;
         default:
@@ -464,6 +473,9 @@ void input_end_frame(u64 frame_number, SDL_Window* window) {
     if (g_in.waiting == 0 || g_in.waiting > kLongestWait) g_in.unread = {};
     ++g_in.waiting;
     const Actions recent = std::exchange(g_in.recent, {});
+    constexpr float kMouseTouched = 8;  // Steps of the mouse in a picture. A controller on the same table can make it move less.
+    if (recent.mouse_buttons != 0 || std::ranges::find(recent.keys, true) != std::end(recent.keys) || std::hypot(recent.mouse_x, recent.mouse_y) >= kMouseTouched) g_in.gamepad_last = false;
+    g_in.since_menu = g_in.menu ? 0 : g_in.since_menu + 1;
     Actions& actions = g_in.unread;
     bool keys[512];
     for (int sc = 0; sc < 512; ++sc) {
@@ -541,6 +553,27 @@ NpadSnapshot input_take_npad_snapshot() {
 void input_set_menu(bool open) {
     std::lock_guard<std::mutex> lk(g_in.mtx);
     g_in.menu = open;
+}
+
+ButtonSet input_button_set(ButtonIcons chosen) {
+    std::lock_guard<std::mutex> lk(g_in.mtx);
+    constexpr int kMenuFades = 30;  // A menu is still seen for this many pictures after it closes
+    const ButtonSet keyboard = g_in.since_menu < kMenuFades ? ButtonSet::KeyboardInMenu : ButtonSet::Keyboard;
+    switch (chosen) {
+        case ButtonIcons::Original: return ButtonSet::Switch;
+        case ButtonIcons::Keyboard: return keyboard;
+        case ButtonIcons::PlayStation: return ButtonSet::PlayStation;
+        case ButtonIcons::Xbox: return ButtonSet::Xbox;
+        case ButtonIcons::Auto: break;
+    }
+    if (!g_in.gamepad || !g_in.gamepad_last) return keyboard;
+    switch (SDL_GetGamepadType(g_in.gamepad)) {
+        case SDL_GAMEPAD_TYPE_PS3: case SDL_GAMEPAD_TYPE_PS4: case SDL_GAMEPAD_TYPE_PS5: return ButtonSet::PlayStation;
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT: case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+        case SDL_GAMEPAD_TYPE_GAMECUBE: return ButtonSet::Switch;
+        default: return ButtonSet::Xbox;  // Almost all the others have its letters
+    }
 }
 
 void input_get_keyboard_bitmap(u64 out_bits[4]) {

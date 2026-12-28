@@ -84,6 +84,13 @@ quadrados aos que o jogo mostra sem suavizar. Enhanced também amplia essas imag
 gráfica, quando cada uma aparece pela primeira vez (`src/gfx/larger_pictures.cpp` e `src/gfx/shaders/larger_picture.comp`); só
 conta com uma Internal Resolution acima da original.
 
+Button Icons escolhe os botões que o jogo mostra nos textos, nos menus e nos combates: os da Switch (Original), teclas e rato, os de um
+comando PlayStation ou os de um comando Xbox. Auto muda sozinho para os daquilo em que se mexeu por último. O jogo tem os seus botões
+todos numa só imagem, e a placa gráfica fica com uma cópia maior dela para cada conjunto, com os botões novos por cima
+(`src/gfx/button_pictures.cpp`). Estes são desenhados com linhas e curvas em `src/gfx/button_icons.cpp`, por isso não vem nenhuma imagem
+com o programa. Os botões vão pelo lugar que têm no comando: o A do jogo é o da direita, que é o B de um Xbox e o círculo de uma
+PlayStation. O rato faz nos menus coisas diferentes das que faz nos combates, e `src/runtime/button_signs.cpp` distingue os dois casos.
+
 Texture Decoding escolhe quem descodifica as texturas ASTC, que quase nenhuma placa gráfica de PC lê: CPU
 (`src/gfx/astc_decoder.cpp`) ou GPU (`src/gfx/texture_decoder.cpp` e `src/gfx/shaders/astc_decoder.comp`). Os pixels são os
 mesmos, e `b2_gfx_tests` compara-os. Com GPU o ecrã preto à entrada de cada zona dura menos, sobretudo se o CPU tiver poucos

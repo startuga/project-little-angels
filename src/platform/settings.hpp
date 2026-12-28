@@ -11,6 +11,7 @@ namespace b2::platform {
 
 enum class WindowMode { Window, Borderless, Fullscreen };
 enum class HudQuality { Original, Smooth, Enhanced };
+enum class ButtonIcons { Original, Auto, Keyboard, PlayStation, Xbox };  // Auto: those of what was touched last
 
 struct AspectRatio {
     std::string_view name, label;  // In the settings file and in the menus
@@ -54,6 +55,7 @@ struct Settings {
     u32 anisotropy = kAnisotropies[0];
     bool sharper_textures = false;
     HudQuality hud_quality = HudQuality::Original;
+    ButtonIcons button_icons = ButtonIcons::Original;
     u32 frame_rate = kFrameRates[0];
     bool cutscenes_60fps = false;  // The original draws them at 30
     u32 field_of_view = kFieldsOfView[0];

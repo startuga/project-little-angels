@@ -173,6 +173,15 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         else return false;
         return true;
     }
+    if (is("video", "button_icons")) {
+        if (same_text(value, "original")) s.button_icons = ButtonIcons::Original;
+        else if (same_text(value, "auto")) s.button_icons = ButtonIcons::Auto;
+        else if (same_text(value, "keyboard")) s.button_icons = ButtonIcons::Keyboard;
+        else if (same_text(value, "playstation")) s.button_icons = ButtonIcons::PlayStation;
+        else if (same_text(value, "xbox")) s.button_icons = ButtonIcons::Xbox;
+        else return false;
+        return true;
+    }
     if (is("video", "texture_decoding")) {
         const bool gpu = same_text(value, "gpu");
         if (!gpu && !same_text(value, "cpu")) return false;
@@ -347,6 +356,10 @@ texture_quality = original
 ; graphics card in the first moments that each is on the screen and is only for an internal_resolution above the original.
 ; If something looks wrong, go back to original.
 hud_quality = original
+; Buttons that the game shows in its texts, menus and fights: original (those of the Switch), auto, keyboard, playstation or
+; xbox. auto changes by itself to what was touched last: the keyboard and the mouse, or the controller. If something looks
+; wrong, go back to original.
+button_icons = original
 ; Pictures per second on the screen: original (60), 90, 120, 144, 165, 240, 360 or unlimited. The game keeps its 60 steps
 ; per second and with them its speed. The pictures between two steps show everything on its way from one to the other, so
 ; the screen is up to one step behind. Interface, sparks and smoke stay at 60, and cutscenes only get more with
