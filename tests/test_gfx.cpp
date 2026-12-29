@@ -2126,6 +2126,13 @@ void test_picture_scale() {
     const PictureScale small = largest_internal_size(4320, {}, 16384, 2 * kGiB);
     CHECK(small.height > 2880 && small.height < 3240 && !small.wide());
     CHECK(largest_internal_size(4320, {64, 27}, 16384, 2 * kGiB).height < small.height);
+    // With HDR there is more to keep, and with the light of the 3D scene even more
+    const auto with = [](bool hdr, bool scene_light, b2::u64 memory) {
+        return largest_internal_size(4320, {}, 16384, memory, screen_pictures(hdr, scene_light)).height;
+    };
+    CHECK(with(false, false, 2 * kGiB) == small.height && with(false, true, 2 * kGiB) == small.height);
+    CHECK(with(true, false, 2 * kGiB) < small.height && with(true, true, 2 * kGiB) < with(true, false, 2 * kGiB));
+    CHECK(with(true, true, 2 * kGiB) >= 2160 && with(true, true, 4 * kGiB) >= 2880 && with(true, true, 8 * kGiB) == 4320);
     CHECK(largest_internal_size(4320, {}, 16384, 0) == original);
     CHECK(largest_internal_size(4320, {32, 9}, 16384, 0) == (PictureScale{2560, 720}));
 

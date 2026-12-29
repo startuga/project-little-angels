@@ -51,13 +51,18 @@ inline PictureShape shape_of_screen(u32 width, u32 height) {
     return {width, height};
 }
 
-// The internal resolution, up to `wanted` lines, for a card with pictures up to `widest` and this much memory. The game has 15
-// pictures of the whole screen, of 4 bytes per pixel, and they get at most half of the memory: when one of them does not fit it
-// is smaller than the others, and what the game draws in both comes out wrong.
-inline PictureScale largest_internal_size(u32 wanted, PictureShape shape, u32 widest, u64 card_memory) {
+// The memory of all the pictures of the whole screen, counted in those of the game, which has 15 of 4 bytes per pixel. With HDR the 3
+// of the window take twice as much, and there are 2 more like them. When the 3D scene has its light too, the 9 of the scene also take
+// twice as much, and instead of those 2 there are its 2 copies cut at white.
+constexpr u32 screen_pictures(bool hdr, bool scene_light) { return !hdr ? 15 : scene_light ? 15 + 3 + 9 + 2 : 15 + 3 + 2 * 2; }
+
+// The internal resolution, up to `wanted` lines, for a card with pictures up to `widest` and this much memory. The `pictures` of the
+// whole screen get at most half of it: what does not fit goes to the memory of the PC, which is slow, and a picture that does not
+// fit there either is smaller than the others, and what the game draws in both comes out wrong.
+inline PictureScale largest_internal_size(u32 wanted, PictureShape shape, u32 widest, u64 card_memory, u32 pictures = screen_pictures(false, false)) {
     const auto of_height = [&](u32 h) { return PictureScale{static_cast<u32>((u64{h} * shape.width + shape.height / 2) / shape.height), h}; };
     PictureScale size = of_height(std::min<u32>(wanted, static_cast<u32>(u64{widest} * shape.height / shape.width)));
-    while (size.height > kGameHeight && u64{15} * 4 * size.width * size.height > card_memory / 2) size = of_height(size.height - 9);
+    while (size.height > kGameHeight && u64{pictures} * 4 * size.width * size.height > card_memory / 2) size = of_height(size.height - 9);
     return size.height > kGameHeight ? size : of_height(kGameHeight);
 }
 

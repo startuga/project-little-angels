@@ -661,6 +661,13 @@ struct NvnVulkanEngine {
         std::unique_ptr<VkImageBacking> backing;
         VkImageView view = VK_NULL_HANDLE;
         u64 last_draw = 0;
+        u64 made_in = 0;  // The `picture_serial` of the last cut
+        // The scene whose copy from an earlier picture was read in the one of `serial`
+        struct {
+            std::weak_ptr<VkImageBacking> scene;
+            u32 width = 0, height = 0;
+            u64 serial = 0;
+        } earlier;
     };
     std::array<CutPicture, kCutPictures> cut_pictures;
     u64 cut_draw = 0;
@@ -951,7 +958,8 @@ struct NvnVulkanEngine {
     }
 
     // Outside of a rendering
-    void cut_again(VkCommandBuffer cmd, NvnTexture& scene, VkImageBacking& cut) {
+    void cut_again(VkCommandBuffer cmd, NvnTexture& scene, CutPicture& picture) {
+        VkImageBacking& cut = *picture.backing;
         transition_tex(cmd, scene, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         transition_raw(cmd, cut.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, cut.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         const VkExtent2D size = scaled_rect(cut.scale, 0, 0, scene.width, scene.height).extent;
@@ -963,6 +971,23 @@ struct NvnVulkanEngine {
         cut.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         transition_raw(cmd, cut.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, cut.layout);
         scene.backing->cut_is_current = true;
+        picture.made_in = picture_serial;
+    }
+
+    // `presenter` draws the same picture again, which has to find the copies that it began with, also when another scene got their place
+    void bring_back_cuts(VkCommandBuffer cmd) {
+        for (CutPicture& cut : cut_pictures) {
+            if (cut.earlier.serial != picture_serial || cut.made_in != picture_serial) continue;
+            const auto backing = cut.earlier.scene.lock();
+            if (!backing || backing == cut.of.lock() || backing->scale != cut.backing->scale) continue;
+            NvnTexture scene;
+            scene.width = cut.earlier.width;
+            scene.height = cut.earlier.height;
+            scene.image = backing->image;
+            scene.backing = backing;
+            cut_again(cmd, scene, cut);
+            cut.of = backing;
+        }
     }
 
     // Where the light of this copy of the finished picture still is, or null
@@ -984,7 +1009,8 @@ struct NvnVulkanEngine {
         missing = true;
         std::shared_ptr<VkImageBacking> made =
             make_picture(LightOutput::kPicture, scaled_rect(finished.backing->scale, 0, 0, finished.width, finished.height).extent,
-                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                             VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         if (!made) return false;
         made->scale = finished.backing->scale;
         picture.attach_view = plain_view(made->image, LightOutput::kPicture);
@@ -1226,7 +1252,8 @@ struct NvnVulkanEngine {
         if (shape.width == 0) shape = shape_of_screen(vk.swapchain_extent().width, vk.swapchain_extent().height);
         const VkPhysicalDeviceLimits& limits = vk.limits();
         const u32 widest = std::min({limits.maxImageDimension2D, limits.maxFramebufferWidth, limits.maxViewportDimensions[0]});
-        screen_scale = largest_internal_size(cfg.internal_height, shape, widest, vk.card_memory());
+        const u32 pictures = screen_pictures(cfg.hdr != platform::Hdr::Off, cfg.hdr_highlights);
+        screen_scale = largest_internal_size(cfg.internal_height, shape, widest, vk.card_memory(), pictures);
         if (screen_scale.wide()) rt::g_game_options.wider = screen_scale.wider();
         if (screen_scale != PictureScale{}) {
             std::fprintf(stderr, "[b2_gfx] Internal resolution: %ux%u%s\n", screen_scale.width, screen_scale.height,
@@ -3288,9 +3315,13 @@ struct NvnVulkanEngine {
                     if (tex && tex->is_scene && !sees_light && &sb == &fs_state) {
                         if (!(sb.prog_stage->compiled.tex_slots >> slot_i & 1u)) continue;
                         if (const u32 place = cut_picture(*tex); place != kCutPictures) {
-                            if (tex->backing->cut_is_current) continue;
+                            CutPicture& cut = cut_pictures[place];
+                            if (tex->backing->cut_is_current) {
+                                if (cut.made_in != picture_serial) cut.earlier = {tex->backing, tex->width, tex->height, picture_serial};
+                                continue;
+                            }
                             end_rendering();
-                            cut_again(frame_cmd, *tex, *cut_pictures[place].backing);
+                            cut_again(frame_cmd, *tex, cut);
                             continue;
                         }
                     }
@@ -3579,7 +3610,8 @@ struct NvnVulkanEngine {
             const bool drawn = prepare_draw(nvn_prim, pipe) && light_from != 0;
             if (drawn) draw();
             draw_to(to, view, depth);
-            transition_tex(frame_cmd, *to, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);  // So that `changes` goes up with the next draw
+            // So that the next draw over any of them waits for this one, and `changes` goes up with it
+            for (NvnTexture* drawn_to : {to, &light_picture}) transition_tex(frame_cmd, *drawn_to, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             if (drawn) set_light_behind(*to->backing, light_picture.backing);
             light_goes_on = false;
         };
@@ -4112,6 +4144,7 @@ struct NvnVulkanEngine {
         end_rendering();
         if (counting_samples) end_sample_query();
         copy_sample_counts();
+        if (presenter) bring_back_cuts(frame_cmd);
         vkEndCommandBuffer(frame_cmd);
 
         if (presenter) {
