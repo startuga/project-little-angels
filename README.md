@@ -98,6 +98,18 @@ jogo usa a outra. O brilho máximo e o do branco vêm do Windows, ou escolhem-se
 que passa do máximo do ecrã é comprimido com a curva da ITU-R BT.2408, todas as cores por igual para não mudarem de tom. As contas
 estão em `src/gfx/window_output.cpp` e `src/gfx/shaders/window_output.frag`, e `b2_gfx_tests` lê de volta o que sai delas.
 
+Em alguns vídeos o jogo copia a imagem acabada para imagens de 8 bits, para lhe suavizar os contornos ou para a mostrar dentro de um
+relógio, e a luz acima do branco perdia-se nessa volta. O que ele faz com as cópias é feito também numa imagem em vírgula flutuante, e é
+dessa que a imagem volta à janela (`light_picture` em `src/gfx/nvn_vulkan.cpp`). Nos do relógio há uma segunda (`held_picture`), porque o
+jogo continua a mostrar o fim de um plano por cima do seguinte. Só são reservadas quando são precisas pela primeira vez, e ocupam 265 MB
+cada uma a 7680x4320.
+
+HDR Highlights com More Detail faz o mesmo à cena 3D, que o jogo corta no branco antes de lhe juntar o brilho à volta: o sol, o fogo e
+os reflexos passam a ter formas lá dentro. O brilho à volta e a exposição automática leem uma cópia cortada, para ficarem como na
+consola, e a curva de cor do jogo recebe a cena cortada e devolve-lhe no fim a luz que faltava (`cut_scene` em
+`src/gfx/maxwell_shader.cpp`). Gasta mais memória da placa gráfica (cerca de 1,5 GB a 7680x4320) e mais tempo dela (a essa resolução,
+1,4 a 2,1 ms por imagem numa RTX 4090).
+
 Texture Decoding escolhe quem descodifica as texturas ASTC, que quase nenhuma placa gráfica de PC lê: CPU
 (`src/gfx/astc_decoder.cpp`) ou GPU (`src/gfx/texture_decoder.cpp` e `src/gfx/shaders/astc_decoder.comp`). Os pixels são os
 mesmos, e `b2_gfx_tests` compara-os. Com GPU o ecrã preto à entrada de cada zona dura menos, sobretudo se o CPU tiver poucos

@@ -847,7 +847,7 @@ constexpr b2::u64 sass_bra(b2::u32 at, b2::u32 to, b2::u32 pred) { return 0xE240
 
 // `table` holds the constants that come with the shader, in bank 1.
 bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::CompiledShader& out, const std::vector<b2::u32>& table = {}, bool sharper_textures = false,
-                  bool clean_shadows = false, bool more_light = false) {
+                  bool clean_shadows = false, bool more_light = false, bool scene_light = false) {
     std::vector<b2::u8> ctrl(0x720, 0);
     std::vector<b2::u8> gpu(0x1000, 0);
     auto wr32 = [](std::vector<b2::u8>& buf, std::size_t off, b2::u32 v) { std::memcpy(buf.data() + off, &v, 4); };
@@ -866,17 +866,19 @@ bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::Comp
     }
     for (b2::u32 i = 0; i < code.size(); ++i) std::memcpy(gpu.data() + 0x80 + sass_offset(i), &code[i], 8);
     std::string err;
-    return b2::gfx::compile_maxwell_to_spirv(ctrl.data(), ctrl.size(), gpu.data(), gpu.size(), out, err, 0u, 0u, 0x1u, 0u, sharper_textures, clean_shadows, more_light);
+    return b2::gfx::compile_maxwell_to_spirv(ctrl.data(), ctrl.size(), gpu.data(), gpu.size(), out, err, 0u, 0u, 0x1u, 0u, sharper_textures, clean_shadows, more_light,
+                                             scene_light);
 }
 
 // A square texture that repeats, for a shader that reads it with this handle
 struct TestTexture {
     b2::u32 side = 0;
-    std::vector<b2::u8> pixels;  // RGBA8
+    std::vector<b2::u8> pixels;  // RGBA8, or RGBA32F with `scene_light`
     b2::u32 handle = 0;
     bool sharper = false, clean_shadows = false;  // See compile_maxwell_to_spirv
     float bank13[4]{};                            // And the code that draws the triangle
     std::vector<b2::u64> vertex_code{};
+    bool scene_light = false;
 };
 
 // What the game has in its sets of descriptors, with only one texture and one sampler
@@ -897,7 +899,7 @@ TestBindings bind_texture(b2::gfx::VkContext& vk, const TestTexture& texture) {
     TestBindings b;
     auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
     ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.format = texture.scene_light ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
     ici.extent = {texture.side, texture.side, 1};
     ici.mipLevels = ici.arrayLayers = 1;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1031,7 +1033,8 @@ b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>&
     if (texture) vs_code.insert(vs_code.end(), texture->vertex_code.begin(), texture->vertex_code.end());
     vs_code.push_back(kExit);
     CHECK(compile_sass(1u, vs_code, cs[0]));
-    CHECK(compile_sass(5u, fs_code, cs[1], table, texture && texture->sharper, texture && texture->clean_shadows, light != nullptr));
+    CHECK(compile_sass(5u, fs_code, cs[1], table, texture && texture->sharper, texture && texture->clean_shadows, light != nullptr,
+                       texture && texture->scene_light));
     CHECK(cs[1].num_unsupported == num_unsupported);
 
     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -1782,6 +1785,56 @@ void test_light_of_draws(b2::gfx::VkContext& vk) {
     CHECK(is(drawn(0.25f, 100), 191, 0, 32, 255));  // Not cut
 }
 
+// The shader that makes the finished picture, here with the same color in all that it reads
+void test_light_of_scene(b2::gfx::VkContext& vk) {
+    constexpr float kScale = 1.0f / 8;
+    constexpr b2::u64 kReadsMade = 3;  // Of the curve, one for each color
+    const auto code = [&](b2::u32 waves, b2::u32 curves, bool shows_scene) {
+        std::vector<b2::u64> made = {sass_mov32i(4, std::bit_cast<b2::u32>(0.5f)), sass_mov32i(5, std::bit_cast<b2::u32>(0.5f))};
+        made.insert(made.end(), waves, sass_texture(3));
+        made.push_back(sass_texture(0));
+        if (!shows_scene) made.insert(made.end(), curves, sass_texture(2));
+        for (b2::u32 c = 0; c < 3; ++c) made.push_back(sass_fmul32i(8 + c, c, kScale));
+        if (shows_scene) made.insert(made.end(), curves, sass_texture(2));
+        made.push_back(sass_texture(1));
+        for (b2::u32 c = 0; c < 3; ++c) made.push_back(sass_fmul32i(c, 8 + c, 1));
+        made.push_back(kExit);
+        return made;
+    };
+    const auto is_drawn = [&](std::array<float, 3> color, bool scene_light, bool shows_scene, std::array<float, 3> want) {
+        TestTexture texture{1, std::vector<b2::u8>(16), 5u | 9u << 20};
+        texture.scene_light = scene_light;
+        const float all[4] = {color[0], color[1], color[2], 1};
+        std::memcpy(texture.pixels.data(), all, sizeof(all));
+        const b2::u32 got = render_fragment_sass(vk, code(0, kReadsMade, shows_scene), 0, {}, 1, 1, 0, &texture);
+        for (b2::u32 c = 0; c < 3; ++c) {
+            if (std::abs(static_cast<float>(got >> 8 * c & 0xFFu) - std::min(want[c] * kScale, 1.0f) * 255) > 1.5f) return false;
+        }
+        return true;
+    };
+    CHECK(is_drawn({0.2f, 1, 0.5f}, true, false, {0.2f, 1, 0.5f}) && is_drawn({0.2f, 1, 0.5f}, true, true, {0.2f, 1, 0.5f}));  // Nothing above white
+    CHECK(is_drawn({5, 3, 0.5f}, true, true, {1, 1, 0.5f}) && is_drawn({-2, 0.5f, 4}, true, true, {0, 0.5f, 1}));              // The curve gets it cut
+    const float times = std::pow((0.2126f * 5 + 0.7152f * 3 + 0.0722f * 0.5f) / (0.2126f + 0.7152f + 0.0722f * 0.5f), 1 / 2.2f);
+    CHECK(is_drawn({5, 3, 0.5f}, true, false, {5 * times, 3 * times, 0.5f * times}));  // What comes out of it gets the rest
+
+    // Only in the shaders of the game that make it, and only with the option
+    for (b2::u32 waves = 0; waves <= 2; ++waves) {
+        for (b2::u32 curves = 2; curves <= 4; ++curves) {
+            b2::gfx::CompiledShader with, without;
+            const std::vector<b2::u64> made = code(waves, curves, false);
+            CHECK(compile_sass(5u, made, with, {}, false, false, false, true) && compile_sass(5u, made, without) && with.num_unsupported == 0);
+            const bool joins = waves <= 1 && curves == 3;
+            CHECK(with.joins_picture == joins && without.joins_picture == joins && (with.spirv == without.spirv) == !joins);
+        }
+    }
+    for (b2::u32 inputs = 2; inputs <= 3; ++inputs) {  // A surface also gets its colors, its directions and more
+        std::vector<b2::u64> made = code(0, 3, false);
+        for (b2::u32 i = 0; i < inputs; ++i) made.insert(made.begin(), sass_input(20, 0x80 + 4 * i));
+        b2::gfx::CompiledShader out;
+        CHECK(compile_sass(5u, made, out) && out.num_unsupported == 0 && out.joins_picture == (inputs == 2));
+    }
+}
+
 // The colors in a window with HDR, against the same formulas made here
 void test_light_output(b2::gfx::VkContext& vk) {
     using namespace b2::gfx;
@@ -1950,6 +2003,7 @@ void test_vk_headless_context() {
         test_texture_decoder(vk);
         test_larger_pictures(vk);
         test_light_of_draws(vk);
+        test_light_of_scene(vk);
         test_light_output(vk);
         test_button_icons();
     }

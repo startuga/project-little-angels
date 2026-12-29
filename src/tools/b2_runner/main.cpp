@@ -124,6 +124,7 @@ static void apply_settings(const b2::platform::Settings& s) {
     gfx.hdr_picture = s.hdr_picture;
     gfx.hdr_hud = s.hdr_hud;
     gfx.hdr_srgb_gamma = s.hdr_srgb_gamma;
+    gfx.hdr_highlights = s.hdr_highlights;
     static_assert(b2::platform::kFrameRates[0] == b2::gfx::kGameFrameRate);
     gfx.frame_rate = s.frame_rate;
     b2::rt::g_game_options.scenes_60fps = s.cutscenes_60fps;

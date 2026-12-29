@@ -168,6 +168,10 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     add_nits("hdr_hud_brightness", "HDR HUD Brightness", "How bright white is in the life bar, the menus and the letters.", {"picture", "Same as the Picture"}, whites, s.hdr_hud);
     add("video", "hdr_gamma", "HDR Gamma", "2.2 is what the game was made for. sRGB makes the darkest tones a little lighter.",
         {{"2.2", "2.2 (TV)"}, {"srgb", "sRGB (Windows)"}}, s.hdr_srgb_gamma ? "srgb" : "2.2");
+    add("video", "hdr_highlights", "HDR Highlights",
+        s.hdr_highlights ? "Shapes and colors inside the sun, fire and shine. If it looks wrong, go back to Original."
+                         : "More Detail: shapes and colors inside the sun, fire and shine. Slower, needs more memory.",
+        {{"original", "Original"}, {"detailed", "More Detail"}}, s.hdr_highlights ? "detailed" : "original");
     add("video", "texture_decoding", "Texture Decoding", s.gpu_texture_decoding ? "Areas load a little faster. If something looks wrong, go back to CPU."
                                                                                  : "The picture is the same with both. With GPU areas load a little faster.",
         {{"cpu", "CPU"}, {"gpu", "GPU"}}, s.gpu_texture_decoding ? "gpu" : "cpu");

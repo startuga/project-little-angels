@@ -365,6 +365,16 @@ struct VkImageBacking {
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     PictureScale scale;  // Every size elsewhere is the one of the game
     bool is_gpu_written = false;
+    bool cut_is_current = false;  // Its copy has what it has now, see NvnVulkanEngine::CutPicture
+    bool is_finished = false;  // It has a copy of the finished picture now, and not of the 3D scene
+    u64 changes = 0;           // Goes up when something is written to it
+    // Another image with the same picture before it was cut at white, as long as none of the two changes. See light_picture.
+    struct {
+        std::weak_ptr<VkImageBacking> in;
+        u64 its_changes = 0, changes = 0;
+    } light;
+    u64 copied_in = 0;  // The last picture with a copy of the finished one to this, and how many there were without a pause
+    u32 copies = 0;
     u64 used_in = 0;  // The last picture with this image in `layouts_before`
     ~VkImageBacking() {
         if (dev != VK_NULL_HANDLE) {
@@ -433,6 +443,7 @@ struct NvnTexture {
     bool cube_compatible = false;
     bool mutable_format = false;
     bool more_light = false;  // The game makes it in 8 bits, but here it can have more light than white
+    bool is_scene = false;    // It has it, and is the 3D scene or a copy of it, not a finished picture
     u32 array_layers = 1;
 
     std::shared_ptr<VkImageBacking> backing;
@@ -470,9 +481,11 @@ struct NvnSampler {
 // The first of the IDs that the game leaves free: its pool of samplers ends here, and the one of textures at 10496
 constexpr u32 kFirstSharpSampler = 3328;
 constexpr u32 kFirstLargerPicture = 12288;
+constexpr u32 kCutPictures = 4, kLightPlaces = 5, kFirstCutPicture = kFirstLargerPicture - kLightPlaces;
 // Only what the game draws flat over the picture has vertices of this size, in bytes
 constexpr u32 kInterfaceVertex = 48;
 constexpr u32 kPlainVertex = 12;  // Of the effects over the whole picture and of the recorded movies
+constexpr u32 kEffectVertex = 32;  // Of flat pictures that are not of the interface, like the moon at the start of the story
 
 struct NvnProgramStage {
     MaxwellStage stage = MaxwellStage::Unknown;
@@ -640,6 +653,30 @@ struct NvnVulkanEngine {
     LargerPictures larger_pictures;
     LightOutput light_output;
     bool hdr = false;  // The finished pictures can have more light than white, whether the window shows it or not
+    bool scene_light = false;  // And also the 3D scene
+    // The 3D scene cut at white in 8 bits, as on the console. All that reads it gets this one, like the glow and the exposure, which
+    // would come out stronger. Only what draws it into the scene again and the shader that makes the finished picture get the light.
+    struct CutPicture {
+        std::weak_ptr<VkImageBacking> of;
+        std::unique_ptr<VkImageBacking> backing;
+        VkImageView view = VK_NULL_HANDLE;
+        u64 last_draw = 0;
+    };
+    std::array<CutPicture, kCutPictures> cut_pictures;
+    u64 cut_draw = 0;
+    u32 most_cut_pictures = kCutPictures;  // Less when there is no memory for more
+    // Without `scene_light`. In some cutscenes the game copies the finished picture out in 8 bits, prepares it in a second one and
+    // brings it back with smoother edges, and all its light would be lost. The picture of the window still has it until then, so
+    // what the game does with the copies is done again from there to this one, and it is brought back from this one.
+    // `held_picture` has the light of a copy that the game goes on showing after it, see is_held_copy.
+    NvnTexture light_picture, held_picture;
+    bool no_light_picture = false, no_held_picture = false;  // There is no memory for it
+    u64 usual_copy_in = 0;  // The last picture with one of the copies that the game makes in every picture
+    struct LightPlace {
+        std::weak_ptr<VkImageBacking> of;
+        VkImageView view = VK_NULL_HANDLE;
+    };
+    std::array<LightPlace, kLightPlaces> light_places;  // In the places of `cut_pictures`: the three pictures of the window and these two
     ButtonPictures button_pictures;
     TextureDecoder texture_decoder;  // Only started when the graphics card is chosen for it
     bool initialized = false;
@@ -842,18 +879,183 @@ struct NvnVulkanEngine {
         return changed;
     }
 
+    void write_picture_slot(u32 place, VkImageView view) {
+        const VkDescriptorImageInfo ii{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        auto w = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        w.dstSet = bindless_set;
+        w.dstBinding = 0;
+        w.dstArrayElement = place;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        w.pImageInfo = &ii;
+        vkUpdateDescriptorSets(vk.device(), 1, &w, 0, nullptr);
+    }
+
+    // An image of ours, or null if there is no memory for it
+    std::unique_ptr<VkImageBacking> make_picture(VkFormat format, VkExtent2D size, VkImageUsageFlags usage) {
+        auto bk = std::make_unique<VkImageBacking>();
+        auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = format;
+        ici.extent = {size.width, size.height, 1};
+        ici.mipLevels = ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.usage = usage;
+        if (vkCreateImage(vk.device(), &ici, nullptr, &bk->image) != VK_SUCCESS) return nullptr;
+        bk->dev = vk.device();
+        bk->pool = &image_memory;
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(bk->dev, bk->image, &req);
+        bk->memory = image_memory.allocate(vk, req, false);
+        if (bk->memory.memory == VK_NULL_HANDLE) return nullptr;
+        vkBindImageMemory(bk->dev, bk->image, bk->memory.memory, bk->memory.offset);
+        return bk;
+    }
+
+    // The place of its copy, or kCutPictures if there is none to have. The game draws to two scenes by turns, so two copies are
+    // enough, and more are only made for a draw that needs them at once. The one that was not used for longer goes to another scene.
+    u32 cut_picture(const NvnTexture& scene) {
+        u32 place = kCutPictures, count = 0;
+        for (; count < kCutPictures && cut_pictures[count].backing; ++count) {
+            CutPicture& cut = cut_pictures[count];
+            if (cut.of.lock() == scene.backing) {
+                cut.last_draw = cut_draw;
+                return count;
+            }
+            if (cut.last_draw != cut_draw && cut.backing->scale == scene.backing->scale &&
+                (place == kCutPictures || cut.last_draw < cut_pictures[place].last_draw)) {
+                place = count;
+            }
+        }
+        if (count < std::min(2u, most_cut_pictures) || place == kCutPictures) place = count;
+        if (place >= most_cut_pictures) return kCutPictures;
+        CutPicture& cut = cut_pictures[place];
+        if (!cut.backing) {
+            constexpr VkFormat kFormat = VK_FORMAT_R8G8B8A8_UNORM;
+            auto made = make_picture(kFormat, scaled_rect(scene.backing->scale, 0, 0, scene.width, scene.height).extent,
+                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            if (!made) {
+                most_cut_pictures = place;
+                return kCutPictures;
+            }
+            made->scale = scene.backing->scale;
+            cut.view = plain_view(made->image, kFormat);
+            if (cut.view == VK_NULL_HANDLE) return kCutPictures;
+            cut.backing = std::move(made);
+            write_picture_slot(kFirstCutPicture + place, cut.view);
+        }
+        cut.of = scene.backing;
+        cut.last_draw = cut_draw;
+        scene.backing->cut_is_current = false;
+        return place;
+    }
+
+    // Outside of a rendering
+    void cut_again(VkCommandBuffer cmd, NvnTexture& scene, VkImageBacking& cut) {
+        transition_tex(cmd, scene, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        transition_raw(cmd, cut.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, cut.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        const VkExtent2D size = scaled_rect(cut.scale, 0, 0, scene.width, scene.height).extent;
+        VkImageBlit whole{};
+        whole.srcSubresource = whole.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        whole.srcOffsets[1] = whole.dstOffsets[1] = {static_cast<i32>(size.width), static_cast<i32>(size.height), 1};
+        vkCmdBlitImage(cmd, scene.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, cut.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &whole,
+                       VK_FILTER_NEAREST);
+        cut.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        transition_raw(cmd, cut.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, cut.layout);
+        scene.backing->cut_is_current = true;
+    }
+
+    // Where the light of this copy of the finished picture still is, or null
+    static std::shared_ptr<VkImageBacking> light_behind(const NvnTexture& t) {
+        if (!t.backing || t.backing->light.changes != t.backing->changes) return nullptr;
+        auto in = t.backing->light.in.lock();
+        return in && in->changes == t.backing->light.its_changes ? in : nullptr;
+    }
+
+    static void set_light_behind(VkImageBacking& copy, const std::shared_ptr<VkImageBacking>& in) { copy.light = {in, in->changes, copy.changes}; }
+
+    bool has_light_picture(const NvnTexture& finished) { return has_picture_like(finished, light_picture, no_light_picture); }
+    bool has_held_picture(const NvnTexture& finished) { return has_picture_like(finished, held_picture, no_held_picture); }
+
+    // The size of a finished picture
+    bool has_picture_like(const NvnTexture& finished, NvnTexture& picture, bool& missing) {
+        if (picture.backing && picture.backing->scale == finished.backing->scale) return true;
+        if (picture.backing || missing) return false;
+        missing = true;
+        std::shared_ptr<VkImageBacking> made =
+            make_picture(LightOutput::kPicture, scaled_rect(finished.backing->scale, 0, 0, finished.width, finished.height).extent,
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        if (!made) return false;
+        made->scale = finished.backing->scale;
+        picture.attach_view = plain_view(made->image, LightOutput::kPicture);
+        if (picture.attach_view == VK_NULL_HANDLE) return false;
+        picture.width = finished.width;
+        picture.height = finished.height;
+        picture.vk_format = LightOutput::kPicture;
+        picture.more_light = true;
+        picture.image = made->image;
+        picture.backing = std::move(made);
+        missing = false;
+        return true;
+    }
+
+    VkImageView plain_view(VkImage image, VkFormat format) {
+        auto ivci = vk_init<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+        ivci.image = image;
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = format;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView view = VK_NULL_HANDLE;
+        return vkCreateImageView(vk.device(), &ivci, nullptr, &view) == VK_SUCCESS ? view : VK_NULL_HANDLE;
+    }
+
+    // Copies a finished picture to one of the two. Outside of a rendering.
+    void keep_light(VkCommandBuffer cmd, const std::shared_ptr<VkImageBacking>& finished, NvnTexture& picture) {
+        NvnTexture from;
+        from.backing = finished;
+        transition_tex(cmd, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        transition_tex(cmd, picture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
+        VkImageCopy all{};
+        all.srcSubresource = all.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        const VkExtent2D size = scaled_rect(finished->scale, 0, 0, picture.width, picture.height).extent;
+        all.extent = {size.width, size.height, 1};
+        vkCmdCopyImage(cmd, finished->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, picture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &all);
+    }
+
+    // Whether the game goes on showing this copy of the finished picture after it. From one shot of a cutscene to the next it does so
+    // with the end of the first, and makes that copy only once, after those that it makes again in every picture.
+    bool is_held_copy(VkImageBacking& copy) {
+        constexpr u32 kFew = 8;
+        const u64 now = frame_count.load(std::memory_order_relaxed);
+        copy.copies = now - copy.copied_in <= 2 ? copy.copies + 1 : 1;
+        copy.copied_in = now;
+        if (copy.copies > kFew) usual_copy_in = now;
+        return copy.copies <= kFew && usual_copy_in == now;
+    }
+
+    // Where shaders find a finished picture or one of the two, or 0
+    u32 light_place(const std::shared_ptr<VkImageBacking>& light) {
+        LightPlace* free = nullptr;
+        for (LightPlace& place : light_places) {
+            const auto of = place.of.lock();
+            if (of == light) return kFirstCutPicture + static_cast<u32>(&place - light_places.data());
+            if (!of) free = &place;
+        }
+        if (!free) return 0;
+        if (free->view != VK_NULL_HANDLE) {  // Of a picture that the game has destroyed
+            wait_idle();
+            vkDestroyImageView(vk.device(), free->view, nullptr);
+        }
+        free->view = plain_view(light->image, LightOutput::kPicture);
+        if (free->view == VK_NULL_HANDLE) return 0;
+        free->of = light;
+        const u32 id = kFirstCutPicture + static_cast<u32>(free - light_places.data());
+        write_picture_slot(id, free->view);
+        return id;
+    }
+
     bool start_larger_pictures(u32 times, VkDeviceSize most) {
-        const auto show = [this](u32 place, VkImage, VkImageView view) {
-            const VkDescriptorImageInfo ii{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            auto w = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-            w.dstSet = bindless_set;
-            w.dstBinding = 0;
-            w.dstArrayElement = kFirstLargerPicture + place;
-            w.descriptorCount = 1;
-            w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-            w.pImageInfo = &ii;
-            vkUpdateDescriptorSets(vk.device(), 1, &w, 0, nullptr);
-        };
+        const auto show = [this](u32 place, VkImage, VkImageView view) { write_picture_slot(kFirstLargerPicture + place, view); };
         return larger_pictures.start(vk, image_memory, times, most, kMaxBindlessTextures - kFirstLargerPicture, show);
     }
 
@@ -1366,6 +1568,7 @@ struct NvnVulkanEngine {
         }
 
         hdr = cfg.hdr != platform::Hdr::Off;
+        scene_light = hdr && cfg.hdr_highlights;
         if (hdr && !light_output.start(vk)) start_failed("The graphics card \"" + vk.device_name() + "\" could not start HDR.\n\nTurn it off in the options.");
 
         if (cfg.frame_rate != kGameFrameRate) {
@@ -1406,6 +1609,18 @@ struct NvnVulkanEngine {
         textures.clear();
         backing_cache.clear();
         half_pictures.clear();
+        for (CutPicture& cut : cut_pictures) {
+            if (cut.view != VK_NULL_HANDLE) vkDestroyImageView(dev, cut.view, nullptr);
+            cut = {};
+        }
+        for (LightPlace& place : light_places) {
+            if (place.view != VK_NULL_HANDLE) vkDestroyImageView(dev, place.view, nullptr);
+            place = {};
+        }
+        for (NvnTexture* picture : {&light_picture, &held_picture}) {
+            if (picture->attach_view != VK_NULL_HANDLE) vkDestroyImageView(dev, picture->attach_view, nullptr);
+            *picture = {};
+        }
         image_memory.shutdown(dev);
         pool_textures.clear();
         dirty_tex_queue.clear();
@@ -1482,6 +1697,10 @@ struct NvnVulkanEngine {
             layouts_before.push_back({t.backing.get(), {t.backing->image, tex_aspect(t), t.levels, t.array_layers, old_l, old_l}});
         }
         t.backing->layout = new_l;
+        if (new_l != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && new_l != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+            t.backing->cut_is_current = false;
+            ++t.backing->changes;
+        }
         return image_barrier(t.backing->image, tex_aspect(t), t.levels, t.array_layers, old_l, new_l);
     }
 
@@ -1799,7 +2018,9 @@ struct NvnVulkanEngine {
             t.vk_format = fi.is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
         }
 
-        t.more_light = hdr && t.vk_format == VK_FORMAT_B8G8R8A8_UNORM && is_screen_picture(t);  // Only those of the window have this format
+        // Only the pictures of the window have the first format, and only the 3D scene, its copies and what menus show in 3D the second
+        t.is_scene = scene_light && t.vk_format == VK_FORMAT_R8G8B8A8_UNORM && !t.decode_astc && is_screen_picture(t);
+        t.more_light = t.is_scene || (hdr && t.vk_format == VK_FORMAT_B8G8R8A8_UNORM && is_screen_picture(t));
         if (t.more_light) t.vk_format = LightOutput::kPicture;
 
         t.array_layers = 1;
@@ -2164,7 +2385,7 @@ struct NvnVulkanEngine {
         gpu_sz = std::clamp<std::size_t>(sph_off + 0x50 + code_sz + 0x400, 0x400, 0x40000);
         return compile_maxwell_to_spirv(g_mem_base + st.ctrl_va, 0x1000, g_mem_base + st.gpu_data, gpu_sz,
                                         out, err, uint_attr_mask, sint_attr_mask, fs_rt_mask, extra_outputs, nvn_config().sharper_textures,
-                                        nvn_config().clean_shadows, hdr);
+                                        nvn_config().clean_shadows, hdr, scene_light);
     }
 
     // Starts compiling a shader the game has just loaded. The SPIR-V depends a little on how it is drawn, so this takes
@@ -2631,7 +2852,7 @@ struct NvnVulkanEngine {
 
         StageBindings vs_state{}, fs_state{};
         VkPipeline last_pipe = VK_NULL_HANDLE;
-        VkPipeline cached_pipe = VK_NULL_HANDLE;
+        VkPipeline cached_pipe = VK_NULL_HANDLE, not_under_black_pipe = VK_NULL_HANDLE;
         u32 last_prim = 0xFFFFFFFFu;
         bool pipe_dirty = true;
         bool dyn_all_dirty = true;
@@ -2825,7 +3046,6 @@ struct NvnVulkanEngine {
         auto place_of_draw = [&]() -> Place {
             if (!cur_scale.wide() || cur_fb_w != kGameWidth || cur_fb_h != kGameHeight || cur_ds.depth_test() || cur_num_streams == 0) return Place::Whole;
             // A recorded movie is a rectangle from 0 to 1, and those of the effects go from -1 to 0
-            constexpr u32 kEffectVertex = 32;
             const u32 stride = cur_streams[0].stride;
             const auto texture_in = [&](u32 slot) -> const NvnTexture* {
                 return fs_state.tex_handles[slot] ? bound_tex_slots[handle_tex_slot(fs_state.tex_handles[slot])] : nullptr;
@@ -2870,10 +3090,87 @@ struct NvnVulkanEngine {
         // from it, which would else be changed twice.
         float hud_light = 1;
         if (const ScreenLight& s = vk.screen_light(); hdr && s.hud != s.picture) hud_light = value_for_light(s.hud / s.picture, s.srgb_gamma);
+        bool sees_light = false;  // What the shader reads of the 3D scene, see CutPicture
+        const auto reads_scene = [&](bool finished = false) -> bool {
+            for (u32 slots = fs_state.prog_stage->compiled.tex_slots; slots != 0; slots &= slots - 1) {
+                const u64 handle = fs_state.tex_handles[static_cast<u32>(std::countr_zero(slots))];
+                const NvnTexture* texture = handle ? bound_tex_slots[handle_tex_slot(handle)] : nullptr;
+                if (texture && texture->is_scene && (!finished || texture->backing->is_finished)) return true;
+            }
+            return false;
+        };
+        // Whether what the shader reads replaces what is there, or is mixed with it in parts that make one whole. In cutscenes seen
+        // inside a clock the game draws the finished picture over itself like that. All the rest only adds to the picture.
+        const auto replaces = [&] {
+            constexpr u8 kSourceAlpha = 5, kOneMinusSourceAlpha = 6, kAdd = 1;
+            const PackedBlendState& b = cur_blends[0];
+            return !(cur_color.blend_enables & 1u) || (cur_num_streams > 0 && cur_streams[0].stride == kEffectVertex && b.eq_c == kAdd &&
+                                                       b.src_c == kSourceAlpha && b.dst_c == kOneMinusSourceAlpha);
+        };
+        // What the shader reads with its light instead of the copy that the game made of a finished picture, see light_picture
+        const VkImageBacking* light_copy = nullptr;
+        u32 light_from = 0;
+        bool light_goes_on = false;  // The draw goes from one copy to another, see draw_with_light
+        const auto find_light = [&] {
+            NvnTexture* to = cur_num_rts == 1 ? cur_rts[0] : nullptr;
+            NvnTexture* copy = nullptr;
+            std::shared_ptr<VkImageBacking> light;
+            for (u32 slots = to && replaces() ? fs_state.prog_stage->compiled.tex_slots : 0; slots != 0 && !light; slots &= slots - 1) {
+                const u64 handle = fs_state.tex_handles[static_cast<u32>(std::countr_zero(slots))];
+                copy = handle ? bound_tex_slots[handle_tex_slot(handle)] : nullptr;
+                if (copy) light = light_behind(*copy);
+            }
+            light_goes_on = false;
+            u32 from = 0;
+            if (light && to->more_light && light->scale == to->backing->scale && has_light_picture(*to)) {
+                if (light == to->backing) {  // It cannot be read while it is drawn to
+                    end_rendering();
+                    keep_light(frame_cmd, light, light_picture);
+                    light = light_picture.backing;
+                    set_light_behind(*copy->backing, light);
+                }
+                if (light->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                    end_rendering();
+                    NvnTexture its;
+                    its.backing = light;
+                    transition_tex(frame_cmd, its, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                }
+                from = light_place(light);
+            } else if (light && !to->more_light && light != light_picture.backing) {
+                constexpr u32 kAlways = 8;
+                const bool tests = cur_ds_tex && (cur_ds.stencil_test() || (cur_ds.depth_test() && cur_ds.depth_func() != kAlways));
+                const auto under = light_behind(*to);  // Not every pixel is drawn, so the light of what was there has to be there first
+                light_goes_on = under && !tests && has_light_picture(*to);
+                if (light_goes_on && under != light_picture.backing) {
+                    end_rendering();
+                    keep_light(frame_cmd, under, light_picture);
+                }
+            }
+            const VkImageBacking* now = from != 0 ? copy->backing.get() : nullptr;
+            if (now != light_copy || from != light_from) fs_state.tex_dirty = true;
+            light_copy = now;
+            light_from = from;
+        };
+        // The game may empty the window to draw the last copy there again
+        NvnTexture* last_copy = nullptr;
+        const auto before_clear = [&](NvnTexture& window) {
+            if (!last_copy || !window.more_light || light_behind(*last_copy) != window.backing || !has_light_picture(window)) return;
+            end_rendering();
+            keep_light(frame_cmd, window.backing, light_picture);
+            set_light_behind(*last_copy->backing, light_picture.backing);
+        };
         const auto light_of_draw = [&]() -> DrawLight {
             if (!hdr || cur_num_rts == 0 || !cur_rts[0] || !cur_rts[0]->more_light) return {};
             constexpr float kNoMost = 100;
-            if (!(cur_color.blend_enables & 1u)) return {1, kNoMost};  // The 3D scene with its light. All the rest was made to end at white.
+            if (cur_rts[0]->is_scene) {
+                // What is drawn over something was cut before it was mixed, and would look stronger also where the scene is dark. But
+                // glass, water or hot air draw a part of the scene again, with its light.
+                constexpr u8 kZero = 1, kOne = 2;
+                const bool over = (cur_color.blend_enables & 1u) && !(cur_blends[0].src_c == kOne && cur_blends[0].dst_c == kZero);
+                return {1, over && !reads_scene() ? 1 : kNoMost};
+            }
+            // The 3D scene or the finished picture again, with its light. All the rest was made to end at white.
+            if (!(cur_color.blend_enables & 1u) || sees_light || light_from != 0) return {1, kNoMost};
             if (hud_light == 1 || cur_num_streams == 0 || cur_streams[0].stride == kPlainVertex) return {1, 1};  // The last is a recorded movie
             const u64 handle = fs_state.tex_handles[0];
             const NvnTexture* texture = handle ? bound_tex_slots[handle_tex_slot(handle)] : nullptr;
@@ -2881,6 +3178,19 @@ struct NvnVulkanEngine {
             return {scene ? 1 : hud_light, 1};  // The scene again, behind a menu
         };
 
+        // Dark smoke is taken from what is there. In 8 bits that ends at black, and the lights drawn later start from there. The 3D
+        // scene in floating point would keep less than that, so the same is drawn again and leaves the larger of what is there and 0.
+        const auto draw_not_under_black = [&](const auto& draw) {
+            if (not_under_black_pipe == VK_NULL_HANDLE) return;
+            vkCmdBindPipeline(frame_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, not_under_black_pipe);
+            last_pipe = not_under_black_pipe;
+            constexpr DrawLight kBlack{1, 0};
+            static_assert(sizeof(kBlack) == sizeof(PushValues) - offsetof(PushValues, light));
+            vkCmdPushConstants(frame_cmd, pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, offsetof(PushValues, light),
+                               sizeof(kBlack), &kBlack);
+            draw();
+            dyn_pc_dirty = true;
+        };
         auto prepare_draw = [&](u32 nvn_prim, VkPipeline& out_pipe) -> bool {
             if (!vs_state.prog_stage || !fs_state.prog_stage) return false;
             if (ring_cursor > ring_slice_end - 16ULL * 1024ULL * 1024ULL || ubo_sets_used >= 30000u) {
@@ -2940,8 +3250,32 @@ struct NvnVulkanEngine {
 
                 cached_pipe = get_or_create_pipeline(pk);
                 if (!cached_pipe) return false;
+                // See draw_not_under_black
+                constexpr u8 kZero = 1, kOne = 2, kAdd = 1, kSubtract = 2, kReverseSubtract = 3, kMax = 5;
+                not_under_black_pipe = VK_NULL_HANDLE;
+                const bool over_scene = scene_light && cur_num_rts && cur_rts[0] && cur_rts[0]->is_scene && (cur_color.blend_enables & 1u);
+                if (PackedBlendState& b = pk.blends[0]; over_scene && (b.eq_c == kSubtract || b.eq_c == kReverseSubtract)) {
+                    b.eq_c = kMax;
+                    b.eq_a = kAdd;
+                    b.src_a = kZero;
+                    b.dst_a = kOne;
+                    not_under_black_pipe = get_or_create_pipeline(pk);
+                }
                 pipe_dirty = false;
             }
+
+            if (scene_light) {
+                const NvnTexture* to = cur_num_rts ? cur_rts[0] : nullptr;
+                // In some cutscenes the game takes the finished picture out into two of these and brings it back with smoother edges
+                const bool now = to && (to->is_scene || (to->more_light && (fs_state.prog_stage->compiled.joins_picture ||
+                                                                            (replaces() && reads_scene(true)))));
+                if (to && to->is_scene && to->backing->is_finished && !reads_scene(true)) to->backing->is_finished = false;
+                if (now != sees_light) fs_state.tex_dirty = true;
+                ++cut_draw;
+                sees_light = now;
+            }
+
+            if (hdr && !scene_light) find_light();
 
             // Transition any sampled textures bound in VS/FS c[2] to SHADER_READ_ONLY_OPTIMAL BEFORE BeginRendering!
             auto prep_stage_textures = [&](const StageBindings& sb) {
@@ -2951,6 +3285,15 @@ struct NvnVulkanEngine {
                     if (h == 0) continue;
                     const u32 tid = handle_tex_slot(h);
                     NvnTexture* tex = bound_tex_slots[tid];
+                    if (tex && tex->is_scene && !sees_light && &sb == &fs_state) {
+                        if (!(sb.prog_stage->compiled.tex_slots >> slot_i & 1u)) continue;
+                        if (const u32 place = cut_picture(*tex); place != kCutPictures) {
+                            if (tex->backing->cut_is_current) continue;
+                            end_rendering();
+                            cut_again(frame_cmd, *tex, *cut_pictures[place].backing);
+                            continue;
+                        }
+                    }
                     if (tex && tex->backing && !is_active_rt(tex) &&
                         tex->backing->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                         end_rendering();
@@ -3025,6 +3368,7 @@ struct NvnVulkanEngine {
                 VkRect2D scr = scaled_rect(scale, std::max(0, sc_x), std::max(0, sy), std::max(0, sc_w - std::max(0, -sc_x)),
                                            std::max(0, sc_h - std::max(0, -sy)));
                 scr.offset.x += static_cast<i32>(std::lround(middle));
+                scr.extent.width = std::min(scr.extent.width, static_cast<u32>(std::numeric_limits<i32>::max() - scr.offset.x));  // The game may set no limit
                 vkCmdSetScissor(frame_cmd, 0, 1, &scr);
                 dyn_sc_dirty = false;
             }
@@ -3119,7 +3463,16 @@ struct NvnVulkanEngine {
                             std::array<u64, 32> handles = sb.tex_handles;
                             const u32 of_interface = draws_interface && set_idx == 1 ? sb.prog_stage->compiled.tex_slots : 0;
                             const bool solid = draws_solid && set_idx == 1;
-                            for (u32 i = 0; i < handles.size(); ++i) handles[i] = shown_handle(handles[i], (of_interface >> i & 1) != 0, solid);
+                            for (u32 i = 0; i < handles.size(); ++i) {
+                                const bool may_be_cut = scene_light && set_idx == 1 && !sees_light && (sb.prog_stage->compiled.tex_slots >> i & 1u);
+                                const NvnTexture* tex = may_be_cut && handles[i] ? bound_tex_slots[handle_tex_slot(handles[i])] : nullptr;
+                                const u32 cut = tex && tex->is_scene ? cut_picture(*tex) : kCutPictures;
+                                handles[i] = shown_handle(handles[i], (of_interface >> i & 1) != 0, solid);
+                                if (cut != kCutPictures) handles[i] = (handles[i] & ~u64{kMaxBindlessTextures - 1u}) | (kFirstCutPicture + cut);
+                                if (light_from == 0 || set_idx != 1 || !(sb.prog_stage->compiled.tex_slots >> i & 1u) || !handles[i]) continue;
+                                const NvnTexture* taken = bound_tex_slots[handle_tex_slot(sb.tex_handles[i])];
+                                if (taken && taken->backing.get() == light_copy) handles[i] = (handles[i] & ~u64{kMaxBindlessTextures - 1u}) | light_from;
+                            }
                             std::memcpy(ring_mapped + ring_off + 0x20u, handles.data(), sizeof handles);
                             sb.cached_c2_off = ring_off;
                             sb.tex_dirty = false;
@@ -3206,6 +3559,29 @@ struct NvnVulkanEngine {
                 vkCmdBindVertexBuffers(frame_cmd, missing.binding, 1, &ring_buf, &zero);
             }
             return true;
+        };
+
+        // The same over `light_picture`, from where the light still is
+        const auto draw_with_light = [&](u32 nvn_prim, const auto& draw) {
+            if (!light_goes_on) return;
+            NvnTexture* const to = cur_rts[0];
+            NvnTexture* const depth = cur_ds_tex;
+            const VkImageView view = cur_rt_views[0];
+            const auto draw_to = [&](NvnTexture* picture, VkImageView its_view, NvnTexture* its_depth) {
+                end_rendering();
+                cur_rts[0] = picture;
+                cur_rt_views[0] = its_view;
+                cur_ds_tex = its_depth;
+                pipe_dirty = tex_layouts_dirty = true;
+            };
+            draw_to(&light_picture, light_picture.attach_view, nullptr);
+            VkPipeline pipe = VK_NULL_HANDLE;
+            const bool drawn = prepare_draw(nvn_prim, pipe) && light_from != 0;
+            if (drawn) draw();
+            draw_to(to, view, depth);
+            transition_tex(frame_cmd, *to, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);  // So that `changes` goes up with the next draw
+            if (drawn) set_light_behind(*to->backing, light_picture.backing);
+            light_goes_on = false;
         };
 
         // For the presenter to find the same draw in the next picture
@@ -3492,6 +3868,7 @@ struct NvnVulkanEngine {
                         tex_layouts_dirty = true;
                         auto it = textures.find(c.a0);
                         if (it != textures.end() && it->second.image && !it->second.is_depth && !it->second.is_stencil) {
+                            before_clear(it->second);
                             transition_tex(frame_cmd, it->second, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
                             it->second.backing->is_gpu_written = true;
                             VkClearColorValue cv{};
@@ -3516,6 +3893,7 @@ struct NvnVulkanEngine {
                     case CmdKind::ClearColor: {
                         tex_layouts_dirty = true;
                         if (c.u0 < cur_num_rts && cur_rts[c.u0] && cur_rts[c.u0]->image) {
+                            before_clear(*cur_rts[c.u0]);
                             const i32 sy = window_origin_upper_left ? sc_y : (static_cast<i32>(cur_fb_h) - (sc_y + sc_h));
                             const i32 cx = std::max(0, sc_x);
                             const i32 cy = std::max(0, sy);
@@ -3595,6 +3973,7 @@ struct NvnVulkanEngine {
                             transition_tex(frame_cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                             transition_tex(frame_cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
                             dst.backing->is_gpu_written = true;
+                            dst.backing->is_finished = src.is_scene ? src.backing->is_finished : src.more_light;
 
                             const VkRect2D from = scaled_rect(src.backing->scale, cp.r0.x, cp.r0.y, sw, sh);
                             const VkRect2D to = scaled_rect(dst.backing->scale, cp.r1.x, cp.r1.y, dw, dh);
@@ -3629,6 +4008,20 @@ struct NvnVulkanEngine {
                                                1, &bl, filt);
                             } else if (src.vk_format == dst.vk_format) {
                                 copy({std::min(from.extent.width, to.extent.width), std::min(from.extent.height, to.extent.height)});
+                            }
+
+                            if (hdr && !scene_light && !dst.more_light && is_screen_picture(src) && is_screen_picture(dst) && same_scale &&
+                                from.offset.x == 0 && from.offset.y == 0 && to.offset.x == 0 && to.offset.y == 0 && sw == dw && sh == dh &&
+                                sw == static_cast<i32>(src.width) && sh == static_cast<i32>(src.height)) {
+                                if (const auto light = src.more_light ? src.backing : light_behind(src)) {
+                                    if (is_held_copy(*dst.backing) && light != held_picture.backing && has_held_picture(src)) {
+                                        keep_light(frame_cmd, light, held_picture);
+                                        set_light_behind(*dst.backing, held_picture.backing);
+                                    } else {
+                                        set_light_behind(*dst.backing, light);
+                                        last_copy = &dst;
+                                    }
+                                }
                             }
 
                             // Zero-stall async GPU->CPU readback for linear CPU-mapped targets (exposure 32x32, depth R32F)!
@@ -3674,8 +4067,11 @@ struct NvnVulkanEngine {
                     case CmdKind::DrawArrays: {
                         VkPipeline pipe = VK_NULL_HANDLE;
                         if (prepare_draw(c.u0, pipe)) {
-                            vkCmdDraw(frame_cmd, c.u2, 1, c.u1, 0);
+                            const auto draw = [&] { vkCmdDraw(frame_cmd, c.u2, 1, c.u1, 0); };
+                            draw();
+                            draw_not_under_black(draw);
                             note_draw(c.u1, c.u2);
+                            draw_with_light(c.u0, draw);
                             draw_count.fetch_add(1, std::memory_order_relaxed);
                         }
                         break;
@@ -3699,8 +4095,11 @@ struct NvnVulkanEngine {
                                     const u64 roff = ring_upload_cached(c.a0, hptr, cpy, 16ULL);
                                     vkCmdBindIndexBuffer(frame_cmd, ring_buf, roff, itype);
                                 }
-                                vkCmdDrawIndexed(frame_cmd, c.u2, 1, 0, c.i[0], 0);
+                                const auto draw = [&] { vkCmdDrawIndexed(frame_cmd, c.u2, 1, 0, c.i[0], 0); };
+                                draw();
+                                draw_not_under_black(draw);
                                 note_draw(c.a0 ^ u64{static_cast<u32>(c.i[0])} << 32, c.u2);
+                                draw_with_light(c.u0, draw);
                                 draw_count.fetch_add(1, std::memory_order_relaxed);
                             }
                         }
@@ -3749,24 +4148,11 @@ struct NvnVulkanEngine {
         const u32 steps = halvings(p.size, vk.swapchain_extent());
         for (u32 step = 0; step < steps; ++step) {
             if (step == half_pictures.size()) {
-                auto bk = std::make_unique<VkImageBacking>();
-                auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
-                ici.imageType = VK_IMAGE_TYPE_2D;
-                ici.format = p.format;
-                ici.extent = {p.size.width >> (step + 1), p.size.height >> (step + 1), 1};
-                ici.mipLevels = ici.arrayLayers = 1;
-                ici.samples = VK_SAMPLE_COUNT_1_BIT;
-                ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-                if (p.format == LightOutput::kPicture) ici.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-                if (vkCreateImage(vk.device(), &ici, nullptr, &bk->image) != VK_SUCCESS) return p;
-                bk->dev = vk.device();
-                bk->pool = &image_memory;
-                VkMemoryRequirements req{};
-                vkGetImageMemoryRequirements(bk->dev, bk->image, &req);
-                bk->memory = image_memory.allocate(vk, req, false);
-                if (bk->memory.memory == VK_NULL_HANDLE) return p;
-                vkBindImageMemory(bk->dev, bk->image, bk->memory.memory, bk->memory.offset);
-                half_pictures.push_back(std::move(bk));
+                const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                                (p.format == LightOutput::kPicture ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u);
+                auto half = make_picture(p.format, {p.size.width >> (step + 1), p.size.height >> (step + 1)}, usage);
+                if (!half) return p;
+                half_pictures.push_back(std::move(half));
             }
             p.halves.push_back(half_pictures[step]->image);
         }

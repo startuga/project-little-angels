@@ -53,6 +53,7 @@ struct CompiledShader {
     u32 tex_slots = 0;       // bit S set if it reads the handle of texture S, the first 32 that a draw can have bound
     u32 input_attr_mask = 0; // generic attributes 0..31 read
     u32 output_attr_mask = 0;// generic attributes 0..31 written (VS) or RT mask (FS)
+    bool joins_picture = false; // it makes the finished picture out of the 3D scene, texture 0
     u32 num_insns = 0;
     u32 num_unsupported = 0;
     std::vector<u64> unsupported_insns;
@@ -66,6 +67,7 @@ struct CompiledShader {
 // Optional sharper_textures makes a Fragment Shader look at kSharperTexture in the handles of its textures.
 // Optional clean_shadows makes a Fragment Shader that draws the shadows of the sun draw none that a surface makes on itself.
 // Optional more_light makes a Fragment Shader look at the last two PushValues.
+// Optional scene_light makes the one that `joins_picture` take a scene with more light than white, and leave all of it in the picture.
 bool compile_maxwell_to_spirv(
     const u8* ctrl_data,
     std::size_t ctrl_size,
@@ -79,6 +81,7 @@ bool compile_maxwell_to_spirv(
     u32 extra_outputs = 0,
     bool sharper_textures = false,
     bool clean_shadows = false,
-    bool more_light = false);
+    bool more_light = false,
+    bool scene_light = false);
 
 }  // namespace b2::gfx

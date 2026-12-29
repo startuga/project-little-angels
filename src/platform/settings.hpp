@@ -68,6 +68,7 @@ struct Settings {
     u32 hdr_picture = 0;  // White of the picture, in nits. 0 = that of the other programs.
     u32 hdr_hud = 0;      // White of the HUD, in nits. 0 = that of the picture.
     bool hdr_srgb_gamma = false;  // As Windows shows the other programs in HDR, and not 2.2 as a TV
+    bool hdr_highlights = false;  // What is brighter than white keeps its shapes also in the 3D scene, and not only its light
     bool gpu_texture_decoding = false;
 
     u32 volume = 100;  // Percent

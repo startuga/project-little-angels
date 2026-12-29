@@ -228,6 +228,12 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
     if (is("video", "hdr_peak_brightness")) return parse_nits(value, "auto", s.hdr_peak);
     if (is("video", "hdr_picture_brightness")) return parse_nits(value, "auto", s.hdr_picture);
     if (is("video", "hdr_hud_brightness")) return parse_nits(value, "picture", s.hdr_hud);
+    if (is("video", "hdr_highlights")) {
+        const bool detailed = same_text(value, "detailed");
+        if (!detailed && !same_text(value, "original")) return false;
+        s.hdr_highlights = detailed;
+        return true;
+    }
     if (is("video", "hdr_gamma")) {
         const bool srgb = same_text(value, "srgb");
         if (!srgb && value != "2.2") return false;
@@ -414,6 +420,10 @@ hdr_hud_brightness = picture
 ; How the values of the picture become light: 2.2, as on the screens the game was made for, or srgb, as Windows shows the other
 ; programs while HDR is on. They differ mostly in the dark tones, which srgb makes a little lighter.
 hdr_gamma = 2.2
+; The sun, fire and other things brighter than white. With original they are cut at white before the light around them is added,
+; as the game does. With detailed they keep their shapes and colors. The graphics card needs more time and more memory for it,
+; about 1.5 GB with an internal_resolution of 7680x4320 and 0.4 GB with 3840x2160. If something looks wrong, go back to original.
+hdr_highlights = original
 ; Who decodes the textures that a graphics card of a PC cannot read as they are: cpu or gpu. The picture is the same with
 ; both. With gpu the screen stays black for less time when an area loads, most of all with a CPU of few cores. An old or
 ; integrated graphics card can take longer than the CPU. If something looks wrong, go back to cpu.

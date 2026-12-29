@@ -187,6 +187,7 @@ constexpr u32 GLSL_Ceil = 9;
 [[maybe_unused]] constexpr u32 GLSL_Fract = 10;
 constexpr u32 GLSL_Sin = 13;
 constexpr u32 GLSL_Cos = 14;
+constexpr u32 GLSL_Pow = 26;
 constexpr u32 GLSL_Exp2 = 29;
 constexpr u32 GLSL_Log2 = 30;
 constexpr u32 GLSL_Sqrt = 31;
@@ -782,6 +783,8 @@ struct ShaderState {
     u32 tex_slots = 0;
     bool sharper_textures = false;
     bool clean_shadows = false;
+    bool joins_picture = false, scene_light = false;
+    u32 beyond_white_var = 0;  // See cut_scene
     u32 t_v2i = 0;
     u32 filter_type = 0;                     // Of the two functions that follow, which are there once a texture needs them
     u32 sharper_filter = 0, own_shadow = 0;
@@ -1255,6 +1258,40 @@ struct ShaderState {
         const u32 too_much = op(spv::OpFOrdGreaterThanEqual, sb.t_bool_, {nearer, mul(most, size_of(area))});
         const u32 moved = add(axis(texel, 0), op(spv::OpSelect, f32, {too_much, most, div(nearer, size_of(area))}));
         return op(spv::OpCompositeInsert, v4, {moved, texel, 0});
+    }
+
+    // Three shaders of the game make the finished picture. They read the 3D scene, the glow of what shines and, once for each
+    // color, a curve for the tones. One of them also reads waves, for the places under water, and another one a picture that it puts
+    // on top. Some surfaces have as many textures, but these three only get their place in the picture from the vertices.
+    static constexpr u32 kSceneSlot = 0, kGlowSlot = 1, kCurveSlot = 2;
+    static bool finds_joining(const std::vector<DecodedInsn>& insns) {
+        constexpr u32 kFirstInput = 0x80;
+        u32 reads[3]{}, others = 0, inputs = 0;
+        for (const DecodedInsn& i : insns) {
+            if (bits(i.raw, 63, 56) == 0xE0u && bits(i.raw, 37, 28) >= kFirstInput) ++inputs;  // IPA
+            if ((bits(i.raw, 63, 52) & 0xFE0u) != 0xD80u) continue;
+            const u32 slot = slot_of(bits(i.raw, 48, 36));
+            ++(slot < 3 ? reads[slot] : others);
+        }
+        return reads[kSceneSlot] == 1 && reads[kGlowSlot] == 1 && reads[kCurveSlot] == 3 && others <= 1 && inputs <= 2;
+    }
+
+    // That curve ends at white, so it gets the scene cut there, as on the console. How much more light the scene has is kept for
+    // what comes out of the curve. All the colors get the same, and so they stay the ones of the game. The game adds up its light
+    // in the numbers of the picture, where twice as much is almost five times the light on the screen, and a fire or the sun would
+    // all be at the end of what a screen can show. So above white these numbers are taken as light.
+    u32 cut_scene(u32 texel) {
+        const u32 f32 = sb.t_f32_, v4 = sb.t_v4f_;
+        const auto all = [&](u32 a) { return op(spv::OpCompositeConstruct, v4, {a, a, a, a}); };
+        const u32 whole = sb.glsl2(v4, spv::GLSL_NMax, texel, all(sb.c_f0_)), cut = sb.glsl2(v4, spv::GLSL_FMin, whole, all(sb.c_f1_));
+        const u32 weights = op(spv::OpCompositeConstruct, v4, {sb.const_f32(0.2126f), sb.const_f32(0.7152f), sb.const_f32(0.0722f), sb.c_f0_});
+        const auto brightness = [&](u32 color) { return sb.glsl2(f32, spv::GLSL_FMax, op(spv::OpDot, f32, {color, weights}), sb.const_f32(1e-6f)); };
+        const u32 times = op(spv::OpFDiv, f32, {brightness(whole), brightness(cut)});
+        SpirvBuilder::emit_op(sb.body_, spv::OpStore, {beyond_white_var, sb.f32_to_u32(sb.glsl2(f32, spv::GLSL_Pow, times, sb.const_f32(1 / 2.2f)))});
+        return cut;
+    }
+    u32 beyond_white(u32 texel) {
+        return op(spv::OpVectorTimesScalar, sb.t_v4f_, {texel, sb.u32_to_f32(op(spv::OpLoad, sb.t_u32_, {beyond_white_var}))});
     }
 
     // See PushValues
@@ -2394,6 +2431,10 @@ struct ShaderState {
                 const u32 filter = is_sharper ? ensure_sharper_filter() : clean_shadows && slot_of(cbuf_off) == kShadowSlot ? ensure_own_shadow() : 0;
                 if (filter) texel = op(spv::OpFunctionCall, sb.t_v4f_, {filter, coord, texel, load_cbuf_u32(2, cbuf_off)});
             }
+            if (joins_picture && scene_light) {
+                if (slot_of(cbuf_off) == kSceneSlot) texel = cut_scene(texel);
+                if (slot_of(cbuf_off) == kCurveSlot) texel = beyond_white(texel);
+            }
 
             begin_pred();
 
@@ -2539,7 +2580,8 @@ bool compile_maxwell_to_spirv(
     u32 extra_outputs,
     bool sharper_textures,
     bool clean_shadows,
-    bool more_light) {
+    bool more_light,
+    bool scene_light) {
     out = CompiledShader{};
     if (!ctrl_data || ctrl_size < 0x720 || !gpu_data || gpu_size < 0x90) {
         err = "Invalid NVN shader control/code buffer";
@@ -2610,6 +2652,8 @@ bool compile_maxwell_to_spirv(
     }
 
     st.clean_shadows = clean_shadows && st.reads_shadows(insns);
+    st.joins_picture = st.stage == MaxwellStage::Fragment && st.finds_joining(insns);
+    st.scene_light = scene_light;
 
     // Split into basic blocks if any BRA or SYNC really jumps (self-branch padding after EXIT does not count)
     st.sync_targets = resolve_sync_targets(insns, st.sync_complete);
@@ -2661,6 +2705,10 @@ bool compile_maxwell_to_spirv(
         st.iface_vars.push_back(st.pointsize_var);
         st.pointsize_fn_var = st.sb.alloc_id();
         SpirvBuilder::emit_op(st.sb.func_entry_, spv::OpVariable, {st.sb.t_ptr_fn_u32_, st.pointsize_fn_var, spv::SCFunction});
+    }
+    if (st.joins_picture && scene_light) {
+        st.beyond_white_var = st.sb.alloc_id();
+        SpirvBuilder::emit_op(st.sb.func_entry_, spv::OpVariable, {st.sb.t_ptr_fn_u32_, st.beyond_white_var, spv::SCFunction});
     }
     if (st.use_loop) {
         st.pc_var = st.sb.alloc_id();
@@ -2788,6 +2836,7 @@ bool compile_maxwell_to_spirv(
     out.cbuf_reads = st.cbuf_reads;
     out.tex_used = st.tex_used;
     out.tex_slots = st.tex_slots;
+    out.joins_picture = st.joins_picture;
     for (const auto& [loc, _] : st.in_attr_vars) {
         if (loc < 32) out.input_attr_mask |= (1u << loc);
     }
