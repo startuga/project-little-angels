@@ -1,5 +1,6 @@
 #include "gfx/nvn_vulkan.hpp"
 
+#include "gfx/ambient_occlusion.hpp"
 #include "gfx/gpu_caps.hpp"
 #include "gfx/image_memory.hpp"
 #include "gfx/button_pictures.hpp"
@@ -482,6 +483,7 @@ struct NvnSampler {
 constexpr u32 kFirstSharpSampler = 3328;
 constexpr u32 kFirstLargerPicture = 12288;
 constexpr u32 kCutPictures = 4, kLightPlaces = 5, kFirstCutPicture = kFirstLargerPicture - kLightPlaces;
+constexpr u32 kShadePlace = kFirstCutPicture - 1;  // Of the picture of AmbientOcclusion
 // Only what the game draws flat over the picture has vertices of this size, in bytes
 constexpr u32 kInterfaceVertex = 48;
 constexpr u32 kPlainVertex = 12;  // Of the effects over the whole picture and of the recorded movies
@@ -685,6 +687,7 @@ struct NvnVulkanEngine {
     };
     std::array<LightPlace, kLightPlaces> light_places;  // In the places of `cut_pictures`: the three pictures of the window and these two
     ButtonPictures button_pictures;
+    AmbientOcclusion ambient_occlusion;
     TextureDecoder texture_decoder;  // Only started when the graphics card is chosen for it
     bool initialized = false;
     bool window_origin_upper_left = false;  // NVN default 0 = LOWER_LEFT
@@ -1252,7 +1255,8 @@ struct NvnVulkanEngine {
         if (shape.width == 0) shape = shape_of_screen(vk.swapchain_extent().width, vk.swapchain_extent().height);
         const VkPhysicalDeviceLimits& limits = vk.limits();
         const u32 widest = std::min({limits.maxImageDimension2D, limits.maxFramebufferWidth, limits.maxViewportDimensions[0]});
-        const u32 pictures = screen_pictures(cfg.hdr != platform::Hdr::Off, cfg.hdr_highlights);
+        const u32 pictures = screen_pictures(cfg.hdr != platform::Hdr::Off, cfg.hdr_highlights) +
+                             (cfg.ambient_occlusion != platform::AmbientOcclusion::Off ? AmbientOcclusion::pictures_for(cfg.internal_height) : 0);
         screen_scale = largest_internal_size(cfg.internal_height, shape, widest, vk.card_memory(), pictures);
         if (screen_scale.wide()) rt::g_game_options.wider = screen_scale.wider();
         if (screen_scale != PictureScale{}) {
@@ -1588,6 +1592,12 @@ struct NvnVulkanEngine {
 
         if (cfg.sharper_textures) std::fprintf(stderr, "[b2_gfx] Texture quality: enhanced\n");
         if (cfg.clean_shadows) std::fprintf(stderr, "[b2_gfx] Shadow patches: fixed\n");
+        if (cfg.ambient_occlusion != platform::AmbientOcclusion::Off) {
+            const bool started = ambient_occlusion.start(vk, image_memory, cfg.ambient_occlusion, {screen_scale.width, screen_scale.height}, ring_buf);
+            if (started) write_picture_slot(kShadePlace, ambient_occlusion.result());
+            std::fprintf(stderr, "[b2_gfx] Ambient occlusion: %s\n", !started ? "off, because this graphics card cannot make it"
+                                                                              : cfg.ambient_occlusion == platform::AmbientOcclusion::GtVbao ? "GTVBAO" : "XeGTAO");
+        }
         start_hud_quality();
         if (cfg.gpu_texture_decoding) {
             const bool started = texture_decoder.start(vk, ring_buf, kRingSliceSize);
@@ -1622,6 +1632,7 @@ struct NvnVulkanEngine {
         larger_pictures.stop();
         button_pictures.stop();
         texture_decoder.stop();
+        ambient_occlusion.stop();
         light_output.stop();
 
         for (auto& [_, p] : pipeline_cache) vkDestroyPipeline(dev, p, nullptr);
@@ -2412,7 +2423,7 @@ struct NvnVulkanEngine {
         gpu_sz = std::clamp<std::size_t>(sph_off + 0x50 + code_sz + 0x400, 0x400, 0x40000);
         return compile_maxwell_to_spirv(g_mem_base + st.ctrl_va, 0x1000, g_mem_base + st.gpu_data, gpu_sz,
                                         out, err, uint_attr_mask, sint_attr_mask, fs_rt_mask, extra_outputs, nvn_config().sharper_textures,
-                                        nvn_config().clean_shadows, hdr, scene_light);
+                                        nvn_config().clean_shadows, hdr, scene_light, ambient_occlusion.ready());
     }
 
     // Starts compiling a shader the game has just loaded. The SPIR-V depends a little on how it is drawn, so this takes
@@ -2771,6 +2782,7 @@ struct NvnVulkanEngine {
         }
         vkResetDescriptorPool(dev, frame_ubo_pool, 0);
         if (texture_decoder.ready()) texture_decoder.begin(cur_slot);
+        if (ambient_occlusion.ready()) ambient_occlusion.begin(cur_slot);
         vkResetCommandBuffer(frame_cmd, 0);
         ring_cursor = ring_slice_base;
 
@@ -3068,7 +3080,11 @@ struct NvnVulkanEngine {
         Place cur_place = Place::Whole;
         bool draws_interface = false;  // Only looked at with a better `hud_quality`
         bool draws_solid = false;      // Only looked at with `sharper_textures`
+        bool has_shade = false, sees_shade = false;  // Whether the depth of the scene still is the one that `ambient_occlusion` had, and it is for this draw
         const auto in_the_middle = [](Place place) { return place == Place::Middle || place == Place::Movie; };
+        const auto is_scene_size = [this](const NvnTexture* texture) {
+            return texture && texture->backing && texture->width == kGameWidth && texture->height == kGameHeight && texture->backing->scale == screen_scale;
+        };
         const auto is_wide_picture = [](const NvnTexture* texture) { return texture && texture->backing && texture->backing->scale.wide(); };
         auto place_of_draw = [&]() -> Place {
             if (!cur_scale.wide() || cur_fb_w != kGameWidth || cur_fb_h != kGameHeight || cur_ds.depth_test() || cur_num_streams == 0) return Place::Whole;
@@ -3360,6 +3376,13 @@ struct NvnVulkanEngine {
                 if (solid_now != draws_solid) fs_state.tex_dirty = true;
                 draws_solid = solid_now;
             }
+            if (ambient_occlusion.ready()) {
+                // Not for what takes a part of the light that is already there, because it would do so twice
+                constexpr u8 kOneMinusAlpha = 6;
+                const bool shade_now = has_shade && is_scene_size(cur_ds_tex) && (!(cur_color.blend_enables & 1u) || cur_blends[0].dst_c == kOneMinusAlpha);
+                if (shade_now != sees_shade) fs_state.tex_dirty = true;
+                sees_shade = shade_now;
+            }
             if (const DrawLight light = light_of_draw(); light != cur_light) {
                 cur_light = light;
                 dyn_pc_dirty = true;
@@ -3505,6 +3528,11 @@ struct NvnVulkanEngine {
                                 if (taken && taken->backing.get() == light_copy) handles[i] = (handles[i] & ~u64{kMaxBindlessTextures - 1u}) | light_from;
                             }
                             std::memcpy(ring_mapped + ring_off + 0x20u, handles.data(), sizeof handles);
+                            if (sees_shade && set_idx == 1) {
+                                const float part = 1.0f / static_cast<float>(ambient_occlusion.pixels());
+                                std::memcpy(ring_mapped + ring_off + kShadeWord * 4u, &kShadePlace, 4);
+                                std::memcpy(ring_mapped + ring_off + kShadePartWord * 4u, &part, 4);
+                            }
                             sb.cached_c2_off = ring_off;
                             sb.tex_dirty = false;
                         } else {
@@ -3632,6 +3660,25 @@ struct NvnVulkanEngine {
                 if (fs.compiled.cbuf_mask >> bank & 1u) bound.bank[1][bank] = fs_state.values[bank];
             }
             values->add_draw(kind, mesh, count <= 6, bound, vs.compiled.cbuf_reads, fs.compiled.cbuf_reads);
+        };
+
+        // Between the depth of the 3D scene and its colors, the game turns that depth into its own units, in a picture of the same size
+        const auto shade_scene = [&] {
+            if (!ambient_occlusion.ready() || cur_num_rts != 1 || cur_rts[0]->vk_format != VK_FORMAT_R32_SFLOAT || !is_scene_size(cur_rts[0])) return;
+            if (fs_state.prog_stage->compiled.tex_slots != 1u || !fs_state.tex_handles[0]) return;
+            const NvnTexture* depth = bound_tex_slots[handle_tex_slot(fs_state.tex_handles[0])];
+            if (!is_scene_size(depth) || !depth->is_depth || depth->backing->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return;
+            constexpr u32 kCameraBank = 4;
+            const auto& camera = fs_state.ubos[kCameraBank - 3];
+            const u8* hptr = nullptr;
+            u64 avail = 0;
+            if (!camera.gpu_addr || !resolve_gpu_addr(camera.gpu_addr, hptr, avail)) return;
+            const u64 size = std::min<u64>({camera.size, avail, 65536ULL});
+            if (size < AmbientOcclusion::kCameraSize) return;
+            end_rendering();
+            // The same place that the draw had them in, where the presenter changes them for the pictures between two
+            has_shade = ambient_occlusion.make(frame_cmd, depth->sample_view, ring_upload_cached(camera.gpu_addr, hptr, size, 256ULL));
+            dyn_pc_dirty = true;
         };
 
         // Replay all submitted command handles in order
@@ -3966,6 +4013,7 @@ struct NvnVulkanEngine {
                             VkClearDepthStencilValue dsv{c.f[0], c.u1};
                             VkImageAspectFlags asp = 0;
                             if (cur_ds_tex->is_depth && c.u0) asp |= VK_IMAGE_ASPECT_DEPTH_BIT;
+                            if (is_scene_size(cur_ds_tex)) has_shade = false;
                             if (cur_ds_tex->is_stencil && c.u2) asp |= VK_IMAGE_ASPECT_STENCIL_BIT;
                             if (asp != 0) {
                                 VkImageSubresourceRange rng{asp, 0, cur_ds_tex->levels, 0, cur_ds_tex->array_layers};
@@ -4104,6 +4152,7 @@ struct NvnVulkanEngine {
                             draw_not_under_black(draw);
                             note_draw(c.u1, c.u2);
                             draw_with_light(c.u0, draw);
+                            shade_scene();
                             draw_count.fetch_add(1, std::memory_order_relaxed);
                         }
                         break;
@@ -4134,6 +4183,7 @@ struct NvnVulkanEngine {
                                     bind_indices();  // The command buffer may be a new one: see flush_mid_submit
                                     draw();
                                 });
+                                shade_scene();
                                 draw_count.fetch_add(1, std::memory_order_relaxed);
                             }
                         }

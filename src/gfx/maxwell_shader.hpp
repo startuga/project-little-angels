@@ -44,6 +44,10 @@ static_assert((kMaxBindlessSamplers & (kMaxBindlessSamplers - 1u)) == 0u);
 inline constexpr u32 kSharperTexture = kMaxBindlessTextures;
 static_assert(kSharperTexture < 1u << 20);
 
+// In the bank of the handles, after those that a draw can have: the place of the picture of AmbientOcclusion, or 0 without one, and the
+// part of a pixel of it that a pixel of the scene is
+inline constexpr u32 kShadeWord = 0x120 / 4, kShadePartWord = kShadeWord + 1;
+
 struct CompiledShader {
     MaxwellStage stage = MaxwellStage::Unknown;
     std::vector<u32> spirv;
@@ -68,6 +72,7 @@ struct CompiledShader {
 // Optional clean_shadows makes a Fragment Shader that draws the shadows of the sun draw none that a surface makes on itself.
 // Optional more_light makes a Fragment Shader look at the last two PushValues.
 // Optional scene_light makes the one that `joins_picture` take a scene with more light than white, and leave all of it in the picture.
+// Optional ambient_occlusion makes a Fragment Shader of a material look at kShadeWord, and take away light before it adds the fog.
 bool compile_maxwell_to_spirv(
     const u8* ctrl_data,
     std::size_t ctrl_size,
@@ -82,6 +87,7 @@ bool compile_maxwell_to_spirv(
     bool sharper_textures = false,
     bool clean_shadows = false,
     bool more_light = false,
-    bool scene_light = false);
+    bool scene_light = false,
+    bool ambient_occlusion = false);
 
 }  // namespace b2::gfx

@@ -28,6 +28,7 @@ struct NvnBackendConfig {
     u32 shadow_scale = 1;       // Times the size of the shadows of the game
     bool clean_shadows = false;  // Surfaces almost in line with the light of the sun make no shadow on themselves
     u32 anisotropy = 1;         // Anisotropic filtering of the textures of the world, up to 16; 1 keeps the one of the game
+    b2::platform::AmbientOcclusion ambient_occlusion = b2::platform::AmbientOcclusion::Off;  // The shade that things make where they are close together
     b2::platform::HudQuality hud_quality = b2::platform::HudQuality::Original;
     b2::platform::ButtonIcons button_icons = b2::platform::ButtonIcons::Original;  // Pictures of buttons that the game shows
     bool sharper_textures = false;  // Textures of the world that are drawn larger than they are get a better filter than the one of the card

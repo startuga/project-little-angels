@@ -62,6 +62,7 @@ constexpr u32 OpImageSampleImplicitLod = 87;
 constexpr u32 OpImageSampleExplicitLod = 88;
 constexpr u32 OpImageSampleDrefImplicitLod = 90;
 constexpr u32 OpImageSampleDrefExplicitLod = 91;
+constexpr u32 OpImageFetch = 95;
 constexpr u32 OpImageGather = 96;
 constexpr u32 OpImageQuerySizeLod = 103;
 constexpr u32 OpConvertFToU = 109;
@@ -784,6 +785,8 @@ struct ShaderState {
     bool sharper_textures = false;
     bool clean_shadows = false;
     bool joins_picture = false, scene_light = false;
+    std::set<u32> fogged;  // See find_fog
+    u32 open_light = 0;    // See write_shade
     u32 beyond_white_var = 0;  // See cut_scene
     u32 t_v2i = 0;
     u32 filter_type = 0;                     // Of the two functions that follow, which are there once a texture needs them
@@ -1294,6 +1297,101 @@ struct ShaderState {
         return op(spv::OpVectorTimesScalar, sb.t_v4f_, {texel, sb.u32_to_f32(op(spv::OpLoad, sb.t_u32_, {beyond_white_var}))});
     }
 
+    // Where the materials of the game add the fog, which is almost the last thing that they do: (color - fog) * part + fog, once for
+    // each color. The color before that is the first operand. Without all three there is nothing here.
+    static std::set<u32> find_fog(const std::vector<DecodedInsn>& insns) {
+        constexpr u32 kFogBank = 9, kFogWord = 4, kNoRegister = 255;
+        const auto from_fog = [](u64 raw, u32 color) { return bits(raw, 38, 34) == kFogBank && bits(raw, 33, 20) == kFogWord + color; };
+        // An FFMA that adds the color of the fog, or takes it away: from the bank or from a register with it
+        const auto adds_fog = [&](std::size_t at, u32 color, bool negative) {
+            const u64 raw = insns[at].raw;
+            const u32 kind = bits(raw, 63, 52);
+            if ((kind & 0xFFCu) == 0x518u) return from_fog(raw, color) && bit(raw, 49) == negative;
+            if (((kind & 0xFFCu) != 0x598u && (kind & 0xFFCu) != 0x498u) || bit(raw, 49) != negative || bits(raw, 46, 39) == kNoRegister) return false;
+            while (at-- > 0) {
+                if (bits(insns[at].raw, 63, 48) == 0x4C98u && bits(insns[at].raw, 7, 0) == bits(raw, 46, 39)) return from_fog(insns[at].raw, color);  // MOV
+            }
+            return false;
+        };
+        std::set<u32> found;
+        for (u32 color = 0; color < 3; ++color) {
+            for (std::size_t i = insns.size(); i-- > 0;) {
+                const u64 raw = insns[i].raw;
+                if (!adds_fog(i, color, false) || bit(raw, 48)) continue;
+                std::size_t without = i;
+                while (without-- > 0 && !(bits(insns[without].raw, 7, 0) == bits(raw, 15, 8) && adds_fog(without, color, true))) {}
+                if (without >= i) return {};
+                found.insert(insns[i].byte_off);
+                break;
+            }
+        }
+        return found.size() == 3 ? found : std::set<u32>{};
+    }
+
+    // The part of the light from all around that gets to this point. See AmbientOcclusion: x of its picture is the part, and y the depth of
+    // the point that it is for. What is not that point keeps all its light, like something transparent before it.
+    u32 write_shade(u32 place, u32 in_picture) {
+        constexpr float kSame = 0.01f;  // Of the depth
+        const u32 f32 = sb.t_f32_, v2 = sb.t_v2f_, v4 = sb.t_v4f_;
+        const auto num = [&](float v) { return sb.const_f32(v); };
+        const auto add = [&](u32 a, u32 b) { return op(spv::OpFAdd, f32, {a, b}); };
+        const auto sub = [&](u32 a, u32 b) { return op(spv::OpFSub, f32, {a, b}); };
+        const auto mul = [&](u32 a, u32 b) { return op(spv::OpFMul, f32, {a, b}); };
+        const auto axis = [&](u32 v, u32 i) { return op(spv::OpCompositeExtract, f32, {v, i}); };
+        const auto both = [&](u32 a) { return op(spv::OpCompositeConstruct, v2, {a, a}); };
+
+        const u32 part = load_cbuf_f32(2, kShadePartWord), nearness = axis(in_picture, 3);
+        const u32 at = op(spv::OpVectorTimesScalar, v2, {op(spv::OpFSub, v2, {op(spv::OpCompositeConstruct, v2, {axis(in_picture, 0), axis(in_picture, 1)}), both(num(0.5f))}), part});
+        const u32 first = sb.glsl1(v2, spv::GLSL_Floor, at), way = op(spv::OpFSub, v2, {at, first});
+        const u32 image = emit_image(place, sb.t_img2d_, sb.t_ptr_img2d_, sb.tex2d_arr_var_);
+        const u32 last = op(spv::OpFSub, v2, {emit_size(image), both(sb.c_f1_)});
+        u32 light = sb.c_f0_, all = sb.c_f0_;
+        for (u32 i = 0; i < 4; ++i) {
+            const u32 x = i & 1u, y = i >> 1;
+            const u32 pixel = sb.glsl2(v2, spv::GLSL_FMin, op(spv::OpFAdd, v2, {first, op(spv::OpCompositeConstruct, v2, {num(static_cast<float>(x)), num(static_cast<float>(y))})}), last);
+            const u32 read = op(spv::OpImageFetch, v4, {image, op(spv::OpConvertFToS, t_v2i, {pixel}), 0x2u /* Lod */, sb.const_i32(0)});
+            const u32 share = mul(x ? axis(way, 0) : sub(sb.c_f1_, axis(way, 0)), y ? axis(way, 1) : sub(sb.c_f1_, axis(way, 1)));
+            const u32 away = sb.glsl1(f32, spv::GLSL_FAbs, sub(mul(axis(read, 1), nearness), sb.c_f1_));
+            const u32 weight = mul(share, sb.glsl3(f32, spv::GLSL_FClamp, sub(num(2.0f), mul(away, num(1.0f / kSame))), sb.c_f0_, sb.c_f1_));
+            light = add(light, mul(weight, axis(read, 0)));
+            all = add(all, weight);
+        }
+        const u32 mean = op(spv::OpFDiv, f32, {light, sb.glsl2(f32, spv::GLSL_FMax, all, num(1e-4f))});
+        const u32 open = sb.glsl3(f32, spv::GLSL_FMix, sb.c_f1_, mean, sb.glsl3(f32, spv::GLSL_FClamp, mul(all, num(4.0f)), sb.c_f0_, sb.c_f1_));
+        return op(spv::OpCompositeConstruct, v4, {open, open, open, open});
+    }
+    void find_shade() {
+        sb.ensure_bindless_textures();
+        const u32 function = add_filter([&](u32, u32 in_picture, u32 place) {
+            const u32 yes = sb.alloc_id(), no = sb.alloc_id();
+            const u32 some = op(spv::OpINotEqual, sb.t_bool_, {place, sb.c_u0_});
+            SpirvBuilder::emit_op(sb.body_, spv::OpSelectionMerge, {no, 0});
+            SpirvBuilder::emit_op(sb.body_, spv::OpBranchConditional, {some, yes, no});
+            SpirvBuilder::emit_op(sb.body_, spv::OpLabel, {yes});
+            SpirvBuilder::emit_op(sb.body_, spv::OpReturnValue, {write_shade(place, in_picture)});
+            SpirvBuilder::emit_op(sb.body_, spv::OpLabel, {no});
+            return op(spv::OpCompositeConstruct, sb.t_v4f_, {sb.c_f1_, sb.c_f1_, sb.c_f1_, sb.c_f1_});
+        });
+        const u32 in_picture = op(spv::OpLoad, sb.t_v4f_, {ensure_fragcoord()});
+        const u32 unused = op(spv::OpCompositeConstruct, sb.t_v2f_, {sb.c_f0_, sb.c_f0_});
+        const u32 shade = op(spv::OpFunctionCall, sb.t_v4f_, {function, unused, in_picture, load_cbuf_u32(2, kShadeWord)});
+        open_light = op(spv::OpCompositeExtract, sb.t_f32_, {shade, 0});
+    }
+    // One color of a material without its fog, with less light. What is bright gets a part of the light back from what is around it,
+    // which is as bright: the numbers for that are from "Practical Real-Time Strategies for Accurate Indirect Occlusion", Jimenez et
+    // al. 2016. They are for light, and the game adds up its light in the numbers of the picture, so it goes there and back.
+    u32 shaded(u32 without_fog, u32 fog) {
+        const u32 f32 = sb.t_f32_;
+        const auto num = [&](float v) { return sb.const_f32(v); };
+        const auto fma = [&](u32 a, u32 b, u32 c) { return sb.glsl3(f32, spv::GLSL_Fma, a, b, c); };
+        const u32 color = op(spv::OpFAdd, f32, {without_fog, fog});
+        const u32 seen = sb.glsl3(f32, spv::GLSL_FClamp, color, sb.c_f0_, sb.c_f1_), bright = op(spv::OpFMul, f32, {seen, seen});
+        const u32 a = fma(bright, num(2.0404f), num(-0.3324f)), b = fma(bright, num(-4.7951f), num(0.6417f)), c = fma(bright, num(2.7552f), num(0.6903f));
+        const u32 part = op(spv::OpFMul, f32, {fma(fma(open_light, a, b), open_light, c), open_light});
+        const u32 light = sb.glsl2(f32, spv::GLSL_FMin, sb.glsl2(f32, spv::GLSL_FMax, part, open_light), sb.c_f1_);
+        return fma(color, op(spv::OpFSub, f32, {sb.glsl1(f32, spv::GLSL_Sqrt, light), sb.c_f1_}), without_fog);
+    }
+
     // See PushValues
     void to_picture_with_light(u32 (&color)[4]) {
         const u32 f32 = sb.t_f32_;
@@ -1768,7 +1866,8 @@ struct ShaderState {
             const bool neg_ab = bit(insn, 48);
             const bool neg_c = bit(insn, 49);
             const bool sat = bit(insn, 50);
-            const u32 a_use = neg_ab ? apply_fmod(a_f, false, true) : a_f;
+            u32 a_use = neg_ab ? apply_fmod(a_f, false, true) : a_f;
+            if (open_light && fogged.contains(d.byte_off)) a_use = shaded(a_f, c_f);
             const u32 c_use = neg_c ? apply_fmod(c_f, false, true) : c_f;
             const u32 res = sb.glsl3(sb.t_f32_, spv::GLSL_Fma, a_use, b_f, c_use);
             write_rf(rd, apply_fsat(res, sat));
@@ -2581,7 +2680,8 @@ bool compile_maxwell_to_spirv(
     bool sharper_textures,
     bool clean_shadows,
     bool more_light,
-    bool scene_light) {
+    bool scene_light,
+    bool ambient_occlusion) {
     out = CompiledShader{};
     if (!ctrl_data || ctrl_size < 0x720 || !gpu_data || gpu_size < 0x90) {
         err = "Invalid NVN shader control/code buffer";
@@ -2654,6 +2754,7 @@ bool compile_maxwell_to_spirv(
     st.clean_shadows = clean_shadows && st.reads_shadows(insns);
     st.joins_picture = st.stage == MaxwellStage::Fragment && st.finds_joining(insns);
     st.scene_light = scene_light;
+    if (ambient_occlusion && st.stage == MaxwellStage::Fragment && (fs_rt_mask & 1u)) st.fogged = st.find_fog(insns);
 
     // Split into basic blocks if any BRA or SYNC really jumps (self-branch padding after EXIT does not count)
     st.sync_targets = resolve_sync_targets(insns, st.sync_complete);
@@ -2734,6 +2835,8 @@ bool compile_maxwell_to_spirv(
             if (extra_outputs & (1u << loc)) st.ensure_out_attr(loc);
         }
     }
+
+    if (!st.fogged.empty()) st.find_shade();
 
     if (!st.use_loop) {
         // Straight-line fast path (zero control-flow loop overhead!)

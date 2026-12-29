@@ -99,6 +99,12 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     add("video", "shadow_culling", "Shadow Culling", s.steady_shadows ? "Objects keep their shadow wherever the camera is. If it looks wrong, go back to Original."
                                                                            : "The shadows of a whole area disappear when the camera leaves it, also by going up.",
         {{"original", "Original"}, {"off", "Off"}}, s.steady_shadows ? "off" : "original");
+    constexpr std::string_view kShades[] = {"off", "xegtao", "gtvbao"};
+    constexpr std::string_view kShadesHelp[] = {"Corners, folds and things that touch only have the shade that is painted on them, as in the game.",
+                                                "Soft shade in corners, in folds and where things touch. If something looks wrong, go back to Off.",
+                                                "The same, with more light behind thin things. It needs more of the graphics card."};
+    add("video", "ambient_occlusion", "Ambient Occlusion", kShadesHelp[static_cast<usize>(s.ambient_occlusion)],
+        {{"off", "Off"}, {"xegtao", "XeGTAO"}, {"gtvbao", "GTVBAO"}}, kShades[static_cast<usize>(s.ambient_occlusion)]);
     const auto as_distance = [&](u32 v) { return v == *std::rbegin(kObjectDistances) ? std::string("max") : as_times(v); };
     std::vector<Choice> distances;
     for (const u32 v : kObjectDistances) distances.push_back({as_distance(v), v == 1 ? "Original" : as_distance(v)});

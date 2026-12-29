@@ -1,3 +1,4 @@
+#include "gfx/ambient_occlusion.hpp"
 #include "gfx/astc_decoder.hpp"
 #include "gfx/button_icons.hpp"
 #include "gfx/gpu_caps.hpp"
@@ -859,7 +860,7 @@ constexpr b2::u64 sass_bra(b2::u32 at, b2::u32 to, b2::u32 pred) { return 0xE240
 
 // `table` holds the constants that come with the shader, in bank 1.
 bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::CompiledShader& out, const std::vector<b2::u32>& table = {}, bool sharper_textures = false,
-                  bool clean_shadows = false, bool more_light = false, bool scene_light = false) {
+                  bool clean_shadows = false, bool more_light = false, bool scene_light = false, bool ambient_occlusion = false) {
     std::vector<b2::u8> ctrl(0x720, 0);
     std::vector<b2::u8> gpu(0x1000, 0);
     auto wr32 = [](std::vector<b2::u8>& buf, std::size_t off, b2::u32 v) { std::memcpy(buf.data() + off, &v, 4); };
@@ -879,7 +880,7 @@ bool compile_sass(b2::u32 stage, const std::vector<b2::u64>& code, b2::gfx::Comp
     for (b2::u32 i = 0; i < code.size(); ++i) std::memcpy(gpu.data() + 0x80 + sass_offset(i), &code[i], 8);
     std::string err;
     return b2::gfx::compile_maxwell_to_spirv(ctrl.data(), ctrl.size(), gpu.data(), gpu.size(), out, err, 0u, 0u, 0x1u, 0u, sharper_textures, clean_shadows, more_light,
-                                             scene_light);
+                                             scene_light, ambient_occlusion);
 }
 
 // A square texture that repeats, for a shader that reads it with this handle
@@ -891,6 +892,8 @@ struct TestTexture {
     float bank13[4]{};                            // And the code that draws the triangle
     std::vector<b2::u64> vertex_code{};
     bool scene_light = false;
+    float fog[3]{};            // In bank 9
+    bool ambient_occlusion = false, has_shade = false;  // `pixels` are of the picture of AmbientOcclusion
 };
 
 // What the game has in its sets of descriptors, with only one texture and one sampler
@@ -911,7 +914,7 @@ TestBindings bind_texture(b2::gfx::VkContext& vk, const TestTexture& texture) {
     TestBindings b;
     auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
     ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = texture.scene_light ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+    ici.format = texture.scene_light || texture.ambient_occlusion ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
     ici.extent = {texture.side, texture.side, 1};
     ici.mipLevels = ici.arrayLayers = 1;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -965,10 +968,16 @@ TestBindings bind_texture(b2::gfx::VkContext& vk, const TestTexture& texture) {
     constexpr VkDeviceSize kBank = 65536;
     auto* words = reinterpret_cast<b2::u32*>(new_buffer(vk, kBank, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, b.constants, b.constants_memory));
     std::memset(words, 0, kBank);
-    std::memcpy(words, texture.bank13, sizeof(texture.bank13));  // Both banks are the same, the handles come after this
+    std::memcpy(words, texture.bank13, sizeof(texture.bank13));  // All banks are the same, the handles come after this
+    std::memcpy(words + 4, texture.fog, sizeof(texture.fog));
+    if (texture.has_shade) {
+        words[kShadeWord] = texture.handle;
+        words[kShadePartWord] = std::bit_cast<b2::u32>(0.5f);
+    }
     for (b2::u32 slot = 0; slot < 32; ++slot) words[8 + 2 * slot] = texture.handle;
 
     const VkDescriptorSetLayoutBinding banks[] = {{2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                  {9, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                                                   {13, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
     const VkDescriptorSetLayoutBinding arrays[] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessTextures, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                                                    {1, VK_DESCRIPTOR_TYPE_SAMPLER, kMaxBindlessSamplers, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
@@ -981,11 +990,11 @@ TestBindings bind_texture(b2::gfx::VkContext& vk, const TestTexture& texture) {
         auto ci = vk_init<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
         ci.pNext = i == 2 ? &flags : nullptr;
         ci.flags = i == 2 ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0;
-        ci.bindingCount = i == 0 ? 0 : 2;
+        ci.bindingCount = i == 0 ? 0 : i == 1 ? 3 : 2;
         ci.pBindings = i == 2 ? arrays : banks;
         CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &b.layouts[i]) == VK_SUCCESS);
     }
-    const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessTextures}, {VK_DESCRIPTOR_TYPE_SAMPLER, kMaxBindlessSamplers}};
+    const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessTextures}, {VK_DESCRIPTOR_TYPE_SAMPLER, kMaxBindlessSamplers}};
     auto dpci = vk_init<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
     dpci.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     dpci.maxSets = 2;
@@ -999,7 +1008,7 @@ TestBindings bind_texture(b2::gfx::VkContext& vk, const TestTexture& texture) {
     CHECK(vkAllocateDescriptorSets(dev, &dsai, b.sets) == VK_SUCCESS);
     const VkDescriptorBufferInfo bank_info{b.constants, 0, kBank};
     const VkDescriptorImageInfo image_info{VK_NULL_HANDLE, b.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, sampler_info{b.sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-    VkWriteDescriptorSet writes[4]{};
+    VkWriteDescriptorSet writes[5]{};
     for (auto& w : writes) {
         w = vk_init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
         w.dstSet = b.sets[1];
@@ -1016,9 +1025,10 @@ TestBindings bind_texture(b2::gfx::VkContext& vk, const TestTexture& texture) {
     writes[2].dstArrayElement = texture.handle >> 20;
     writes[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
     writes[2].pImageInfo = &sampler_info;
-    writes[3] = writes[0];
+    writes[3] = writes[4] = writes[0];
     writes[3].dstBinding = 13;
-    vkUpdateDescriptorSets(dev, 4, writes, 0, nullptr);
+    writes[4].dstBinding = 9;
+    vkUpdateDescriptorSets(dev, 5, writes, 0, nullptr);
     return b;
 }
 
@@ -1046,7 +1056,7 @@ b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>&
     vs_code.push_back(kExit);
     CHECK(compile_sass(1u, vs_code, cs[0]));
     CHECK(compile_sass(5u, fs_code, cs[1], table, texture && texture->sharper, texture && texture->clean_shadows, light != nullptr,
-                       texture && texture->scene_light));
+                       texture && texture->scene_light, texture && texture->ambient_occlusion));
     CHECK(cs[1].num_unsupported == num_unsupported);
 
     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -1216,6 +1226,179 @@ b2::u32 render_fragment_sass(b2::gfx::VkContext& vk, const std::vector<b2::u64>&
     vkDestroyBuffer(dev, buf, nullptr);
     vkFreeMemory(dev, buf_mem, nullptr);
     return pixel;
+}
+
+// What the materials of the game do last, for each color: (color * part - fog) * less + fog
+void test_shade_before_fog(b2::gfx::VkContext& vk) {
+    using b2::u32;
+    using b2::u64;
+    constexpr float kColor[] = {0.3f, 0.55f, 1.4f}, kFog[] = {0.2f, 0.1f, 0.4f}, kPart = 0.5f, kLess = 0.8f;
+    const auto from_bank = [](u32 bank, u32 word) { return u64{bank} << 34 | u64{word} << 20; };
+    const auto regs = [](u32 d, u32 a, u32 b) { return u64{b} << 39 | u64{a} << 8 | 0x70000u | d; };
+    enum class Fog { FromBank, FromRegister, FromOtherWords };
+    const auto material = [&](Fog fog) {
+        std::vector<u64> code = {sass_mov32i(3, kFloatOne), sass_mov32i(8, std::bit_cast<u32>(kPart)), sass_mov32i(9, std::bit_cast<u32>(kLess))};
+        for (u32 i = 0; i < 3; ++i) {
+            const u32 word = fog == Fog::FromOtherWords ? i + 1 : i;
+            code.push_back(sass_mov32i(10 + i, std::bit_cast<u32>(kColor[i])));
+            if (fog == Fog::FromRegister) {
+                code.push_back(0x4C98078000070000ULL | from_bank(9, 4 + word) | (20 + i));  // MOV R20, c[9][4]
+                code.push_back(0x5982000000000000ULL | regs(14 + i, 10 + i, 20 + i) | u64{8} << 20);  // FFMA R14, R10, R8, -R20
+                code.push_back(0x5980000000000000ULL | regs(i, 14 + i, 20 + i) | u64{9} << 20);
+            } else {
+                code.push_back(0x5182000000000000ULL | regs(14 + i, 10 + i, 8) | from_bank(9, 4 + word));
+                code.push_back(0x5180000000000000ULL | regs(i, 14 + i, 9) | from_bank(9, 4 + word));
+            }
+        }
+        code.push_back(kExit);
+        return code;
+    };
+    // A quarter of the light, for something at the depth of the triangle, which is 1, or for something else
+    const auto picture_of = [&](float light, float depth, bool has_shade) {
+        TestTexture t;
+        t.side = 4;
+        t.handle = 77u;
+        t.ambient_occlusion = true;
+        t.has_shade = has_shade;
+        std::copy(std::begin(kFog), std::end(kFog), t.fog);
+        for (u32 i = 0; i < 16; ++i) {
+            const float pixel[] = {light, depth, 0, 0};
+            t.pixels.insert(t.pixels.end(), reinterpret_cast<const b2::u8*>(pixel), reinterpret_cast<const b2::u8*>(pixel) + 16);
+        }
+        return t;
+    };
+    const auto shown = [&](Fog fog, const TestTexture& texture) {
+        const u32 pixel = render_fragment_sass(vk, material(fog), 0, {}, 1, 1, 0, &texture);
+        return std::array<float, 3>{(pixel & 255) / 255.0f, (pixel >> 8 & 255) / 255.0f, (pixel >> 16 & 255) / 255.0f};
+    };
+    const auto wanted = [&](u32 i, float light, u32 word) {
+        const float color = kColor[i] * kPart, bright = color * color;
+        const float a = 2.0404f * bright - 0.3324f, b = -4.7951f * bright + 0.6417f, c = 2.7552f * bright + 0.6903f;
+        const float more = std::min(std::max(((light * a + b) * light + c) * light, light), 1.0f);
+        return (color * std::sqrt(more) - kFog[word]) * kLess + kFog[word];
+    };
+    for (const Fog fog : {Fog::FromBank, Fog::FromRegister}) {
+        for (const float light : {1.0f, 0.6f, 0.25f}) {
+            const auto here = shown(fog, picture_of(light, 1.0f, true)), behind = shown(fog, picture_of(light, 1.5f, true)), off = shown(fog, picture_of(light, 1.0f, false));
+            for (u32 i = 0; i < 3; ++i) {
+                CHECK(std::abs(here[i] - wanted(i, light, i)) < 0.004f);
+                CHECK(std::abs(behind[i] - wanted(i, 1.0f, i)) < 0.004f && std::abs(off[i] - wanted(i, 1.0f, i)) < 0.004f);
+            }
+        }
+    }
+    // Other shaders stay as they are, and so do all of them without the option
+    b2::gfx::CompiledShader with, without;
+    CHECK(compile_sass(5u, material(Fog::FromOtherWords), with, {}, false, false, false, false, true) && compile_sass(5u, material(Fog::FromOtherWords), without));
+    CHECK(with.spirv == without.spirv);
+    CHECK(compile_sass(5u, material(Fog::FromBank), with, {}, false, false, false, false, true) && compile_sass(5u, material(Fog::FromBank), without));
+    CHECK(with.spirv != without.spirv);
+}
+
+void test_ambient_occlusion(b2::gfx::VkContext& vk) {
+    using namespace b2::gfx;
+    using b2::u32;
+    using Method = b2::platform::AmbientOcclusion;
+    CHECK(AmbientOcclusion::pixels_for(720) == 1 && AmbientOcclusion::pixels_for(2160) == 1 && AmbientOcclusion::pixels_for(2880) == 2 && AmbientOcclusion::pixels_for(4320) == 2);
+    CHECK(AmbientOcclusion::pictures_for(2160) == 4 && AmbientOcclusion::pictures_for(4320) == 1);
+
+    // A floor 1 below the camera, a wall 5 away from it, and a post 2 away. The depth is the one that the game would have.
+    constexpr u32 kWidth = 320, kHeight = 180;
+    constexpr float kNear = 0.1f, kRange = 9999.9f, kAcross = 0.8f, kDown = 0.45f;
+    const auto view_depth = [](u32 x, u32 y) {
+        const float right = ((x + 0.5f) / kWidth * 2 - 1) * kAcross, up = (1 - (y + 0.5f) / kHeight * 2) * kDown;
+        if (std::abs(right * 2 - 0.6f) < 0.05f) return 2.0f;
+        return up < -0.2f ? -1.0f / up : 5.0f;
+    };
+    VkDevice dev = vk.device();
+    ImageMemory memory;
+    auto ici = vk_init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R32_SFLOAT;
+    ici.extent = {kWidth, kHeight, 1};
+    ici.mipLevels = ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImage depth = VK_NULL_HANDLE;
+    CHECK(vkCreateImage(dev, &ici, nullptr, &depth) == VK_SUCCESS);
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(dev, depth, &req);
+    const auto place = memory.allocate(vk, req, true);
+    vkBindImageMemory(dev, depth, place.memory, place.offset);
+    auto ivci = vk_init<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+    ivci.image = depth;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = ici.format;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageView view = VK_NULL_HANDLE;
+    CHECK(vkCreateImageView(dev, &ivci, nullptr, &view) == VK_SUCCESS);
+
+    constexpr VkDeviceSize kCamera = 256;
+    VkBuffer up = VK_NULL_HANDLE, down = VK_NULL_HANDLE, values = VK_NULL_HANDLE;
+    VkDeviceMemory up_memory = VK_NULL_HANDLE, down_memory = VK_NULL_HANDLE, values_memory = VK_NULL_HANDLE;
+    auto* const depths = reinterpret_cast<float*>(new_buffer(vk, kWidth * kHeight * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, up, up_memory));
+    const auto* const seen = reinterpret_cast<const u32*>(new_buffer(vk, kWidth * kHeight * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, down, down_memory));
+    auto* const camera = reinterpret_cast<float*>(new_buffer(vk, 4096, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, values, values_memory)) + kCamera / 4;
+    std::memset(camera, 0, AmbientOcclusion::kCameraSize);
+    camera[4 * 4] = 1 / kAcross;
+    camera[5 * 4 + 1] = 1 / kDown;
+    camera[28 * 4] = kNear;
+    camera[28 * 4 + 1] = kRange;
+    for (u32 y = 0; y < kHeight; ++y) {
+        for (u32 x = 0; x < kWidth; ++x) depths[y * kWidth + x] = (kNear + kRange) / kRange * (1 - kNear / view_depth(x, y));
+    }
+    VkCommandBuffer cmd = vk.begin_immediate();
+    transition_raw(cmd, depth, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = ici.extent;
+    vkCmdCopyBufferToImage(cmd, up, depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    transition_raw(cmd, depth, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    vk.end_immediate(cmd);
+
+    for (const Method method : {Method::XeGtao, Method::GtVbao}) {
+        AmbientOcclusion occlusion;
+        CHECK(!occlusion.ready() && occlusion.start(vk, memory, method, {kWidth, kHeight}, values) && occlusion.ready() && occlusion.pixels() == 1);
+        if (!occlusion.ready()) return;
+        u32 made = 0;
+        for (u32 command_buffer = 0; command_buffer < 2; ++command_buffer) {
+            cmd = vk.begin_immediate();
+            occlusion.begin(command_buffer);
+            for (made = 0; made < 100 && occlusion.make(cmd, view, kCamera); ++made) {}
+            transition_raw(cmd, occlusion.result_image(), VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            vkCmdCopyImageToBuffer(cmd, occlusion.result_image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, down, 1, &copy);
+            transition_raw(cmd, occlusion.result_image(), VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            vk.end_immediate(cmd);
+        }
+        CHECK(made == 8);
+        const auto value_of = [](u32 half) { return std::ldexp(static_cast<float>(half & 0x3FF) + ((half >> 10 & 31) ? 1024.0f : 0.0f), static_cast<int>(std::max(half >> 10 & 31, 1u)) - 25); };
+        const auto light_at = [&](u32 x, u32 y) { return value_of(seen[y * kWidth + x] & 0xFFFF); };
+        const auto light_of_row = [&](u32 y) {  // Without the grain
+            float sum = 0;
+            for (u32 x = 40; x < 140; ++x) sum += light_at(x, y);
+            return sum / 100;
+        };
+        bool right_depth = true;
+        for (u32 y = 0; y < kHeight; ++y) {
+            for (u32 x = 0; x < kWidth; ++x) right_depth &= std::abs(value_of(seen[y * kWidth + x] >> 16) / view_depth(x, y) - 1) < 0.002f;
+        }
+        CHECK(right_depth);
+        // All of it on the wall and on the floor near the camera, and the least where they meet, which is row 130: there it would be a half
+        CHECK(light_of_row(40) > 0.97f && light_of_row(80) > 0.97f && light_of_row(175) > 0.97f);
+        CHECK(light_of_row(129) > 0.4f && light_of_row(129) < 0.65f && light_of_row(130) < 0.75f && light_of_row(140) > 0.95f);
+        for (u32 y = 100; y < 129; ++y) CHECK(light_of_row(y + 1) < light_of_row(y) + 0.02f);
+        // The post is much too far from the wall for shade
+        for (u32 x = 200; x < 240; ++x) CHECK(light_at(x, 60) > 0.9f);
+        occlusion.stop();
+        CHECK(!occlusion.ready());
+    }
+    vkDestroyImageView(dev, view, nullptr);
+    vkDestroyImage(dev, depth, nullptr);
+    memory.release(dev, place);
+    memory.shutdown(dev);
+    for (const auto& [buffer, bytes] : {std::pair{up, up_memory}, {down, down_memory}, {values, values_memory}}) {
+        vkDestroyBuffer(dev, buffer, nullptr);
+        vkFreeMemory(dev, bytes, nullptr);
+    }
 }
 
 void test_maxwell_sync_control_flow(b2::gfx::VkContext& vk) {
@@ -2007,6 +2190,8 @@ void test_vk_headless_context() {
         test_maxwell_texture_reads(vk);
         test_sharper_textures(vk);
         test_clean_shadows(vk);
+        test_shade_before_fog(vk);
+        test_ambient_occlusion(vk);
         test_host_memory_import(vk);
         test_shader_parts_shared_wait();
         test_shader_parts(vk);

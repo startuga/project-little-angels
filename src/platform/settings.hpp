@@ -11,6 +11,7 @@ namespace b2::platform {
 
 enum class WindowMode { Window, Borderless, Fullscreen };
 enum class HudQuality { Original, Smooth, Enhanced };
+enum class AmbientOcclusion { Off, XeGtao, GtVbao };
 enum class Hdr { Off, Hdr10, ScRgb };  // The last two are the two ways in which Windows takes a picture with more brightness than white
 enum class ButtonIcons { Original, Auto, Keyboard, PlayStation, Xbox };  // Auto: those of what was touched last
 
@@ -53,6 +54,7 @@ struct Settings {
     u32 shadow_distance = 1;
     bool clean_shadows = false;  // Without the patches of shadow that some surfaces make on themselves
     bool steady_shadows = false;  // Objects keep their shadow wherever the camera is
+    AmbientOcclusion ambient_occlusion = AmbientOcclusion::Off;  // The game has none
     u32 object_distance = kObjectDistances[0];
     u32 anisotropy = kAnisotropies[0];
     bool sharper_textures = false;

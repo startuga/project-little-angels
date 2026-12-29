@@ -79,6 +79,14 @@ nela. A câmara também sai pelo topo da caixa, por exemplo quando olha para bai
 desaparecem sombras que estão à vista. Com Off, todos os objetos ficam com a sua (`shadow_from_outside`, em
 `src/runtime/game_options.hpp`). O jogo tem mais que desenhar quando a câmara está fora da área.
 
+Ambient Occlusion junta a sombra suave que há nos cantos, nas dobras e onde as coisas se tocam. O jogo só a tem onde vem pintada nas
+texturas. Com XeGTAO ou GTVBAO é calculada em cada imagem, na placa gráfica, a partir da profundidade que o jogo desenha antes das
+cores (`src/gfx/ambient_occlusion.cpp` e `src/gfx/shaders/ambient_occlusion.comp`), e os shaders dos materiais tiram essa parte da luz
+antes de juntarem a névoa (`find_shade` em `src/gfx/maxwell_shader.cpp`), por isso não escurece a névoa, o fumo, as faíscas nem o HUD.
+XeGTAO é uma tradução do código da Intel (licença MIT, em `licenses/XeGTAO.txt`). GTVBAO foi escrito para este projeto a partir do
+artigo de Therrien et al. de 2023, que dá uma espessura às coisas: atrás de grades e cabelos passa mais luz, e a placa gráfica precisa
+de mais do dobro do tempo. Acima de 2160 linhas a sombra é calculada com metade dos pontos de cada lado.
+
 HUD Quality trata da barra de vida, dos ícones, dos menus e das letras, que o jogo tem desenhados para 1280x720. Smooth tira os
 quadrados aos que o jogo mostra sem suavizar. Enhanced também amplia essas imagens e volta a desenhar-lhes os contornos, na placa
 gráfica, quando cada uma aparece pela primeira vez (`src/gfx/larger_pictures.cpp` e `src/gfx/shaders/larger_picture.comp`); só

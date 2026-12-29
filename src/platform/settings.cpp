@@ -154,6 +154,13 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         s.steady_shadows = off;
         return true;
     }
+    if (is("video", "ambient_occlusion")) {
+        if (same_text(value, "off")) s.ambient_occlusion = AmbientOcclusion::Off;
+        else if (same_text(value, "xegtao")) s.ambient_occlusion = AmbientOcclusion::XeGtao;
+        else if (same_text(value, "gtvbao")) s.ambient_occlusion = AmbientOcclusion::GtVbao;
+        else return false;
+        return true;
+    }
     if (is("video", "object_distance")) {
         u32 times = *std::rbegin(kObjectDistances);
         if (!same_text(value, "max") && !parse_times(value, times)) return false;
@@ -369,6 +376,10 @@ shadow_patches = original
 ; original or off. off keeps them all, wherever the camera is. It can need a little more of the computer. If something
 ; looks wrong, go back to original.
 shadow_culling = original
+; Soft shade in corners, in folds and where things touch, which the game only has where it is painted: off, xegtao or gtvbao.
+; Both are for the light from all around, not for the sun. gtvbao lets more light through behind thin things, like railings
+; and hair, and needs more than twice the time of the graphics card. If something looks wrong, go back to off.
+ambient_occlusion = off
 ; How far objects and buildings keep their detail and small ones are still drawn: original, 2x, 4x, 8x or max.
 ; If something looks wrong, go back to original.
 object_distance = original
