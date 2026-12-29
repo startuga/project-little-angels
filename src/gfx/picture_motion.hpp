@@ -4,6 +4,7 @@
 
 #include <array>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace b2::gfx {
@@ -45,7 +46,9 @@ private:
     std::vector<Group> groups_;
     std::vector<Draw> draws_;
     std::unordered_map<u64, u32> group_at_;
-    mutable bool after_cut_ = false;  // Also written down by PictureMotion
+    // Also written down by PictureMotion
+    mutable bool after_cut_ = false;
+    mutable std::array<float, 3> camera_moved_{};  // In metres since the picture before
 };
 
 // Finds each draw of a picture in the picture before, and gives what the shaders read at any moment between the two. The game
@@ -63,6 +66,7 @@ public:
 private:
     std::vector<Block> blocks_;
     std::vector<float> end_, change_;
+    std::vector<std::pair<usize, float>> bends_;  // The values that do not go in a straight line, and by how much
 };
 
 }  // namespace b2::gfx

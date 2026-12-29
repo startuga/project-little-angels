@@ -2467,6 +2467,180 @@ void test_picture_motion_of_light() {
     CHECK(m.match(one({1, 0, 0, 1}, 10, 0), one({0, 1, 0, 1}, 13, 65536)) && m.blocks().size() == 1 && m.blocks()[0].place == 65536);
 }
 
+// The camera flies, and most of what is seen goes with it
+void test_picture_motion_in_flight() {
+    using b2::gfx::PictureMotion;
+    using b2::gfx::PictureValues;
+    constexpr b2::u32 kCamera = 4, kBones = 5, kPlace = 6, kEffect = 7;
+    enum : b2::u64 { kCameraAt = 0, kEffectAt = 256, kRunnerAt = 512, kHouseAt = 1024, kMarkAt = 1536, kNewAt = 2048, kStoneAt = 2560, kPairAt = 4096 };
+    using Matrix = std::array<float, 16>;
+    using Place = std::array<float, 3>;
+    // What a camera sees from a place
+    const auto seen_from = [](float degrees, const Place& at) {
+        Matrix m = placed(degrees, 0, 0, 0);
+        for (b2::u32 r = 0; r < 12; r += 4) m[r + 3] = -(m[r] * at[0] + m[r + 1] * at[1] + m[r + 2] * at[2]);
+        return m;
+    };
+    // Someone 1 m from the camera, a house, a flat mark on the ground, and flames with their own matrix of the camera. `fresh`
+    // is one that is not in the picture before. A stone flies the other way, too far in a step to be followed. Two pairs of equal
+    // things are 10 m from each other, where the camera goes.
+    const auto picture = [&](float degrees, const Place& at, b2::u64 fresh, b2::u64 base, b2::u64 houses = 1) {
+        PictureValues p;
+        const Matrix camera = seen_from(degrees, at);
+        PictureValues::Reads vertex{};
+        vertex[kCamera].fill(0xF);
+        vertex[kEffect].fill(0xF);
+        vertex[kBones].fill(~0ull);
+        PictureValues::Bound scene, effect;
+        scene.bank[0][kCamera] = p.add_values(base + kCameraAt, reinterpret_cast<const b2::u8*>(camera.data()), 64, false);
+        effect.bank[0][kEffect] = p.add_values(base + kEffectAt, reinterpret_cast<const b2::u8*>(camera.data()), 64, false);
+        p.add_draw(9, 9, false, effect, vertex, {});
+        const Matrix runner = placed(20, at[0], at[1], at[2] + 1), house = placed(0, 130, 0, 40);
+        const Matrix stone = placed(0, 700 - 4 * at[0], 60, 0);
+        Matrix mark = placed(0, at[0], at[1] - 1, at[2] + 1);
+        mark[5] = 0;  // As flat as the ground
+        for (const auto& [kind, place, matrix] : {std::tuple{b2::u64{1}, kRunnerAt, &runner}, std::tuple{b2::u64{2}, kHouseAt, &house},
+                                                  std::tuple{b2::u64{3}, kMarkAt, &std::as_const(mark)}, std::tuple{b2::u64{4} + fresh, kNewAt, &runner},
+                                                  std::tuple{b2::u64{8}, kStoneAt, &stone}}) {
+            std::array<float, 64> list{};
+            std::copy_n(matrix->begin(), 12, list.begin());
+            scene.bank[0][kBones] = p.add_values(base + place, reinterpret_cast<const b2::u8*>(list.data()), sizeof(list), false);
+            p.add_draw(kind, 1, false, scene, vertex, {});
+        }
+        for (b2::u64 i = 1; i < houses; ++i) {  // Passed by, like the first one
+            const Matrix other = placed(0, 130, 0, 40 + 20 * static_cast<float>(i));
+            std::array<float, 64> list{};
+            std::copy_n(other.begin(), 12, list.begin());
+            scene.bank[0][kBones] = p.add_values(base + 8192 + i * 512, reinterpret_cast<const b2::u8*>(list.data()), sizeof(list), false);
+            p.add_draw(30 + i, 1, false, scene, vertex, {});
+        }
+        for (b2::u64 i = 0; i < 4; ++i) {
+            const bool list = i < 2;
+            const float far = i % 2 == 0 ? 0.0f : 10.0f;
+            const Matrix one = placed(0, at[0] + 0.8f * far, at[1], at[2] - 0.6f * far);
+            std::array<float, 64> values{};
+            std::copy_n(one.begin(), 12, values.begin());
+            PictureValues::Bound bound = scene;
+            PictureValues::Reads reads = vertex;
+            bound.bank[0][kBones] = PictureValues::kNone;
+            reads[kPlace].fill(7);
+            bound.bank[0][list ? kBones : kPlace] = p.add_values(base + kPairAt + i * 512, reinterpret_cast<const b2::u8*>(values.data()), sizeof(values), false);
+            p.add_draw(list ? 20 : 21, 1, false, bound, reads, {});
+        }
+        return p;
+    };
+    const auto at_step = [](float s) { return Place{100 + 12 * s, 5, -9 * s}; };  // 15 m each
+    const auto close = [](float a, float b) { return std::abs(a - b) < 1e-3f; };
+    PictureMotion m;
+    const PictureValues first = picture(30, at_step(0), 0, 0), second = picture(31, at_step(1), 1, 65536), third = picture(32, at_step(2), 2, 0);
+    CHECK(!m.match(first, second));  // It can be a cut
+    CHECK(m.match(second, third));   // It was none
+    for (const float moment : {0.25f, 0.5f, 1.0f}) {
+        std::vector<b2::u8> all(m.bytes());
+        m.write(moment, all.data());
+        const auto matrix_at = [&](b2::u64 place) {
+            Matrix v{};
+            for (const auto& block : m.blocks()) {
+                if (block.place == place) std::memcpy(v.data(), all.data() + block.offset, sizeof(v));
+            }
+            return v;
+        };
+        const Matrix camera = matrix_at(kCameraAt), runner = matrix_at(kRunnerAt), mark = matrix_at(kMarkAt), fresh = matrix_at(kNewAt);
+        // Who goes with the camera is seen between where they were seen before and where they are seen now, not some centimetres away
+        const auto seen = [](const Matrix& view, float x, float y, float z, b2::u32 r) {
+            return view[r * 4] * x + view[r * 4 + 1] * y + view[r * 4 + 2] * z + view[r * 4 + 3];
+        };
+        const Place was = at_step(1), is = at_step(2);
+        for (b2::u32 r = 0; r < 3; ++r) {
+            const float before = seen(seen_from(31, was), was[0], was[1], was[2] + 1, r);
+            const float now = seen(seen_from(32, is), is[0], is[1], is[2] + 1, r);
+            CHECK(close(seen(camera, runner[3], runner[7], runner[11], r), before + (now - before) * moment));
+        }
+        for (const Matrix* v : {&runner, &mark, &fresh}) CHECK(close((*v)[3], was[0] + 12 * moment));
+        CHECK(close(matrix_at(kStoneAt)[3], 700 - 4 * is[0] - 12 * (1 - moment)));  // It stays there on the screen
+        for (b2::u64 i = 0; i < 4; ++i) CHECK(close(matrix_at(kPairAt + i * 512)[3], was[0] + (i % 2 == 0 ? 0 : 8) + 12 * moment));
+        CHECK(std::ranges::none_of(m.blocks(), [](const auto& block) { return block.place == kHouseAt || block.place == kEffectAt; }));
+    }
+
+    // When most of it is passed by, what has just come into view stays in the world, and the flames too
+    const PictureValues road = picture(31, at_step(1), 1, 65536, 9), road_on = picture(32, at_step(2), 2, 0, 9);
+    CHECK(!m.match(picture(30, at_step(0), 0, 0, 9), road) && m.match(road, road_on));
+    CHECK(std::ranges::none_of(m.blocks(), [](const auto& block) { return block.place == kNewAt; }));
+    CHECK(std::ranges::any_of(m.blocks(), [](const auto& block) { return block.place == kEffectAt; }));
+
+    // It is put elsewhere: it goes another way, or much further
+    CHECK(!m.match(third, picture(33, {at_step(2)[0], 5, at_step(2)[2] + 15}, 0, 65536)));
+    CHECK(!m.match(third, picture(33, at_step(6), 0, 65536)));
+    const PictureValues stopped = picture(33, at_step(2.1f), 0, 65536);
+    CHECK(m.match(third, stopped) && !m.match(stopped, picture(33, at_step(3), 0, 0)));
+}
+
+// Many things that look the same move all at once, and are drawn in another order
+void test_picture_motion_of_many() {
+    using b2::gfx::PictureMotion;
+    using b2::gfx::PictureValues;
+    constexpr b2::u32 kCamera = 3, kNumber = 2;
+    constexpr b2::u32 kThings = 120;
+    using Place = std::array<float, 3>;
+    // Things 2 * i and 2 * i + 1 were in the same place and have another number, as sparks have. Then they part. One in 10 was not
+    // there before and comes far from the others, and one in 20 is not there any more.
+    const auto was_there = [](b2::u32 i) { return i % 10 != 3; };
+    const auto is_there = [](b2::u32 i) { return i % 20 != 6; };
+    const auto place = [&](b2::u32 i, float s) {
+        const float x = (was_there(i) ? 0.0f : 60.0f) + 3.0f * static_cast<float>(i / 2 % 12), z = 3.0f * static_cast<float>(i / 24), way = i % 2 == 0 ? 0.3f : -0.3f;
+        return Place{x + way * s, 1 + 0.01f * static_cast<float>(i) * s, z + way * s};
+    };
+    for (const bool list : {false, true}) {
+        const b2::u32 bank = list ? 5 : 6;
+        const auto picture = [&](float s, b2::u32 step, b2::u64 base) {
+            PictureValues p;
+            PictureValues::Bound bound;
+            PictureValues::Reads vertex{}, fragment{};
+            vertex[kCamera].fill(0xF);
+            vertex[bank].fill(list ? ~0ull : 7);
+            fragment[kNumber].fill(1);
+            const auto camera = placed(30 + s, 1 + 0.1f * s, 2, 3);
+            bound.bank[0][kCamera] = p.add_values(base, reinterpret_cast<const b2::u8*>(camera.data()), 64, false);
+            for (b2::u32 n = 0; n < kThings; ++n) {
+                const b2::u32 i = n * step % kThings;
+                if (!(s == 0 ? was_there(i) : is_there(i))) continue;
+                const Place at = place(i, s);
+                const auto matrix = placed(static_cast<float>(i / 2) * 7.0f + s, at[0], at[1], at[2]);
+                std::array<float, 64> values{};
+                std::copy_n(matrix.begin(), 12, values.begin());
+                values[60] = s;  // Nothing reads the last ones
+                bound.bank[0][bank] = p.add_values(base + 8192 + i * 1024, reinterpret_cast<const b2::u8*>(values.data()), sizeof(values), false);
+                const std::array<float, 4> number = {static_cast<float>(i % 2) * 4 + 1, 0.5f, 0.5f, 1};
+                bound.bank[1][kNumber] = p.add_values(base + 4096 + i % 2 * 256, reinterpret_cast<const b2::u8*>(number.data()), sizeof(number), false);
+                p.add_draw(1, 1, false, bound, vertex, fragment);
+            }
+            return p;
+        };
+        const auto comes_from_its_own = [&](const PictureMotion& m) {
+            std::vector<b2::u8> all(m.bytes());
+            m.write(0, all.data());
+            b2::u32 found = 0;
+            for (const auto& block : m.blocks()) {
+                if (block.place < 8192) continue;
+                const b2::u32 i = static_cast<b2::u32>((block.place - 8192) / 1024);
+                std::array<float, 12> v{};
+                std::memcpy(v.data(), all.data() + block.offset, sizeof(v));
+                const Place before = place(i, 0);
+                CHECK(was_there(i) && std::abs(v[3] - before[0]) + std::abs(v[7] - before[1]) + std::abs(v[11] - before[2]) < 1e-3f);
+                ++found;
+            }
+            b2::u32 all_there = 0;
+            for (b2::u32 i = 0; i < kThings; ++i) all_there += was_there(i) && is_there(i);
+            CHECK(found == all_there);
+        };
+        PictureMotion m;
+        CHECK(m.match(picture(0, 1, 0), picture(1, 1, 0)));
+        comes_from_its_own(m);
+        CHECK(m.match(picture(0, 1, 0), picture(1, 49, 0)));
+        comes_from_its_own(m);
+    }
+}
+
 void test_picture_motion_of_lists() {
     using b2::gfx::PictureMotion;
     using b2::gfx::PictureValues;
@@ -2601,6 +2775,8 @@ int main(int argc, char** argv) {
         test_picture_motion();
         test_picture_motion_of_light();
         test_picture_motion_of_lists();
+        test_picture_motion_in_flight();
+        test_picture_motion_of_many();
         test_place_in_window();
         test_sync_wait_delivers_counters();
         test_vk_headless_context();
