@@ -498,6 +498,7 @@ void Launcher::change_option(int direction) {
     if (options_page_ == Entry::LauncherOptions) {
         options_.push_back({{}, kShortcut, "Desktop Shortcut", "Opens this launcher from the desktop.", {{"on", "On"}, {"off", "Off"}}, shortcut_.empty() ? usize{1} : usize{0}});
     }
+    selected_ = std::min(selected_, static_cast<int>(options_.size()) - 1);  // After changes that could not be saved there may be fewer
 }
 
 // The launcher that is with the game. The one of the installer may be thrown away once the game is installed.

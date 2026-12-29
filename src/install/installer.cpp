@@ -6,6 +6,7 @@
 #include "platform/settings.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <fstream>
 #include <iterator>
@@ -22,7 +23,10 @@ namespace {
 constexpr const char* kNewFolder = "Project Little Angels";  // Made inside a folder that has other files
 constexpr const char* kOldFolder = "Bayonetta 2";            // The same, and the launcher, before they had this name
 constexpr const char* kOldLauncher = "b2_launcher.exe";
-constexpr const char* kBuildId = "f19b2e01e1794f933a9720c1404bb6f6";  // Program of v1.2.0, the only one that was tested
+// The program of v1.2.0, the only one that was tested: the number that is written in it, and the hash of the whole file
+constexpr std::array<u8, 16> kBuildId = {0xf1, 0x9b, 0x2e, 0x01, 0xe1, 0x79, 0x4f, 0x93, 0x3a, 0x97, 0x20, 0xc1, 0x40, 0x4b, 0xb6, 0xf6};
+constexpr Hash256 kProgramHash = {0x95, 0xb2, 0xd6, 0x54, 0xec, 0x9d, 0x9f, 0xe3, 0x91, 0xf1, 0xa5, 0xad, 0x99, 0x1b, 0xcb, 0x5c,
+                                  0x0d, 0x1e, 0xd9, 0x71, 0x05, 0xdc, 0xe4, 0x6e, 0x43, 0x60, 0xdc, 0xe1, 0xd8, 0xa3, 0x35, 0x6e};
 
 std::vector<u8> read_file(const fs::path& path) {
     const SourcePtr file = open_file(path);
@@ -38,13 +42,17 @@ void need_space(const fs::path& folder, u64 bytes) {
     }
 }
 
+// The hash comes first, so that nothing is read out of a damaged file
 NsoModule read_program(const std::vector<u8>& bytes) {
+    if (sha256(bytes) != kProgramHash) {
+        constexpr usize kBuildIdAt = 0x40;
+        const bool this_version = bytes.size() >= kBuildIdAt + kBuildId.size() && std::equal(kBuildId.begin(), kBuildId.end(), bytes.begin() + kBuildIdAt);
+        throw InstallError(this_version ? "The program of the game (\"main\") is damaged or was changed. Install the game again, from dumps that were not changed."
+                                        : "This is another version of the game. It has to be the v1.2.0 update (v131072).");
+    }
     NsoModule program;
     std::string error;
     if (!parse_nso_bytes(bytes, "main", program, error)) throw InstallError("The program of the game could not be read: " + error);
-    if (program.build_id_hex() != kBuildId) {
-        throw InstallError("This is another version of the game. It has to be the v1.2.0 update (v131072).");
-    }
     return program;
 }
 
@@ -186,12 +194,12 @@ bool has_engine(const fs::path& launcher_folder) {
 fs::path destination_in(const fs::path& folder, const fs::path& launcher_folder) {
     fs::path destination = fs::absolute(folder).lexically_normal();
     if (!destination.has_filename() && destination != destination.root_path()) destination = destination.parent_path();  // Without a '\' at the end
-    if (has_engine(launcher_folder) && is_inside(destination, launcher_folder)) {
-        throw InstallError("The folder of the installer can be deleted afterwards, so the game has to go somewhere else.");
-    }
     std::error_code ec;
     if (fs::exists(destination, ec) && !fs::is_empty(destination, ec) && !fs::exists(destination / kSettingsFile, ec)) {
         destination /= kNewFolder;
+    }
+    if (has_engine(launcher_folder) && is_inside(destination, launcher_folder)) {
+        throw InstallError("The game would go to " + destination.string() + ".\nThat is the folder of the installer, which can be deleted afterwards. Choose another one.");
     }
     return destination;
 }

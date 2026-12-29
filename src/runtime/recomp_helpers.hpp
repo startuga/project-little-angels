@@ -313,11 +313,6 @@ inline u64 cls64(u64 v) {
 // another address. C++ acquire/release allows that, and so does x86 for a plain store, so both sides use seq_cst
 // (loads stay a plain MOV on x86; stores become XCHG).
 
-inline std::atomic_flag& pair_atomic_lock(u64 addr) {
-    static std::atomic_flag locks[64] = {};
-    return locks[(addr >> 4) & 63u];
-}
-
 template <typename T>
 inline T atomic_ldar(u64 addr) {
     std::atomic_ref<T> ref(*reinterpret_cast<T*>(g_mem_base + addr));
@@ -356,50 +351,40 @@ inline u32 atomic_stxr(CpuContext& ctx, u64 addr, T val, bool release) {
     return ok ? 0u : 1u;
 }
 
+// Two halves that do not belong together are found by atomic_stxp, which then fails: ARM promises no more than that either.
 inline void atomic_ldxp(CpuContext& ctx, u64 addr, bool sf64, u64& out_lo, u64& out_hi) {
-    auto& lk = pair_atomic_lock(addr);
-    while (lk.test_and_set(std::memory_order_acquire)) {}
     if (sf64) {
-        out_lo = mem_read<u64>(addr);
-        out_hi = mem_read<u64>(addr + 8);
-        ctx.excl_size = 16;
+        out_lo = atomic_ldar<u64>(addr);
+        out_hi = atomic_ldar<u64>(addr + 8);
     } else {
-        out_lo = mem_read<u32>(addr);
-        out_hi = mem_read<u32>(addr + 4);
-        ctx.excl_size = 8;
+        const u64 both = atomic_ldar<u64>(addr);
+        out_lo = static_cast<u32>(both);
+        out_hi = both >> 32;
     }
     ctx.excl_addr = addr;
     ctx.excl_val_lo = out_lo;
     ctx.excl_val_hi = out_hi;
-    lk.clear(std::memory_order_release);
+    ctx.excl_size = sf64 ? 16 : 8;
 }
 
+// `addr` is a multiple of 16, as on ARM. Every processor that runs a 64-bit Windows of today has this instruction (cmpxchg16b), but
+// the code around this function is built without it. Inside that code, some versions of the compiler would call a library instead.
+__attribute__((noinline, target("cx16"))) inline bool exchange_pair(u64 addr, u64 lo, u64 hi, u64 new_lo, u64 new_hi) {
+    const auto both = [](u64 l, u64 h) { return static_cast<unsigned __int128>(h) << 64 | l; };
+    return __sync_bool_compare_and_swap(reinterpret_cast<unsigned __int128*>(g_mem_base + addr), both(lo, hi), both(new_lo, new_hi));
+}
+
+// One exchange of the whole pair: the game also writes half of it with atomic_stxr, in the lists of its free objects, and a
+// lock that only pairs know would lose what was given back in between.
 inline u32 atomic_stxp(CpuContext& ctx, u64 addr, bool sf64, u64 val_lo, u64 val_hi) {
-    const u8 need = sf64 ? 16 : 8;
-    if (ctx.excl_size != need || ctx.excl_addr != addr) {
-        ctx.excl_size = 0;
-        return 1u;
-    }
-    auto& lk = pair_atomic_lock(addr);
-    while (lk.test_and_set(std::memory_order_acquire)) {}
-    bool ok = false;
-    if (sf64) {
-        if (mem_read<u64>(addr) == ctx.excl_val_lo && mem_read<u64>(addr + 8) == ctx.excl_val_hi) {
-            mem_write<u64>(addr, val_lo);
-            mem_write<u64>(addr + 8, val_hi);
-            ok = true;
-        }
-    } else {
-        if (mem_read<u32>(addr) == static_cast<u32>(ctx.excl_val_lo) &&
-            mem_read<u32>(addr + 4) == static_cast<u32>(ctx.excl_val_hi)) {
-            mem_write<u32>(addr, static_cast<u32>(val_lo));
-            mem_write<u32>(addr + 4, static_cast<u32>(val_hi));
-            ok = true;
-        }
-    }
-    lk.clear(std::memory_order_seq_cst);
+    const bool held = ctx.excl_size == (sf64 ? 16 : 8) && ctx.excl_addr == addr;
     ctx.excl_size = 0;
-    return ok ? 0u : 1u;
+    if (!held) return 1u;
+    if (sf64) return exchange_pair(addr, ctx.excl_val_lo, ctx.excl_val_hi, val_lo, val_hi) ? 0u : 1u;
+    const auto both = [](u64 lo, u64 hi) { return hi << 32 | static_cast<u32>(lo); };
+    u64 expected = both(ctx.excl_val_lo, ctx.excl_val_hi);
+    std::atomic_ref<u64> ref(*reinterpret_cast<u64*>(g_mem_base + addr));
+    return ref.compare_exchange_strong(expected, both(val_lo, val_hi)) ? 0u : 1u;
 }
 
 // =============================================================================

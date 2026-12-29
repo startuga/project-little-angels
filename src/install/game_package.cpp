@@ -235,6 +235,7 @@ void for_each_table_entry(const Source& table, u32 entry_count, usize entry_size
 }  // namespace
 
 Keys Keys::parse(std::string_view text) {
+    if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);  // Some editors mark their files as UTF-8
     const auto hex = [](char c) {
         return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
     };

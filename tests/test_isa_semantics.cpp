@@ -231,6 +231,66 @@ void test_exclusives_llsc() {
     expect(atomic_stxp(ctx, 0x200, true, 0x3333ULL, 0x4444ULL) == 0u &&
            mem_read<u64>(0x200) == 0x3333ULL && mem_read<u64>(0x208) == 0x4444ULL,
            "STLXP64 writes pair atomically");
+
+    // Half of the pair changes in between
+    for (const u64 half : {0x200ULL, 0x208ULL}) {
+        atomic_ldxp(ctx, 0x200, true, lo, hi);
+        mem_write<u64>(half, 0x5555ULL);
+        expect(atomic_stxp(ctx, 0x200, true, 1, 2) == 1u && mem_read<u64>(half) == 0x5555ULL, "STLXP64 detects contention in each half");
+    }
+    expect(atomic_stxp(ctx, 0x200, true, 1, 2) == 1u, "STLXP64 needs a LDAXP64 before");
+
+    mem_write<u64>(0x300, 0x2222222211111111ULL);
+    atomic_ldxp(ctx, 0x300, false, lo, hi);
+    expect(lo == 0x11111111ULL && hi == 0x22222222ULL, "LDAXP32 reads pair");
+    expect(atomic_stxp(ctx, 0x300, false, ~0ULL << 32 | 0x33333333u, ~0ULL << 32 | 0x44444444u) == 0u && mem_read<u64>(0x300) == 0x4444444433333333ULL,
+           "STLXP32 writes the low half of each register");
+    atomic_ldxp(ctx, 0x300, false, lo, hi);
+    mem_write<u32>(0x304, 7u);
+    expect(atomic_stxp(ctx, 0x300, false, 1, 2) == 1u && mem_read<u32>(0x304) == 7u, "STLXP32 detects contention");
+}
+
+// The game keeps its free objects in lists. It takes the first one out with LDXP and STXP, over the start of the list and a count
+// of what was taken, and gives one back with LDXR and STXR, over the start alone. None may be lost when threads do both at once.
+void test_list_of_free_objects() {
+    constexpr u64 kList = 0x100, kFirst = 0x1000, kSize = 64;
+    constexpr u32 kObjects = 1000, kTimes = 200000;
+    alignas(64) static u8 mem[kFirst + kObjects * kSize]{};
+    mem_attach_external(mem, sizeof(mem), 0);
+    const auto take = [](CpuContext& ctx) -> u64 {
+        for (;;) {
+            // The game reads the start before the count. On the console too, that leaves a moment in which another thread can take
+            // the first object and give it back unnoticed, which has nothing to do with what is tested here.
+            const u64 count = atomic_ldar<u64>(kList + 8), first = atomic_ldar<u64>(kList);
+            if (first == 0) return 0;
+            const u64 next = atomic_ldar<u64>(first);
+            u64 lo = 0, hi = 0;
+            atomic_ldxp(ctx, kList, true, lo, hi);
+            if (lo == first && hi == count && atomic_stxp(ctx, kList, true, next, count + 1) == 0u) return first;
+        }
+    };
+    const auto give_back = [](CpuContext& ctx, u64 object) {
+        for (;;) {
+            const u64 first = atomic_ldar<u64>(kList);
+            atomic_stlr<u64>(object, first);
+            if (atomic_ldxr<u64>(ctx, kList, true) == first && atomic_stxr<u64>(ctx, kList, object, true) == 0u) return;
+        }
+    };
+    CpuContext own{};
+    for (u32 i = 0; i < kObjects; ++i) give_back(own, kFirst + i * kSize);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 3; ++i) {
+        threads.emplace_back([&] {
+            CpuContext ctx{};
+            for (u32 n = 0; n < kTimes; ++n) {
+                if (const u64 object = take(ctx)) give_back(ctx, object);
+            }
+        });
+    }
+    for (std::thread& t : threads) t.join();
+    u32 left = 0;
+    for (u64 object = mem_read<u64>(kList); object != 0 && left <= kObjects; object = mem_read<u64>(object)) ++left;
+    expect(left == kObjects, "No free object is lost between LDXP/STXP and LDXR/STXR");
 }
 
 // Store-buffering litmus test. Each thread does STLR to its own variable and then LDAR of the other one.
@@ -954,6 +1014,7 @@ int main() {
     test_bitfields_div_mul();
     test_fp_and_neon();
     test_exclusives_llsc();
+    test_list_of_free_objects();
     test_store_release_load_acquire_order();
     test_reciprocal_estimates();
     test_reciprocal_estimate_lifting();

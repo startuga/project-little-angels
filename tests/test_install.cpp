@@ -27,15 +27,15 @@ int g_failures = 0;
         } \
     } while (0)
 
-template <typename Fn>
-bool throws(Fn fn) {
+std::string error_of(const auto& fn) {
     try {
         fn();
-    } catch (const InstallError&) {
-        return true;
+    } catch (const InstallError& e) {
+        return e.what();
     }
-    return false;
+    return {};
 }
+bool throws(const auto& fn) { return !error_of(fn).empty(); }
 
 std::vector<u8> hex(std::string_view text) {
     std::vector<u8> out;
@@ -97,7 +97,8 @@ void test_crypto() {
 }
 
 void test_keys() {
-    const Keys keys = Keys::parse("\xEF\xBB\xBF; note\r\nkey_one = 000102030405060708090A0b0c0d0e0f\r\nshort=0011\nbad = 0g\nodd = 123\nlast=ffffffffffffffffffffffffffffffff");
+    const Keys keys = Keys::parse("\xEF\xBB\xBF" "first = 00112233445566778899aabbccddeeff\r\n; note\r\nkey_one = 000102030405060708090A0b0c0d0e0f\r\nshort=0011\nbad = 0g\nodd = 123\nlast=ffffffffffffffffffffffffffffffff");
+    CHECK(keys.get128("first") == key("00112233445566778899aabbccddeeff"));
     CHECK(keys.get128("key_one") == key("000102030405060708090a0b0c0d0e0f"));
     CHECK(keys.get("last", 16) == std::vector<u8>(16, 0xFF));
     for (const char* name : {"short", "bad", "odd", "missing"}) CHECK(throws([&] { keys.get128(name); }));
@@ -287,6 +288,12 @@ void test_destination() {
     CHECK(throws([&] { destination_in(installer / "game", installer); }));
     CHECK(throws([&] { destination_in(other / ".." / "INSTALLER" / "x", installer); }));
 
+    // Also when the new folder made for the game would be that one
+    const fs::path unpacked = root / "unpacked";
+    fs::create_directories(unpacked / "Project Little Angels" / "engine" / "compiler");
+    CHECK(throws([&] { destination_in(unpacked, unpacked / "Project Little Angels"); }));
+    CHECK(destination_in(unpacked / "game", unpacked / "Project Little Angels") == unpacked / "game");
+
     CHECK(destination_in(root / "installer 2", installer) == root / "installer 2");
     CHECK(destination_in(other / "empty", installer) == other / "empty");
     CHECK(destination_in((other / "empty").string() + "\\", installer) == other / "empty");
@@ -329,7 +336,12 @@ void test_rebuild() {
     const fs::path installer = root / "installer";
     fs::create_directories(installer / "engine" / "compiler");
     std::ofstream(game / kGameProgram) << "old";
-    CHECK(throws([&] { rebuild_game(game, installer / kLauncherProgram, {.progress = [](InstallStep, u64, u64) {}, .cancelled = [] { return false; }}); }));
+    const auto rebuild = [&] { rebuild_game(game, installer / kLauncherProgram, {.progress = [](InstallStep, u64, u64) {}, .cancelled = [] { return false; }}); };
+    CHECK(error_of(rebuild).find("another version") != std::string::npos);
+    std::vector<u8> damaged(256);  // It says that it is the right version, and that is all
+    std::ranges::copy(hex("f19b2e01e1794f933a9720c1404bb6f6"), damaged.begin() + 0x40);
+    std::ofstream(game / "game" / "main", std::ios::binary).write(reinterpret_cast<const char*>(damaged.data()), static_cast<std::streamsize>(damaged.size()));
+    CHECK(error_of(rebuild).find("damaged") != std::string::npos);
     CHECK(open_file(game / kGameProgram)->read_all(0, 3) == std::vector<u8>({'o', 'l', 'd'}));
     CHECK(std::distance(fs::directory_iterator(game), {}) == 2);
     fs::remove_all(root);

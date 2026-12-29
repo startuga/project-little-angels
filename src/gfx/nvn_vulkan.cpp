@@ -4121,17 +4121,19 @@ struct NvnVulkanEngine {
                             if (resolve_gpu_addr(c.a0, hptr, avail, &ipool, &ipoff)) {
                                 const u64 cpy = std::min(ib_bytes, avail);
                                 const VkBuffer pool_buf = (ib_bytes > 32ULL * 1024ULL && ipool) ? imported_pool_buffer(*ipool) : VK_NULL_HANDLE;
-                                if (pool_buf != VK_NULL_HANDLE) {
-                                    vkCmdBindIndexBuffer(frame_cmd, pool_buf, ipoff, itype);
-                                } else {
-                                    const u64 roff = ring_upload_cached(c.a0, hptr, cpy, 16ULL);
-                                    vkCmdBindIndexBuffer(frame_cmd, ring_buf, roff, itype);
-                                }
+                                const auto bind_indices = [&] {
+                                    if (pool_buf != VK_NULL_HANDLE) vkCmdBindIndexBuffer(frame_cmd, pool_buf, ipoff, itype);
+                                    else vkCmdBindIndexBuffer(frame_cmd, ring_buf, ring_upload_cached(c.a0, hptr, cpy, 16ULL), itype);
+                                };
+                                bind_indices();
                                 const auto draw = [&] { vkCmdDrawIndexed(frame_cmd, c.u2, 1, 0, c.i[0], 0); };
                                 draw();
                                 draw_not_under_black(draw);
                                 note_draw(c.a0 ^ u64{static_cast<u32>(c.i[0])} << 32, c.u2);
-                                draw_with_light(c.u0, draw);
+                                draw_with_light(c.u0, [&] {
+                                    bind_indices();  // The command buffer may be a new one: see flush_mid_submit
+                                    draw();
+                                });
                                 draw_count.fetch_add(1, std::memory_order_relaxed);
                             }
                         }

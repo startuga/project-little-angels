@@ -217,7 +217,7 @@ bool zero_point(const float* a, const float* b, const float* c, float* out) {
     cross(c, a, ca);
     cross(a, b, ab);
     const float det = dot3(a, bc);
-    if (det * det < 1e-6f * dot3(a, a) * dot3(b, b) * dot3(c, c)) return false;
+    if (det * det <= 1e-6f * dot3(a, a) * dot3(b, b) * dot3(c, c)) return false;
     for (u32 i = 0; i < 3; ++i) out[i] = -(bc[i] * a[3] + ca[i] * b[3] + ab[i] * c[3]) / det;
     return true;
 }
@@ -259,7 +259,7 @@ bool is_same_flat(const float* now, const float* before, u32 rows) {
 }
 
 // A place for a list is a multiple of 16 rows, and what is in it after the end of the list is of something else
-u32 sure_rows(u32 rows) { return std::max(rows, 15u + kBoneRows) - 15u; }
+u32 sure_rows(u32 rows) { return std::min(rows, std::max(rows, 15u + kBoneRows) - 15u); }
 
 // Every shader of the game that reads a list takes three rows for each number: they are the bones of something. Those that are
 // stretched do not look like a matrix.

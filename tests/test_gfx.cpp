@@ -705,6 +705,18 @@ void test_larger_pictures(b2::gfx::VkContext& vk) {
     larger.forget(1);
     larger.stop();
     CHECK(larger.memory_used() == 0 && larger.find(0, {views[0], kWidth, kHeight}, 1) == LargerPictures::kNone);
+
+    // A graphics card that does not tell how long its work took
+    const auto real_create = vkCreateQueryPool;
+    vkCreateQueryPool = [](VkDevice, const VkQueryPoolCreateInfo*, const VkAllocationCallbacks*, VkQueryPool*) { return VK_ERROR_OUT_OF_HOST_MEMORY; };
+    CHECK(larger.start(vk, memory, kTimes, 700u << 10, 4, [&](b2::u32 at, VkImage image, VkImageView) { shown[at] = image; }));
+    vkCreateQueryPool = real_create;
+    for (int i = 0; i < 8; ++i) {
+        pixels[3] ^= 1;
+        larger.changed(0, pixels, submission);
+        CHECK(draw(0, 100) != LargerPictures::kNone);
+    }
+    larger.stop();
     for (VkImageView v : views) vkDestroyImageView(vk.device(), v, nullptr);
     for (std::size_t i = 0; i < images.size(); ++i) {
         vkDestroyImage(vk.device(), images[i], nullptr);

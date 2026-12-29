@@ -459,8 +459,8 @@ void LargerPictures::work(const Progress& progress) {
         if (vkGetQueryPoolResults(dev, b.times, 0, 2, sizeof(at), at, sizeof(u64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && at[1] > at[0]) {
             part_ms_ = static_cast<double>(at[1] - at[0]) * vk_->limits().timestampPeriod / 1e6 / b.parts;
         }
-        b.parts = 0;
     }
+    b.parts = 0;
 
     auto it = pictures_.find(making_);
     if (it == pictures_.end() || it->second.state != State::Making) {

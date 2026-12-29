@@ -103,7 +103,8 @@ const float kGreyWidth = 0.3, kLinesWidth = 0.8;  // In pixels of the small pict
 
 // The direction along the contour, and how much there is one: 0 at a corner
 vec2 along(vec4 t) {
-    const float angle = 0.5 * atan(2.0 * t.y, t.x - t.z);
+    const vec2 both = vec2(t.x - t.z, 2.0 * t.y);
+    const float angle = both == vec2(0.0) ? 0.0 : 0.5 * atan(both.y, both.x);  // atan(0, 0) may be anything
     return vec2(-sin(angle), cos(angle));
 }
 float one_direction(vec4 t) {
