@@ -54,6 +54,10 @@ struct HostInputState {
     bool mouse_captured = false;
     bool menu = false;
     int since_menu = 1000;  // Pictures since the last one with a menu
+    bool held = false;           // See input_hold
+    bool capture_later = false;  // The mouse, once it is over
+    bool ignored_keys[512]{};    // Down since then
+    u64 ignored_pad = 0;
 
     std::vector<SDL_Gamepad*> gamepads;  // All that are connected
     SDL_Gamepad* gamepad = nullptr;      // The one in use, which is the last one touched
@@ -142,6 +146,10 @@ void set_window_title(SDL_Window* window, bool capture) {
 
 void set_mouse_capture_unlocked(SDL_Window* window, bool capture) {
     if (!window) return;
+    if (g_in.held) {
+        g_in.capture_later = capture;
+        return;
+    }
     g_in.mouse_captured = capture;
     SDL_SetWindowRelativeMouseMode(window, capture);
     set_window_title(window, capture);
@@ -169,6 +177,16 @@ constexpr struct { SDL_GamepadButton button; u64 npad; } kPadButtons[] = {
     {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, npad_btn::Right},
     {SDL_GAMEPAD_BUTTON_DPAD_DOWN, npad_btn::Down},
 };
+
+u64 pad_buttons_down(SDL_Gamepad* gp) {
+    u64 down = 0;
+    for (const auto& b : kPadButtons) {
+        if (SDL_GetGamepadButton(gp, b.button)) down |= b.npad;
+    }
+    if (SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 8192) down |= npad_btn::ZL;
+    if (SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 8192) down |= npad_btn::ZR;
+    return down;
+}
 
 void open_gamepads_unlocked() {
     int count = 0;
@@ -380,12 +398,35 @@ void input_shutdown() {
     while (!g_in.gamepads.empty()) close_gamepad_unlocked(g_in.gamepads.back());
 }
 
+void input_hold(bool held, SDL_Window* window) {
+    std::lock_guard<std::mutex> lk(g_in.mtx);
+    if (g_in.held == held) return;
+    release_all_unlocked();
+    if (held) {
+        const bool captured = g_in.mouse_captured;
+        if (captured) set_mouse_capture_unlocked(window, false);
+        if (window) SDL_SetWindowTitle(window, kProductName);
+        if (g_in.gamepad) SDL_RumbleGamepad(g_in.gamepad, 0, 0, 0);
+        g_in.held = true;
+        g_in.capture_later = captured;
+        return;
+    }
+    g_in.held = false;
+    int count = 0;
+    const bool* const down = SDL_GetKeyboardState(&count);
+    for (int sc = 0; sc < 512; ++sc) g_in.ignored_keys[sc] = window && sc < count && down[sc];
+    g_in.ignored_pad = ~u64{0};  // What is not down leaves it with the next picture
+    set_mouse_capture_unlocked(window, g_in.capture_later);
+}
+
 void input_handle_sdl_event(const SDL_Event& ev, SDL_Window* window) {
     std::lock_guard<std::mutex> lk(g_in.mtx);
     switch (ev.type) {
         case SDL_EVENT_KEY_DOWN: {
             int sc = static_cast<int>(ev.key.scancode);
-            if (sc < 0 || sc >= 512) break;
+            if (sc < 0 || sc >= 512 || g_in.held) break;
+            if (g_in.ignored_keys[sc] && ev.key.repeat) break;
+            g_in.ignored_keys[sc] = false;
             if (sc == SDL_SCANCODE_R && !g_in.keys[sc] && (g_in.menu || g_in.keys[kMenuKeyR])) sc = kMenuKeyR;
             g_in.keys[sc] = true;
             if (ev.key.repeat) break;
@@ -400,6 +441,7 @@ void input_handle_sdl_event(const SDL_Event& ev, SDL_Window* window) {
             break;
         }
         case SDL_EVENT_MOUSE_BUTTON_DOWN: {
+            if (g_in.held) break;
             // The mouse buttons are Punch/Kick/Shoot: with a free cursor, attacking can hit the close button. The click that
             // locks it is only for that.
             if (window && !g_in.mouse_captured) {
@@ -422,7 +464,7 @@ void input_handle_sdl_event(const SDL_Event& ev, SDL_Window* window) {
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             release_all_unlocked();
-            if (g_in.mouse_captured) set_mouse_capture_unlocked(window, false);
+            if (g_in.mouse_captured || g_in.held) set_mouse_capture_unlocked(window, false);
             break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
         case SDL_EVENT_WINDOW_ENTER_FULLSCREEN: {
@@ -444,6 +486,7 @@ void input_handle_sdl_event(const SDL_Event& ev, SDL_Window* window) {
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
             if (SDL_Gamepad* gp = SDL_GetGamepadFromID(ev.gbutton.which)) {
                 use_gamepad_unlocked(gp);
+                if (g_in.held) break;
                 for (const auto& b : kPadButtons) {
                     if (b.button == ev.gbutton.button) g_in.recent.pad_buttons |= b.npad;
                 }
@@ -492,13 +535,11 @@ void input_end_frame(u64 frame_number, SDL_Window* window) {
 
     // 2. Merge live SDL3 Gamepad state (if connected), and then the movement of the mouse
     snap.buttons |= actions.pad_buttons;
-    if (window && g_in.gamepad) {
+    if (window && g_in.gamepad && !g_in.held) {
         SDL_Gamepad* gp = g_in.gamepad;
-        for (const auto& b : kPadButtons) {
-            if (SDL_GetGamepadButton(gp, b.button)) snap.buttons |= b.npad;
-        }
-        if (SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 8192)  snap.buttons |= npad_btn::ZL;
-        if (SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 8192) snap.buttons |= npad_btn::ZR;
+        const u64 down = pad_buttons_down(gp);
+        g_in.ignored_pad &= down;
+        snap.buttons |= down & ~g_in.ignored_pad;
         merge_stick(gp, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, snap.stick_lx, snap.stick_ly);
         merge_stick(gp, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, snap.stick_rx, snap.stick_ry);
     }
@@ -583,7 +624,7 @@ void input_get_keyboard_bitmap(u64 out_bits[4]) {
 
 void input_set_rumble(float low_amp, float high_amp) {
     std::lock_guard<std::mutex> lk(g_in.mtx);
-    if (!g_in.gamepad) return;
+    if (!g_in.gamepad || g_in.held) return;
     const Uint16 lo = static_cast<Uint16>(std::clamp(low_amp, 0.0f, 1.0f) * 65535.0f);
     const Uint16 hi = static_cast<Uint16>(std::clamp(high_amp, 0.0f, 1.0f) * 65535.0f);
     SDL_RumbleGamepad(g_in.gamepad, lo, hi, 100);

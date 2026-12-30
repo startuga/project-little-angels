@@ -1,7 +1,7 @@
 #pragma once
 
-#include "canvas.hpp"
 #include "install/installer.hpp"
+#include "menu/option_list.hpp"
 #include "platform/options.hpp"
 #include "sound.hpp"
 
@@ -18,13 +18,7 @@ struct SDL_Window;
 
 namespace b2::launcher {
 
-enum class Action { Up, Down, Left, Right, Ok, Back, PreviousTab, NextTab };
-
-// What the last used device calls the buttons
-struct Buttons {
-    std::string ok = "Enter", back = "Esc", previous_tab = "Q", next_tab = "E";
-    bool gamepad = false;
-};
+using menu::Action, menu::Align, menu::Buttons, menu::Canvas, menu::Color, menu::Rect, menu::Spot, menu::TextStyle, menu::kHeight, menu::kWidth;
 
 // The menus: installs the game, changes its settings and starts it.
 class Launcher {
@@ -59,12 +53,6 @@ private:
         std::string license = {};  // A page that a question can open. It stays open meanwhile.
         int answer = kNo;
         int answers() const { return license.empty() ? 2 : 3; }
-    };
-    struct Spot {  // Something the mouse can use
-        Rect box;
-        int index = -1;
-        std::optional<Action> action;
-        std::optional<platform::Category> tab = {};
     };
 
     void select(const Spot& spot);
@@ -137,7 +125,6 @@ private:
     platform::Category tab_ = platform::Category::Display;  // Of the game options
     std::vector<platform::Option> options_;                 // Of this page and tab
     std::filesystem::path shortcut_;         // On the desktop, empty when there is none
-    u32 monitors_ = 1;
     platform::Upscaler asked_ = platform::Upscaler::Off;  // About its download, and the answer was not yes
 
     Sound sound_;

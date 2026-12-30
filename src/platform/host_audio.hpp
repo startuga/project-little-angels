@@ -2,13 +2,15 @@
 
 #include "common/types.hpp"
 
+#include <atomic>
 #include <cstddef>
 
 namespace b2::platform {
 
 struct AudioConfig {
     bool muted = false;      // true in --headless or --mute (keeps exact timing without speaker output)
-    float master_volume = 1.0f;
+    std::atomic<float> master_volume = 1.0f;  // This one and the next can change at any time
+    std::atomic<bool> quiet = false;          // Plays on without being heard
     u32 channels = 6;  // For which the game mixes its sound, as on the console. 0 = as many as Windows plays.
 };
 
@@ -29,7 +31,8 @@ public:
     bool open(u32 sample_rate, u32 channels);
     void close();
     void set_started(bool started);
-    void set_volume(float vol);
+    void set_volume(float vol);  // Of the game
+    void follow_volume();        // Takes the one of audio_config(), if it changed
 
     // Push interleaved S16LE PCM bytes to SDL3 audio stream (or discard silently if muted). The order of the speakers is
     // the one of SDL and of the game: front left and right, centre, low, back left and right, left and right.
@@ -50,6 +53,7 @@ private:
     u32 sample_rate_ = 48000;
     u32 channels_ = 2;
     float volume_ = 1.0f;
+    float gain_ = 1.0f;  // The one that the stream has
     bool open_ = false;
     bool sdl_audio_inited_ = false;
 };

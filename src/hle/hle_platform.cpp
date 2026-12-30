@@ -2,6 +2,7 @@
 
 #include "platform/host_audio.hpp"
 #include "platform/host_input.hpp"
+#include "runtime/game_clock.hpp"
 #include "runtime/game_options.hpp"
 #include "runtime/image_loader.hpp"
 #include "runtime/memory.hpp"
@@ -269,6 +270,7 @@ struct GuestAudioOut {
     std::mutex mtx;  // Guards everything here, the SDL stream included
     std::atomic<bool> started{false};
     bool pump_running = false;
+    bool held = false;  // Together with the time of the game
     u64 event_va = 0;
     u32 sample_rate = 48000;
     u32 channels = 2;
@@ -307,14 +309,23 @@ std::chrono::microseconds audio_out_pump(GuestAudioOut& ao) {
     using namespace std::chrono_literals;
     std::unique_lock<std::mutex> lk(ao.mtx);
     if (!ao.started.load(std::memory_order_relaxed)) return 4ms;
+    ao.host.follow_volume();
+    if (ao.held != game_time_held()) {
+        ao.held = !ao.held;
+        ao.host.set_started(!ao.held);
+    }
+    // The game times its sound, and its videos, by these buffers: with nothing to play them, the clock gives the pace
+    const auto now = std::chrono::steady_clock::now();
+    if (ao.held) {
+        ao.silent_until = std::max(ao.silent_until, now);
+        return 2ms;
+    }
     const u32 bytes_per_sec = std::max(1u, ao.sample_rate * ao.channels * 2u);
     // Keep ~45ms audio cushion in SDL3 stream for smooth, crackle-free playback
     const int max_queued = static_cast<int>((bytes_per_sec * 45ULL) / 1000ULL);
     const bool silent = !ao.host.has_output();
     const int queued = silent ? 0 : ao.host.queued_bytes();
     if (queued > max_queued || ao.pending_bufs.empty()) return 2ms;
-    // The game times its sound, and its videos, by these buffers: with nothing to play them, the clock gives the pace
-    const auto now = std::chrono::steady_clock::now();
     if (silent && now < ao.silent_until) {
         return std::min<std::chrono::microseconds>(std::chrono::ceil<std::chrono::microseconds>(ao.silent_until - now), 20ms);
     }
@@ -392,7 +403,7 @@ void hle_aud_start(CpuContext& ctx) {
     {
         std::lock_guard<std::mutex> lk(ao->mtx);
         ao->started.store(true);
-        ao->host.set_started(true);
+        ao->host.set_started(!ao->held);
     }
     hle_log("nn::audio", "StartAudioOut(out=0x%llx)", static_cast<unsigned long long>(ctx.x[0]));
     ctx.x[0] = 0;

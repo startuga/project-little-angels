@@ -88,17 +88,8 @@ bool VkContext::create_window(std::string& err) {
         else std::fprintf(stderr, "[b2_gfx] WARNING: there is no monitor %u, using the main one.\n", cfg_.monitor);
         SDL_free(displays);
     }
-    int w = kWindowWidth, h = kWindowHeight;
-    if (cfg_.width != 0 && cfg_.window_mode != WindowMode::Fullscreen) {
-        const int wanted_w = static_cast<int>(cfg_.width), wanted_h = static_cast<int>(cfg_.height);
-        const SDL_DisplayMode* desktop = SDL_GetDesktopDisplayMode(display);
-        if (desktop && (wanted_w > desktop->w || wanted_h > desktop->h)) {
-            std::fprintf(stderr, "[b2_gfx] WARNING: a window of %dx%d does not fit in the monitor, using %dx%d.\n", wanted_w, wanted_h, w, h);
-        } else {
-            w = wanted_w;
-            h = wanted_h;
-        }
-    }
+    int w = 0, h = 0;
+    window_size(display, w, h);
     // Hidden until it is in place, in the right mode and with a graphics card that can draw in it
     window_ = SDL_CreateWindow(cfg_.title.c_str(), w, h, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN);
     if (!window_) {
@@ -109,6 +100,68 @@ bool VkContext::create_window(std::string& err) {
     SDL_SetWindowPosition(window_, centered, centered);
     set_window_mode(cfg_.window_mode);
     return true;
+}
+
+void VkContext::window_size(u32 display, int& w, int& h) const {
+    w = b2::platform::kWindowWidth;
+    h = b2::platform::kWindowHeight;
+    if (cfg_.width == 0 || cfg_.window_mode == b2::platform::WindowMode::Fullscreen) return;
+    const int wanted_w = static_cast<int>(cfg_.width), wanted_h = static_cast<int>(cfg_.height);
+    const SDL_DisplayMode* desktop = SDL_GetDesktopDisplayMode(display);
+    if (desktop && (wanted_w > desktop->w || wanted_h > desktop->h)) {
+        std::fprintf(stderr, "[b2_gfx] WARNING: a window of %dx%d does not fit in the monitor, using %dx%d.\n", wanted_w, wanted_h, w, h);
+        return;
+    }
+    w = wanted_w;
+    h = wanted_h;
+}
+
+void VkContext::update_cursor() {
+    if (cursor_always_ || window_mode_ == b2::platform::WindowMode::Window) SDL_ShowCursor();
+    else SDL_HideCursor();
+}
+
+void VkContext::show_cursor(bool always) {
+    cursor_always_ = always;
+    if (window_) update_cursor();
+}
+
+void VkContext::set_vsync(bool on) {
+    cfg_.vsync = on;
+    swapchain_stale_ = true;
+}
+
+void VkContext::set_every_picture(bool on) {
+    if (cfg_.every_picture == on) return;
+    cfg_.every_picture = on;
+    swapchain_stale_ = true;
+}
+
+void VkContext::set_light(u32 peak, u32 picture, u32 hud, bool srgb_gamma) {
+    cfg_.hdr_peak = peak;
+    cfg_.hdr_picture = picture;
+    cfg_.hdr_hud = hud;
+    cfg_.hdr_srgb_gamma = srgb_gamma;
+    swapchain_stale_ = true;  // The next one reads them
+}
+
+void VkContext::change_window(b2::platform::WindowMode mode, u32 width, u32 height) {
+    using b2::platform::WindowMode;
+    if (!window_) return;
+    const bool resized = width != cfg_.width || height != cfg_.height || cfg_.window_mode == WindowMode::Fullscreen;
+    cfg_.window_mode = mode;
+    cfg_.width = width;
+    cfg_.height = height;
+    set_window_mode(mode);
+    if (mode == WindowMode::Window && resized) {
+        const SDL_DisplayID display = SDL_GetDisplayForWindow(window_);
+        const int centered = static_cast<int>(SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+        int w = 0, h = 0;
+        window_size(display, w, h);
+        SDL_SetWindowSize(window_, w, h);
+        SDL_SetWindowPosition(window_, centered, centered);
+    }
+    swapchain_stale_ = true;
 }
 
 void VkContext::set_window_mode(b2::platform::WindowMode mode) {
@@ -122,7 +175,6 @@ void VkContext::set_window_mode(b2::platform::WindowMode mode) {
     }
     if (mode == WindowMode::Window) {
         ok = SDL_SetWindowFullscreen(window_, false);
-        SDL_ShowCursor();
         SDL_SyncWindow(window_);
         if (previous == WindowMode::Fullscreen && !(SDL_GetWindowFlags(window_) & SDL_WINDOW_MAXIMIZED)) {
             // The display scale can change together with the resolution, and SDL then restores the wrong size
@@ -147,8 +199,8 @@ void VkContext::set_window_mode(b2::platform::WindowMode mode) {
             if (!wanted) find(desktop->w, desktop->h);
         }
         ok = SDL_SetWindowFullscreenMode(window_, wanted) && SDL_SetWindowFullscreen(window_, true);
-        SDL_HideCursor();
     }
+    update_cursor();
     if (!ok) std::fprintf(stderr, "[b2_gfx] WARNING: could not change the window mode: %s\n", SDL_GetError());
 }
 
@@ -197,12 +249,13 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
     has_hdr_formats_ = !headless_ && cfg_.hdr != b2::platform::Hdr::Off && has_extension(avail_exts, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     if (has_hdr_formats_) inst_exts.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
 
-    has_upscaler_needs_ = cfg_.upscaler != nullptr;
-    if (cfg_.upscaler) {
-        const std::vector<const char*> needed = cfg_.upscaler->instance_extensions();
-        has_upscaler_needs_ = std::ranges::all_of(needed, [&](const char* name) { return has_extension(avail_exts, name); });
-        if (has_upscaler_needs_) add_names(inst_exts, needed);
-    }
+    usable_upscalers_ = cfg_.upscalers;
+    std::erase_if(usable_upscalers_, [&](Upscaler* u) {
+        const std::vector<const char*> needed = u->instance_extensions();
+        if (!std::ranges::all_of(needed, [&](const char* name) { return has_extension(avail_exts, name); })) return true;
+        add_names(inst_exts, needed);
+        return false;
+    });
 
     std::vector<const char*> layers;
     bool use_debug_utils = false;
@@ -302,7 +355,7 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
         }
     }
 
-    const auto create_device = [&](bool for_upscaler) {
+    const auto create_device = [&] {
         auto feats2 = vk_init<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
         feats2.features = features_;
         auto vk11 = vk_init<VkPhysicalDeviceVulkan11Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES);
@@ -318,11 +371,11 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
             vk13.pNext = &pipeline_lib;
         }
         std::vector<const char*> extensions = enabled_dev_exts;
-        if (for_upscaler) {
+        std::erase_if(usable_upscalers_, [&](Upscaler* u) {
             std::vector<const char*> needed;
             void* features = nullptr;
-            if (!cfg_.upscaler->device_needs(instance_, phys_dev_, needed, features)) return VK_ERROR_FEATURE_NOT_PRESENT;
-            if (!std::ranges::all_of(needed, [&](const char* name) { return has_extension(dev_exts, name); })) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            if (!u->device_needs(instance_, phys_dev_, needed, features)) return true;
+            if (!std::ranges::all_of(needed, [&](const char* name) { return has_extension(dev_exts, name); })) return true;
             add_names(extensions, needed);
             for (auto* more = static_cast<VkBaseOutStructure*>(features); more != nullptr;) {
                 VkBaseOutStructure* const next = more->pNext;
@@ -331,13 +384,24 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
                     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: turn_on_also(vk11, more); break;
                     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: turn_on_also(vk12, more); break;
                     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: turn_on_also(vk13, more); break;
-                    default:
-                        more->pNext = static_cast<VkBaseOutStructure*>(vk13.pNext);
-                        vk13.pNext = more;
+                    default: {
+                        // No structure can be there twice
+                        auto* known = static_cast<VkBaseOutStructure*>(vk13.pNext);
+                        while (known && known->sType != more->sType) known = known->pNext;
+                        if (!known) {
+                            more->pNext = static_cast<VkBaseOutStructure*>(vk13.pNext);
+                            vk13.pNext = more;
+                        } else if (more->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR) {
+                            turn_on_also(*reinterpret_cast<VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR*>(known), more);
+                        } else {
+                            return true;  // Of a size that is not known here
+                        }
+                    }
                 }
                 more = next;
             }
-        }
+            return false;
+        });
 
         const float q_prio = 1.0f;
         auto qci = vk_init<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
@@ -356,10 +420,14 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
         return made;
     };
     // An upscaler that cannot work must not keep the game from starting
-    if (has_upscaler_needs_) has_upscaler_needs_ = create_device(true) == VK_SUCCESS;
-    if (const VkResult r = has_upscaler_needs_ ? VK_SUCCESS : create_device(false); r != VK_SUCCESS) {
+    VkResult made = create_device();
+    while (made != VK_SUCCESS && !usable_upscalers_.empty()) {
+        usable_upscalers_.pop_back();
+        made = create_device();
+    }
+    if (made != VK_SUCCESS) {
         device_ = VK_NULL_HANDLE;
-        err = driver_error("vkCreateDevice", r);
+        err = driver_error("vkCreateDevice", made);
         return false;
     }
     volkLoadDevice(device_);
@@ -688,6 +756,7 @@ bool VkContext::poll_events() {
             }
             continue;  // Enter is also Kick, so the game must not see it
         }
+        if (event_taker_ && event_taker_(ev)) continue;
         b2::platform::input_handle_sdl_event(ev, window_);
     }
     return true;

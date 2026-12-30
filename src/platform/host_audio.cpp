@@ -64,8 +64,9 @@ bool HostAudioOut::open(u32 sample_rate, u32 channels) {
         return true;
     }
 
-    SDL_SetAudioStreamGain(st, std::clamp(volume_ * audio_config().master_volume, 0.0f, 1.0f));
     stream_ = st;
+    gain_ = 1.0f;  // As SDL makes them
+    follow_volume();
     open_ = true;
     SDL_AudioSpec src_s{}, dst_s{};
     SDL_GetAudioStreamFormat(st, &src_s, &dst_s);
@@ -96,10 +97,14 @@ void HostAudioOut::set_started(bool started) {
 
 void HostAudioOut::set_volume(float vol) {
     volume_ = std::clamp(vol, 0.0f, 1.0f);
-    if (stream_) {
-        SDL_SetAudioStreamGain(static_cast<SDL_AudioStream*>(stream_),
-                               std::clamp(volume_ * audio_config().master_volume, 0.0f, 1.0f));
-    }
+    follow_volume();
+}
+
+void HostAudioOut::follow_volume() {
+    const float wanted = audio_config().quiet ? 0.0f : std::clamp(volume_ * audio_config().master_volume, 0.0f, 1.0f);
+    if (!stream_ || wanted == gain_) return;
+    SDL_SetAudioStreamGain(static_cast<SDL_AudioStream*>(stream_), wanted);
+    gain_ = wanted;
 }
 
 void HostAudioOut::submit_pcm_s16(const void* data, std::size_t bytes) {

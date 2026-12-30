@@ -58,7 +58,10 @@ PicturePresenter::~PicturePresenter() {
         if (s.memory) vkFreeMemory(dev, s.memory, nullptr);
     }
     for (const VkSemaphore s : drawn_sems_) vkDestroySemaphore(dev, s, nullptr);
-    if (acquired_) vkDestroyFence(dev, acquired_, nullptr);
+    if (acquired_) {
+        if (window_image_) vkWaitForFences(dev, 1, &acquired_, VK_TRUE, 100'000'000);
+        vkDestroyFence(dev, acquired_, nullptr);
+    }
     if (pool_) vkDestroyCommandPool(dev, pool_, nullptr);
 }
 
@@ -176,7 +179,14 @@ void PicturePresenter::run() {
     for (;;) {
         if (hurry_ || stop_) {
             while (current_ || next_) {
-                if (!current_) take_next();
+                if (!current_) {
+                    if (next_->picture.again && !next_->prepared) {
+                        lk.unlock();
+                        prepare(*next_);
+                        lk.lock();
+                    }
+                    take_next();
+                }
                 lk.unlock();
                 if (current_->moment != 1.0) draw(1.0);
                 end_current();

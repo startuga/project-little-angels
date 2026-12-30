@@ -405,6 +405,27 @@ void test_several_gamepads() {
         SDL_SetJoystickVirtualButton(pads[1], SDL_GAMEPAD_BUTTON_EAST, true);
         picture();
         CHECK(input_button_set(ButtonIcons::Auto) == ButtonSet::Xbox);
+
+        // Nothing of what is pressed while the menu of this program is open reaches the game, not even later
+        SDL_SetJoystickVirtualButton(pads[1], SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, false);
+        SDL_SetJoystickVirtualAxis(pads[1], SDL_GAMEPAD_AXIS_LEFTX, 0);
+        CHECK(SDL_GetWindowRelativeMouseMode(window) && picture().buttons == npad_btn::A);
+        input_hold(true, window);
+        CHECK(!SDL_GetWindowRelativeMouseMode(window) && picture().buttons == 0);
+        SDL_SetJoystickVirtualButton(pads[1], SDL_GAMEPAD_BUTTON_EAST, false);
+        SDL_SetJoystickVirtualButton(pads[1], SDL_GAMEPAD_BUTTON_SOUTH, true);
+        send(key_event(SDL_EVENT_KEY_DOWN, SDL_SCANCODE_W));
+        send(click_event(SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_LEFT));
+        CHECK(picture().buttons == 0 && picture().stick_ly == 0);
+        input_hold(false, window);
+        CHECK(SDL_GetWindowRelativeMouseMode(window));
+        CHECK(picture().buttons == 0);  // Still down from then
+        SDL_SetJoystickVirtualButton(pads[1], SDL_GAMEPAD_BUTTON_SOUTH, false);
+        picture();
+        SDL_SetJoystickVirtualButton(pads[1], SDL_GAMEPAD_BUTTON_SOUTH, true);
+        CHECK(picture().buttons == npad_btn::B);
+        SDL_SetJoystickVirtualButton(pads[1], SDL_GAMEPAD_BUTTON_SOUTH, false);
+        picture();
         SDL_DetachVirtualJoystick(ids[1]);
         picture();
         CHECK(input_button_set(ButtonIcons::Auto) == ButtonSet::Keyboard);

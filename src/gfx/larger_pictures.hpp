@@ -54,6 +54,7 @@ public:
     // Makes a part of what was asked for. Called before each submission, which can already use what this gives.
     void work(const Progress& progress);
 
+    bool has_work() const;  // Something was asked for and is not there yet
     VkDeviceSize memory_used() const { return used_; }
     // How much larger a picture can be, or 0 if it is not worth it
     static u32 times_for(u32 width, u32 height, u32 wanted);

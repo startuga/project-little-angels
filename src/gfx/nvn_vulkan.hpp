@@ -38,6 +38,7 @@ struct NvnBackendConfig {
     bool sharper_textures = false;  // Textures of the world that are drawn larger than they are get a better filter than the one of the card
     bool gpu_texture_decoding = false;  // ASTC textures are decoded by the graphics card, not by the CPU
     u32 frame_rate = kGameFrameRate;  // Pictures per second on the screen, or 0 for as many as possible. The game stays at 60.
+    b2::platform::SettingsFile* settings = nullptr;  // With it, a menu over the game can change the options while it runs
     bool log_performance = true;
     bool headless = false;
     bool uncapped = false;      // disable 60.000 Hz frame pacer (benchmarks)

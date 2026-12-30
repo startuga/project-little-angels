@@ -216,8 +216,8 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     std::ranges::sort(percents);
     std::vector<Choice> volumes;
     for (const u32 v : percents) volumes.push_back({std::to_string(v), std::to_string(v) + "%"});
-    add("audio", "volume", "Volume", "Volume of the whole game, and of this launcher.", std::move(volumes), std::to_string(s.volume));
-    add("audio", "mute", "Mute", "No sound at all, in the game and in this launcher.", on_off, as_switch(s.mute));
+    add("audio", "volume", "Volume", "Volume of the whole game, and of the launcher.", std::move(volumes), std::to_string(s.volume));
+    add("audio", "mute", "Mute", "No sound at all, in the game and in the launcher.", on_off, as_switch(s.mute));
     std::vector<Choice> outputs;
     for (const SoundOutput& o : kSoundOutputs) outputs.push_back({std::string(o.name), std::string(o.label)});
     add("audio", "output", "Sound Output", "The speakers the game mixes its sound for. If something sounds wrong, go back to Original.",

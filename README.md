@@ -38,11 +38,23 @@ build/mingw-release/b2_recomp.exe <main da v1.2.0> generated --shards 96
 | Mudar a gravidade | F | carregar no manípulo esquerdo |
 | Objetos | 1 2 3 4 ou setas | cruz |
 | Livro, pausa | Tab, Esc | −, + |
+| Menu das opções | F5 | os dois manípulos carregados ao mesmo tempo, ou o painel tátil de um comando de PlayStation |
 
 Nos menus o botão esquerdo é OK, o direito volta atrás e R é só X. O rato fica preso ao jogo (F1 solta-o): logo ao abrir se ocupa o
 monitor todo, com o primeiro clique se é uma janela. A câmara roda exatamente o que o rato anda, sem passar pelo manípulo, que tem
 velocidade máxima, zona morta e suavização (`turn_with_mouse` e `follow_mouse` em `src/runtime/game_options.cpp`); por isso
 o "Camera Speed" do jogo só serve para o comando, e o rato tem o seu Mouse Speed. Com vários comandos ligados joga o último em que se mexeu.
+
+## Menu dentro do jogo
+F5 abre por cima do jogo as mesmas opções do launcher (`src/menu`), com o jogo, o relógio e o som parados. O que se muda vê-se logo
+no mesmo instante, porque a última imagem é desenhada outra vez a partir das ordens que o jogo já tinha dado (`redraw` em
+`src/gfx/nvn_vulkan.cpp`). As imagens que ela lê e que já vinham de trás são guardadas quando o menu abre e repostas antes de cada
+vez; assim, voltar à opção anterior devolve a mesma imagem. As opções que o código do jogo lê (Field of View, Object Distance,
+Shadow Distance e Shadow Culling) precisam de duas imagens novas, e o jogo anda esses dois passos sem som.
+
+O que se escolhe fica no `b2recomp.ini` ao fechar o menu. Os upscalers cujo ficheiro já estava na pasta quando o jogo abriu ligam-se,
+trocam-se e desligam-se logo; o da NVIDIA demora cerca de três segundos na primeira vez. Só mudam da próxima vez que o jogo abre, e o
+menu diz quais são: Frame Rate, Aspect Ratio, Monitor, HDR, HDR Highlights, Button Icons, Texture Decoding, Language e Sound Output.
 
 ## Instalador e launcher
 ```powershell
@@ -54,14 +66,14 @@ v1.2.0 (`.nsp`) e `prod.keys`; o jogo é traduzido e compilado no computador del
 
 O `Project Little Angels.exe` instala o jogo, muda as opções (`b2recomp.ini`) e abre-o. Na pasta do jogo fica uma cópia dele, já sem a
 parte de instalar, e o que o jogo escreve na consola vai para `b2recomp.log`. A interface segue o estilo dos menus do jogo,
-mas é toda desenhada em código (`src/tools/b2_launcher/canvas.cpp`, com Direct2D): não usa imagens nem letras do jogo. Os sons
-também são calculados (`synth.cpp`, na mesma pasta) e nenhum vem do jogo. As opções estão em duas páginas: GAME, as do jogo, em
+mas é toda desenhada em código (`src/menu/canvas.cpp`, com Direct2D): não usa imagens nem letras do jogo. Os sons
+também são calculados (`src/tools/b2_launcher/synth.cpp`) e nenhum vem do jogo. As opções estão em duas páginas: GAME, as do jogo, em
 separadores (Display, Graphics, Shadows, HDR, Interface, Sound e Controls; mudam-se com Q e E, L1 e R1 ou o rato), e
 LAUNCHER, onde se desligam o som de fundo, os sons de escolher, as bordas da janela (que depois se arrasta por qualquer sítio
 livre) e o log, inteiro ou por partes, e se cria ou tira um atalho no ambiente de trabalho, que abre a cópia do launcher que
 está com o jogo. O volume, no separador Sound, serve para os dois. A saída de som (Sound Output) escolhe as colunas para que o
 próprio jogo mistura o som: 5.1, como na consola, ou mono, estéreo, 2.1, 4.0, 7.1 ou as que o Windows tiver. A lista das opções e o
-separador de cada uma estão em `src/platform/options.cpp`, fora do launcher, para que outro menu a possa usar.
+separador de cada uma estão em `src/platform/options.cpp`, que serve para o launcher e para o menu dentro do jogo.
 
 Texture Quality trata das texturas do mundo e das personagens, feitas também para 1280x720. Enhanced desenha com um filtro mais
 nítido as que aparecem maiores do que são, por isso nota-se sobretudo perto da câmara e com uma Internal Resolution acima da

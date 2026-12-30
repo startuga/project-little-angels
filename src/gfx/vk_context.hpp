@@ -9,14 +9,18 @@
 #endif
 #include <volk.h>
 
+#include <algorithm>
 #include <atomic>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct SDL_Window;
+union SDL_Event;
 
 namespace b2::gfx {
 
@@ -57,7 +61,7 @@ struct VkContextConfig {
     bool hdr_srgb_gamma = false;
     bool headless = false;
     bool enable_validation = false;
-    Upscaler* upscaler = nullptr;  // What it takes is turned on too, if the graphics card has it
+    std::vector<Upscaler*> upscalers;  // What they take is turned on too, if the graphics card has it. The first one matters most.
     std::string title = kProductName;
 };
 
@@ -77,6 +81,15 @@ public:
     bool is_headless() const { return headless_; }
     // Returns false when the game must exit: the user closed the window and confirmed it, or SDL asked to quit (Ctrl+C).
     bool poll_events();
+    // Gets every event before the game. What it answers `true` to does not reach the game.
+    void set_event_taker(std::function<bool(const SDL_Event&)> taker) { event_taker_ = std::move(taker); }
+
+    // What the user can change while playing. No other thread can be using the swapchain.
+    void set_vsync(bool on);
+    void set_every_picture(bool on);
+    void set_light(u32 peak, u32 picture, u32 hud, bool srgb_gamma);  // As in the configuration
+    void change_window(b2::platform::WindowMode mode, u32 width, u32 height);
+    void show_cursor(bool always);  // Also over the whole monitor
 
     SDL_Window* window() const { return window_; }
     VkInstance instance() const { return instance_; }
@@ -105,7 +118,7 @@ public:
     // Shaders can be compiled on their own and linked into a pipeline at once
     bool has_pipeline_library() const { return has_pipeline_library_; }
     const std::string& device_name() const { return device_name_; }
-    bool has_upscaler_needs() const { return has_upscaler_needs_; }  // Those of the one in the configuration
+    bool can_run(const Upscaler& u) const { return std::ranges::find(usable_upscalers_, &u) != usable_upscalers_.end(); }  // One of those in the configuration
 
     // The first memory type in `type_bits` that has all of `props` and none of `without`, or UINT32_MAX.
     VkDeviceSize card_memory() const;  // The largest part that belongs to the graphics card
@@ -134,8 +147,10 @@ public:
 
 private:
     bool create_window(std::string& err);
+    void window_size(u32 display, int& w, int& h) const;  // In the window mode, without the borders
     bool pick_gpu(std::string& err);
     void set_window_mode(b2::platform::WindowMode mode);
+    void update_cursor();
     bool create_swapchain(u32 w, u32 h, std::string& err);
     void destroy_swapchain();
     ScreenLight read_screen_light() const;
@@ -144,6 +159,8 @@ private:
     VkContextConfig cfg_;
     b2::platform::WindowMode window_mode_ = b2::platform::WindowMode::Window;
     int windowed_x_ = 0, windowed_y_ = 0, windowed_w_ = 0, windowed_h_ = 0;  // Kept while in a full-screen mode
+    bool cursor_always_ = false;
+    std::function<bool(const SDL_Event&)> event_taker_;
     bool headless_ = false;
     bool validation_enabled_ = false;
     SDL_Window* window_ = nullptr;
@@ -178,7 +195,7 @@ private:
     VkPhysicalDeviceFeatures features_{};
     VkPhysicalDeviceLimits limits_{};
     bool has_pipeline_library_ = false;
-    bool has_upscaler_needs_ = false;
+    std::vector<Upscaler*> usable_upscalers_;
     bool has_full_screen_exclusive_ = false;
     bool has_hdr_formats_ = false, has_hdr_metadata_ = false;
     VkDeviceSize host_import_align_ = 0;  // 0 = VK_EXT_external_memory_host not available

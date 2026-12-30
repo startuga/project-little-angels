@@ -1,4 +1,4 @@
-#include "canvas.hpp"
+#include "menu/canvas.hpp"
 
 #include <windows.h>
 
@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <initializer_list>
 #include <numbers>
 #include <stdexcept>
@@ -19,7 +20,7 @@
 
 #pragma clang diagnostic ignored "-Wlanguage-extension-token"  // __uuidof, in the headers of Windows
 
-namespace b2::launcher {
+namespace b2::menu {
 
 using Microsoft::WRL::ComPtr;
 
@@ -71,7 +72,7 @@ struct Stop {
 }  // namespace
 
 struct Canvas::Impl {
-    HWND window;
+    HWND window = nullptr;
     double seconds = 0;
     UINT width = 0, height = 0;
     float scale = 1;                       // Pixels per unit of the 1280x720 space
@@ -82,6 +83,7 @@ struct Canvas::Impl {
     ComPtr<ID2D1DeviceContext> dc;
     ComPtr<ID2D1Effect> blur;
     ComPtr<ID2D1Bitmap1> circle, rune_lines;
+    ComPtr<ID2D1Bitmap1> drawn, readable;  // Without a window
 
     explicit Impl(HWND w) : window(w) {
         check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf()), "Direct2D");
@@ -92,6 +94,8 @@ struct Canvas::Impl {
     void create_device() {
         circle.Reset();
         rune_lines.Reset();
+        drawn.Reset();
+        readable.Reset();
         blur.Reset();
         dc.Reset();
         swap.Reset();
@@ -103,9 +107,18 @@ struct Canvas::Impl {
         }
         if (!d3d) throw std::runtime_error("Windows could not draw this window (Direct3D 11).");
         ComPtr<IDXGIDevice1> dxgi;
+        check(d3d.As(&dxgi), "DXGI");
+        if (window) create_swap_chain(d3d.Get(), dxgi.Get());
+        ComPtr<ID2D1Device> device;
+        check(factory->CreateDevice(dxgi.Get(), &device), "Direct2D device");
+        check(device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc), "Direct2D context");
+        check(dc->CreateEffect(CLSID_D2D1GaussianBlur, &blur), "blur");
+        width = height = 0;
+    }
+
+    void create_swap_chain(ID3D11Device* d3d, IDXGIDevice1* dxgi) {
         ComPtr<IDXGIAdapter> adapter;
         ComPtr<IDXGIFactory2> dxgi_factory;
-        check(d3d.As(&dxgi), "DXGI");
         check(dxgi->GetAdapter(&adapter), "adapter");
         check(adapter->GetParent(IID_PPV_ARGS(&dxgi_factory)), "DXGI factory");
         DXGI_SWAP_CHAIN_DESC1 desc{};
@@ -114,14 +127,9 @@ struct Canvas::Impl {
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.BufferCount = 2;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-        check(dxgi_factory->CreateSwapChainForHwnd(d3d.Get(), window, &desc, nullptr, nullptr, &swap), "window");
+        check(dxgi_factory->CreateSwapChainForHwnd(d3d, window, &desc, nullptr, nullptr, &swap), "window");
         dxgi_factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
         dxgi->SetMaximumFrameLatency(1);
-        ComPtr<ID2D1Device> device;
-        check(factory->CreateDevice(dxgi.Get(), &device), "Direct2D device");
-        check(device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc), "Direct2D context");
-        check(dc->CreateEffect(CLSID_D2D1GaussianBlur, &blur), "blur");
-        width = height = 0;
     }
 
     void fit_window() {
@@ -141,9 +149,32 @@ struct Canvas::Impl {
         const D2D1_BITMAP_PROPERTIES1 properties{{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE}, 96 * scale, 96 * scale,
                                                  D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, nullptr};
         check(dc->CreateBitmapFromDxgiSurface(surface.Get(), &properties, &target), "target");
-        dc->SetTarget(target.Get());
-        dc->SetDpi(96 * scale, 96 * scale);  // Letters and blurs are then as sharp as the window allows
+        draw_to(target.Get());
+    }
+
+    void draw_to(ID2D1Bitmap1* target) {
+        dc->SetTarget(target);
+        dc->SetDpi(96 * scale, 96 * scale);  // Letters and blurs are then as sharp as the size allows
         dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    }
+
+    void fit(Size size, float new_scale) {
+        const bool same = drawn && drawn->GetPixelSize().width == size.width && drawn->GetPixelSize().height == size.height;
+        width = size.width;
+        height = size.height;
+        scale = new_scale;
+        if (!same) {
+            D2D1_BITMAP_PROPERTIES1 properties{{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96, 96, D2D1_BITMAP_OPTIONS_TARGET, nullptr};
+            check(dc->CreateBitmap({width, height}, nullptr, 0, &properties, drawn.ReleaseAndGetAddressOf()), "target");
+            properties.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+            check(dc->CreateBitmap({width, height}, nullptr, 0, &properties, readable.ReleaseAndGetAddressOf()), "copy");
+        }
+        draw_to(drawn.Get());
+    }
+
+    void draw_once() {
+        if (!circle) circle = picture(kArtSize, kArtSize, [&] { draw_circle_art(); });
+        if (!rune_lines) rune_lines = picture(kRunesWidth, kRunesHeight, [&] { draw_rune_lines(); });
     }
 
     // ---- Brushes and text ----
@@ -346,13 +377,13 @@ struct Canvas::Impl {
 };
 
 Canvas::Canvas(HWND__* window) : impl_(std::make_unique<Impl>(window)) {}
+Canvas::Canvas() : impl_(std::make_unique<Impl>(nullptr)) {}
 Canvas::~Canvas() = default;
 
 void Canvas::begin(double seconds) {
     Impl& d = *impl_;
     d.seconds = seconds;
-    if (!d.circle) d.circle = d.picture(kArtSize, kArtSize, [&] { d.draw_circle_art(); });
-    if (!d.rune_lines) d.rune_lines = d.picture(kRunesWidth, kRunesHeight, [&] { d.draw_rune_lines(); });
+    d.draw_once();
     d.fit_window();
     d.dc->BeginDraw();
     d.dc->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -368,6 +399,37 @@ void Canvas::end() {
     // After a driver update or a crash of the graphics card everything has to be created again
     if (hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) d.create_device();
     else check(hr, "picture");
+}
+
+Canvas::Size Canvas::size_of(const Rect& part, float scale) {
+    return {static_cast<u32>(std::max(std::ceil(part.w * scale), 1.0f)), static_cast<u32>(std::max(std::ceil(part.h * scale), 1.0f))};
+}
+
+void Canvas::begin(double seconds, const Rect& part, float scale) {
+    Impl& d = *impl_;
+    d.seconds = seconds;
+    d.draw_once();
+    d.fit(size_of(part, scale), scale);
+    d.corner = {-part.x, -part.y};
+    d.dc->BeginDraw();
+    d.dc->Clear(D2D1_COLOR_F{0, 0, 0, 0});
+    d.dc->SetTransform(D2D1::Matrix3x2F::Translation(d.corner.x, d.corner.y));
+}
+
+void Canvas::end(u8* pixels) {
+    Impl& d = *impl_;
+    const HRESULT hr = d.dc->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        d.create_device();
+        return;
+    }
+    check(hr, "picture");
+    check(d.readable->CopyFromBitmap(nullptr, d.drawn.Get(), nullptr), "copy");
+    D2D1_MAPPED_RECT rows{};
+    check(d.readable->Map(D2D1_MAP_OPTIONS_READ, &rows), "copy");
+    const usize row = usize{d.width} * 4;
+    for (u32 y = 0; y < d.height; ++y) std::memcpy(pixels + y * row, rows.bits + usize{y} * rows.pitch, row);
+    d.readable->Unmap();
 }
 
 float Canvas::x_of(float pixel) const { return pixel / impl_->scale - impl_->corner.x; }
@@ -453,6 +515,19 @@ void Canvas::page_title(std::string_view text) {
     const auto letters = [&] { d.dc->DrawTextLayout({84, 28}, layout.Get(), d.solid({0.72f, 0.94f, 1.0f, 1}).Get()); };
     d.blurred(d.record(letters).Get(), 5);
     letters();
+}
+
+void Canvas::panel(const Rect& box) {
+    Impl& d = *impl_;
+    d.dc->FillRectangle(d2d(box), d.linear({0, box.y}, {0, box.y + box.h}, {{0, {0.012f, 0.060f, 0.150f, 0.93f}}, {0.5f, {0.006f, 0.030f, 0.080f, 0.88f}},
+                                                                            {1, {0.002f, 0.012f, 0.034f, 0.93f}}}).Get());
+    d.dc->DrawRectangle({box.x + 0.75f, box.y + 0.75f, box.x + box.w - 0.75f, box.y + box.h - 0.75f}, d.solid({0.30f, 0.66f, 0.92f, 0.50f}).Get(), 1.5f);
+}
+
+void Canvas::line(const Rect& box, float opacity) {
+    Impl& d = *impl_;
+    const Color ink{0.45f, 0.86f, 1.0f, 1}, clear{0.45f, 0.86f, 1.0f, 0};
+    d.dc->FillRectangle(d2d(box), d.linear({box.x, 0}, {box.x + box.w, 0}, {{0, clear}, {0.2f, ink}, {0.8f, ink}, {1, clear}}, opacity).Get());
 }
 
 void Canvas::row(const Rect& box, bool selected) {
@@ -569,4 +644,4 @@ void Canvas::key(std::string_view label, const Rect& box) {
     text(label, box, {.size = 14, .color = {0.12f, 0.13f, 0.18f, 1}, .align = Align::Center});
 }
 
-}  // namespace b2::launcher
+}  // namespace b2::menu

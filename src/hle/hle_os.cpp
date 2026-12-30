@@ -1,6 +1,7 @@
 #include "hle/hle_registry.hpp"
 
 #include "runtime/dispatch.hpp"
+#include "runtime/game_clock.hpp"
 #include "runtime/image_loader.hpp"
 #include "runtime/memory.hpp"
 
@@ -93,28 +94,14 @@ void hle_os_set_tls_alloc(CpuContext& ctx) {
 }
 
 // =============================================================================
-// System Tick (19.2 MHz via Windows QPC)
+// System Tick
 // =============================================================================
 
-u64 current_system_tick_19_2mhz() {
-#ifdef _WIN32
-    static LARGE_INTEGER freq = [] { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return f; }();
-    static LARGE_INTEGER t0   = [] { LARGE_INTEGER t{}; QueryPerformanceCounter(&t); return t; }();
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    const u64 delta = static_cast<u64>(now.QuadPart - t0.QuadPart);
-    const u64 f = static_cast<u64>(freq.QuadPart);
-    return (delta / f) * 19200000ULL + ((delta % f) * 19200000ULL) / f;
-#else
-    return 0;
-#endif
-}
-
-void hle_os_get_tick_freq(CpuContext& ctx) { ctx.x[0] = 19200000ULL; }
-void hle_os_get_tick(CpuContext& ctx) { ctx.x[0] = current_system_tick_19_2mhz(); }
+void hle_os_get_tick_freq(CpuContext& ctx) { ctx.x[0] = kTicksPerSecond; }
+void hle_os_get_tick(CpuContext& ctx) { ctx.x[0] = b2::rt::game_ticks(); }
 void hle_os_tick_to_ns(CpuContext& ctx) {
     const u64 ticks = ctx.x[0];
-    ctx.x[0] = (ticks / 19200000ULL) * 1000000000ULL + ((ticks % 19200000ULL) * 1000000000ULL) / 19200000ULL;
+    ctx.x[0] = (ticks / kTicksPerSecond) * 1000000000ULL + ((ticks % kTicksPerSecond) * 1000000000ULL) / kTicksPerSecond;
 }
 
 // =============================================================================

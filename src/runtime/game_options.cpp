@@ -54,6 +54,7 @@ struct Shot {
     float place[3] = {}, direction[3] = {}, angle = 0;
 };
 Shot g_shot;
+float g_view = kGameFieldOfView;  // The option in that shot
 
 Shot shot_of(u64 camera, float angle) {
     Shot s{.angle = angle};
@@ -178,17 +179,19 @@ u32 scene_base_step(u32 original) {
 }
 
 float camera_angle(u64 camera, float original) {
-    if (g_game_options.field_of_view == kGameFieldOfView) return original;
+    const float view = g_game_options.field_of_view;
+    if (view == kGameFieldOfView && g_wider.load(std::memory_order_relaxed) == 1.0f) return original;
     if (camera == variable(kCamera)) {
         const auto half_height = [](float degrees) { return std::tan(degrees * std::numbers::pi_v<float> / 360.0f); };
-        const float chosen = half_height(g_game_options.field_of_view) / half_height(kGameFieldOfView);
+        const float chosen = half_height(view) / half_height(kGameFieldOfView);
         const float wanted = (mem_read<u64>(variable(kFlags)) & kNotPlaying) != 0 ? 1.0f : chosen;
         const Shot shot = shot_of(camera, original);
-        // Without a cut the change takes half a second, so that the picture does not jump
-        const float step = same_shot(shot, g_shot) ? (chosen - 1.0f) / 30.0f : chosen;
+        // Without a cut the change takes half a second, so that the picture does not jump. Another choice of the player shows at once.
+        const float step = same_shot(shot, g_shot) && view == g_view ? (chosen - 1.0f) / 30.0f : chosen;
         const float now = g_wider.load(std::memory_order_relaxed);
         g_wider.store(now < wanted ? std::min(now + step, wanted) : std::max(now - step, wanted), std::memory_order_relaxed);
         g_shot = shot;
+        g_view = view;
     }
     return seen_angle(original);
 }

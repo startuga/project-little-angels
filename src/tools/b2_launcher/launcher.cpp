@@ -19,6 +19,7 @@
 namespace b2::launcher {
 
 namespace fs = std::filesystem;
+using menu::kBright, menu::kDim, menu::kGold, menu::kSoft, menu::kTabs;
 
 namespace {
 
@@ -26,13 +27,7 @@ constexpr const char* kLogFile = "b2recomp.log";
 // These two options are not in the settings file
 constexpr std::string_view kShortcut = "shortcut", kUpscalerFile = "upscaler_file";
 
-constexpr Color kBright{0.72f, 0.95f, 1.0f, 1};
-constexpr Color kDim{0.42f, 0.66f, 0.76f, 1};
-constexpr Color kGold{0.90f, 0.74f, 0.38f, 1};
-constexpr Color kSoft{0.80f, 0.85f, 1.0f, 1};
-
 constexpr float kRowLeft = 100, kRowWidth = 1080;
-constexpr int kTabs = static_cast<int>(platform::Category::Launcher);  // All before it are about the game
 
 std::string upper(std::string_view text) {
     std::string out(text);
@@ -61,19 +56,6 @@ fs::path remember_file() {
     const fs::path file = folder ? fs::path(folder) / "installed_to.txt" : fs::path();
     SDL_free(folder);
     return file;
-}
-
-// The resolutions of the monitor that shows `area`. SDL can list them too, but it takes over a second.
-std::vector<platform::ScreenSize> monitor_modes(const SDL_Rect& area) {
-    std::vector<platform::ScreenSize> out;
-    const HMONITOR monitor = MonitorFromPoint({area.x + area.w / 2, area.y + area.h / 2}, MONITOR_DEFAULTTONEAREST);
-    MONITORINFOEXW info{};
-    info.cbSize = sizeof(info);
-    if (!GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO*>(&info))) return out;
-    DEVMODEW mode{};
-    mode.dmSize = sizeof(mode);
-    for (DWORD i = 0; EnumDisplaySettingsW(info.szDevice, i, &mode); ++i) out.push_back({mode.dmPelsWidth, mode.dmPelsHeight});
-    return out;
 }
 
 // The main menu is a wheel, unless it is so short that everything fits below
@@ -233,7 +215,7 @@ void Launcher::press(Action action) {
             if (action == Action::Left) change_option(-1);
             if (action == Action::Right || action == Action::Ok) change_option(1);
             if (action == Action::PreviousTab || action == Action::NextTab) {
-                open_tab(static_cast<platform::Category>((static_cast<int>(tab_) + (action == Action::NextTab ? 1 : kTabs - 1)) % kTabs));
+                open_tab(menu::next_tab(tab_, action == Action::NextTab));
             }
             if (action == Action::Back) {
                 sound_.play(Effect::Back);
@@ -525,30 +507,15 @@ void Launcher::open_tab(platform::Category tab) {
 void Launcher::change_option(int direction) {
     if (direction != 0) {
         const platform::Option& o = options_[static_cast<usize>(selected_)];
-        const usize count = o.choices.size();
-        if (count == 1) return;
-        const usize next = (o.current + (direction > 0 ? 1 : count - 1)) % count;
+        if (o.choices.size() == 1) return;
         sound_.play(Effect::Move);
         if (o.key == kShortcut) change_shortcut();
         else if (o.key == kUpscalerFile) ask_about_upscaler();
-        else settings_->set(o.section, o.key, o.choices[next].value);
+        else settings_->set(o.section, o.key, menu::next_choice(o, direction).value);
     }
     // The list is made again, because the resolutions depend on the monitor
     const platform::Settings& s = settings_->values();
-    SDL_Rect area{0, 0, 1280, 720};
-    int count = 0;
-    if (SDL_DisplayID* displays = SDL_GetDisplays(&count)) {
-        monitors_ = static_cast<u32>(std::max(count, 1));
-        if (count > 0) SDL_GetDisplayBounds(displays[s.monitor <= monitors_ ? s.monitor - 1 : 0], &area);
-        SDL_free(displays);
-    }
-    options_ = platform::list_options(s, monitors_, {static_cast<u32>(area.w), static_cast<u32>(area.h)}, monitor_modes(area));
-    std::erase_if(options_, [&](const platform::Option& o) {
-        // They come after the option they depend on, so the chosen row stays
-        if (o.key.starts_with("hdr_") && s.hdr == platform::Hdr::Off) return true;
-        if (o.key.starts_with("upscaler_") && s.upscaler == platform::Upscaler::Off) return true;
-        return o.category != (options_page_ == Entry::LauncherOptions ? platform::Category::Launcher : tab_);
-    });
+    options_ = menu::options_of(options_page_ == Entry::LauncherOptions ? platform::Category::Launcher : tab_, s);
     if (const auto quality = std::ranges::find(options_, "upscaler_quality", &platform::Option::key); quality != options_.end()) {
         std::error_code ec;
         const std::string size = " (" + size_text(platform::file_of(s.upscaler)->size) + ")";
@@ -816,30 +783,7 @@ void Launcher::draw_options(Canvas& canvas, const Buttons& buttons) {
     canvas.magic_circle(kWidth / 2, 355, 560, 0.30f);
     canvas.page_title(tabs ? "GAME OPTIONS" : "LAUNCHER OPTIONS");
     if (tabs) draw_tabs(canvas, buttons);
-    const float top = tabs ? 156 : 112;
-    constexpr float kBottom = 582;
-    constexpr float kGap = 6;  // Between the rows. The tails of the letters may use it.
-    const float step = std::min(48.0f, (kBottom - top) / static_cast<float>(options_.size())), row_height = step - kGap;
-    const float letters = std::min(23.0f, 0.75f * step);
-    for (usize i = 0; i < options_.size(); ++i) {
-        const platform::Option& o = options_[i];
-        const int index = static_cast<int>(i);
-        const bool on = selected_ == index;
-        const Rect box{kRowLeft, top + step * static_cast<float>(i), kRowWidth, row_height};
-        const float middle = box.y + row_height / 2;
-        const Rect left{box.x + 560, box.y, 50, row_height}, right{box.x + 960, box.y, 50, row_height};
-        const bool fixed = o.choices.size() == 1;
-        canvas.row(box, on);
-        canvas.text(o.label, {box.x + 90, box.y - kGap / 2, 450, step}, {.size = letters, .color = on ? kBright : kDim, .spacing = 0.8f, .shorten = true});
-        canvas.text(o.choices[o.current].label, {left.x + 50, box.y - kGap / 2, right.x - left.x - 50, step},
-                    {.size = letters, .color = on == fixed ? Color{0.58f, 0.80f, 0.92f, 1} : on ? kBright : kDim, .align = Align::Center, .shorten = true});
-        spots_.push_back({box, index, std::nullopt});
-        if (!on || fixed) continue;
-        canvas.arrow(left.x + 25, middle, false, 1);
-        canvas.arrow(right.x + 25, middle, true, 1);
-        spots_.push_back({left, index, Action::Left});
-        spots_.push_back({right, index, Action::Right});
-    }
+    menu::draw_rows(canvas, options_, selected_, tabs ? 156.0f : 112.0f, 582, {.left = kRowLeft, .width = kRowWidth, .label = 90, .previous = 560, .next = 960}, spots_);
     canvas.text(options_[static_cast<usize>(selected_)].help, {140, 590, 1000, 40},
                 {.size = 21, .color = kSoft, .align = Align::Center, .spacing = 0.8f, .shorten = true});
 }

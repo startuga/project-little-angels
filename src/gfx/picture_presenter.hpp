@@ -33,6 +33,7 @@ struct GamePicture {
     VkFence done = VK_NULL_HANDLE;  // Signaled when they will not be used again
     std::shared_ptr<const PictureValues> values;  // Null if it can only be drawn as it is
     bool only_once = false;                       // It would take too long to draw it again
+    bool again = false;                           // The one before, drawn from the start. An upscaler goes on from what it had.
     std::vector<Image> images;
     ShownPicture shown;
     VkImageLayout shown_layout = VK_IMAGE_LAYOUT_UNDEFINED;

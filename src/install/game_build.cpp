@@ -171,7 +171,8 @@ void build_game(const NsoModule& game, const BuildOptions& options, const std::f
     for (const fs::directory_entry& e : sources) link += L" " + e.path().stem().wstring() + L".o";
     for (const fs::directory_entry& e : fs::directory_iterator(options.engine / "lib")) link += L" " + quoted(e.path());
     for (const wchar_t* library : {L"dbghelp", L"winmm", L"user32", L"gdi32", L"imm32", L"ole32", L"oleaut32", L"version", L"uuid",
-                                   L"advapi32", L"setupapi", L"shell32", L"dinput8"}) {
+                                   L"advapi32", L"setupapi", L"shell32", L"dinput8",
+                                   L"d2d1", L"d3d11", L"dxgi", L"dwrite", L"dxguid"}) {
         link += std::wstring(L" -l") + library;
     }
     run(job, options.cancelled, link, options.work, options.work / "link.log");

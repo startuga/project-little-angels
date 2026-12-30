@@ -93,6 +93,7 @@ add_library(b2_runtime STATIC
     src/runtime/button_signs.cpp
     src/runtime/memory.cpp
     src/runtime/dispatch.cpp
+    src/runtime/game_clock.cpp
     src/runtime/game_options.cpp
     src/runtime/image_loader.cpp
 )
@@ -111,6 +112,16 @@ add_library(b2_platform STATIC
 target_include_directories(b2_platform PUBLIC src)
 target_link_libraries(b2_platform PUBLIC b2_common SDL3::SDL3-static b2_warnings)
 
+# The options as a menu, for the launcher and over the game
+add_library(b2_menu STATIC
+    src/menu/canvas.cpp
+    src/menu/controls.cpp
+    src/menu/game_menu.cpp
+    src/menu/option_list.cpp
+)
+target_include_directories(b2_menu PUBLIC src)
+target_link_libraries(b2_menu PUBLIC b2_platform b2_common SDL3::SDL3-static b2_warnings d2d1 d3d11 dxgi dwrite dxguid)
+
 add_library(b2_gfx STATIC
     src/gfx/gpu_caps.cpp
     src/gfx/vk_context.cpp
@@ -119,6 +130,7 @@ add_library(b2_gfx STATIC
     src/gfx/button_icons.cpp
     src/gfx/button_pictures.cpp
     src/gfx/maxwell_shader.cpp
+    src/gfx/menu_output.cpp
     src/gfx/nvn_vulkan.cpp
     src/gfx/picture_motion.cpp
     src/gfx/picture_presenter.cpp
@@ -134,7 +146,7 @@ add_library(b2_gfx STATIC
 )
 target_include_directories(b2_gfx PUBLIC src)
 target_include_directories(b2_gfx SYSTEM PRIVATE third_party/fidelityfx/api/include third_party/fidelityfx/upscalers/include)
-target_link_libraries(b2_gfx PUBLIC b2_platform b2_runtime b2_common volk Vulkan::Headers SDL3::SDL3-static b2_warnings)
+target_link_libraries(b2_gfx PUBLIC b2_menu b2_platform b2_runtime b2_common volk Vulkan::Headers SDL3::SDL3-static b2_warnings)
 
 add_library(b2_hle STATIC
     src/hle/hle_registry.cpp
@@ -183,13 +195,12 @@ target_link_libraries(b2_install PUBLIC b2_recomp_lib b2_loader b2_platform b2_c
 add_executable(b2_launcher WIN32
     src/tools/b2_launcher/main.cpp
     src/tools/b2_launcher/launcher.cpp
-    src/tools/b2_launcher/canvas.cpp
     src/tools/b2_launcher/shortcut.cpp
     src/tools/b2_launcher/sound.cpp
     src/tools/b2_launcher/synth.cpp
     src/tools/b2_launcher/launcher.rc
 )
-target_link_libraries(b2_launcher PRIVATE b2_install b2_gfx b2_platform b2_common b2_warnings d2d1 d3d11 dxgi dwrite dxguid ole32 shell32 uuid)
+target_link_libraries(b2_launcher PRIVATE b2_install b2_gfx b2_menu b2_platform b2_common b2_warnings ole32 shell32 uuid)
 set_target_properties(b2_launcher PROPERTIES OUTPUT_NAME "Project Little Angels")
 if(MINGW)
     target_link_options(b2_launcher PRIVATE "-Wl,-Xlink=/pdbaltpath:Project Little Angels.pdb")  # Without the folders of who builds it
@@ -201,7 +212,7 @@ if(MINGW)
     target_link_libraries(b2_runner_main PRIVATE b2_hle b2_runtime b2_loader b2_common b2_warnings)
     cmake_path(GET CMAKE_CXX_COMPILER PARENT_PATH B2_COMPILER_BIN)
     cmake_path(GET B2_COMPILER_BIN PARENT_PATH B2_COMPILER_DIR)
-    set(B2_PACKAGE_LIBRARIES b2_hle b2_gfx b2_platform b2_runtime b2_loader b2_common volk SDL3-static)
+    set(B2_PACKAGE_LIBRARIES b2_hle b2_gfx b2_menu b2_platform b2_runtime b2_loader b2_common volk SDL3-static)
     list(TRANSFORM B2_PACKAGE_LIBRARIES REPLACE "(.+)" "$<TARGET_FILE:\\1>" OUTPUT_VARIABLE B2_PACKAGE_FILES)
     add_custom_target(b2_package
         COMMAND ${CMAKE_COMMAND} "-DOUT=${CMAKE_BINARY_DIR}/b2recomp-setup" "-DSOURCE=${CMAKE_SOURCE_DIR}"
@@ -270,6 +281,12 @@ add_executable(b2_launcher_tests
 target_include_directories(b2_launcher_tests PRIVATE src)
 target_link_libraries(b2_launcher_tests PRIVATE b2_common b2_warnings ole32 shell32 uuid)
 add_test(NAME b2_launcher_tests COMMAND b2_launcher_tests)
+
+add_executable(b2_menu_tests
+    tests/test_menu.cpp
+)
+target_link_libraries(b2_menu_tests PRIVATE b2_menu b2_platform b2_common b2_warnings)
+add_test(NAME b2_menu_tests COMMAND b2_menu_tests)
 
 add_executable(b2_fs_tests
     tests/test_hle_fs.cpp

@@ -443,6 +443,10 @@ void LargerPictures::make_levels(VkCommandBuffer cmd, const Picture& p) {
     }
 }
 
+bool LargerPictures::has_work() const {
+    return std::ranges::any_of(pictures_, [](const auto& p) { return p.second.state == State::Making || (p.second.state == State::Waiting && p.second.last_use != 0); });
+}
+
 void LargerPictures::work(const Progress& progress) {
     if (!vk_) return;
     const VkDevice dev = vk_->device();

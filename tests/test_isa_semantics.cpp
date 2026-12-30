@@ -800,8 +800,15 @@ void test_field_of_view() {
     }
     expect(near(last, 65) && largest_step < 0.6f, "Without a cut it takes half a second");
     expect(picture(kScene, 703) > 64 && near(picture(kScene, 800), 50), "And a cut ends it");
+
+    // The menu over the game changes the option in the middle of a shot, and lets the game make only two pictures
+    picture(0, 900);
+    for (const float view : {55.0f, 60.0f, 70.0f, 50.0f, 55.0f, 60.0f, 55.0f, 50.0f}) {
+        g_game_options.field_of_view = view;
+        expect(near(picture(0, 900), view) && near(seen_angle(kAngle) / kDegree, view), "Another choice shows at once");
+    }
+    expect(camera_angle(kCamera, kAngle) == kAngle && seen_angle(kAngle) == kAngle, "Original again, bit by bit");
     g_game_options = {};
-    expect(camera_angle(kCamera, kAngle) == kAngle, "Original again");
     g_image_base = old_base;
     mem_release_arena();
 }

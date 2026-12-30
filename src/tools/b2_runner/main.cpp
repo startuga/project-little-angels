@@ -139,8 +139,7 @@ static void apply_settings(const b2::platform::Settings& s) {
     gfx.log_performance = s.log && s.log_performance;
     b2::hle::g_trace_hle = s.log && s.log_game_calls;
     auto& audio = b2::platform::audio_config();
-    audio.master_volume = static_cast<float>(s.volume) / 100.0f;
-    audio.muted = s.mute;
+    audio.master_volume = s.loudness();
     audio.channels = b2::platform::kSoundOutputs[s.sound_output].channels;
     auto& input = b2::platform::input_config();
     input.mouse_speed = s.mouse_speed;
@@ -182,6 +181,7 @@ int main(int argc, char** argv) {
         std::printf("[b2_runner] Settings: %s\n", settings->path().string().c_str());
         apply_settings(settings->values());
         gfx_cfg.upscaler_folder = settings->path().parent_path() / b2::platform::kUpscalerFolder;
+        gfx_cfg.settings = &*settings;
         main_nso = settings->resolve(settings->values().main_file);
         romfs_dir = settings->resolve(settings->values().romfs_dir);
         save_dir = settings->resolve(settings->values().save_dir);

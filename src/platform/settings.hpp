@@ -83,6 +83,7 @@ struct Settings {
 
     u32 volume = 100;  // Percent
     bool mute = false;
+    float loudness() const { return mute ? 0.0f : static_cast<float>(volume) / 100.0f; }  // From 0 to 1
     u32 sound_output = 0;  // Which one of kSoundOutputs
     bool launcher_ambience = true;  // The launcher has its own sounds. They follow the volume too.
     bool launcher_menu_sounds = true;

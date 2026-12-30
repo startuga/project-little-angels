@@ -1,5 +1,6 @@
 #include "hle/hle_registry.hpp"
 #include "platform/host_audio.hpp"
+#include "runtime/game_clock.hpp"
 #include "runtime/memory.hpp"
 
 #include <SDL3/SDL.h>
@@ -120,6 +121,39 @@ void test_silent_audio_keeps_time(bool muted, const char* what) {
     b2::platform::audio_config().muted = true;
 }
 
+// While the game is held nothing may go on: with a sound that does, its videos would be ahead of their picture afterwards.
+void test_held_game(bool muted) {
+    using namespace std::chrono_literals;
+    b2::platform::audio_config().muted = muted;
+    std::fill(g_mem.begin(), g_mem.end(), u8{0});
+    audio(kOpen);
+    for (u64 buf = 0x3100; buf < 0x3500; buf += 0x40) {
+        b2::rt::mem_write<u64>(buf + 0x08, 0x10000);
+        b2::rt::mem_write<u64>(buf + 0x18, 3840);  // 20 ms
+        audio(kAppend, buf);
+    }
+    audio(kStart);
+    const auto released = [](std::chrono::milliseconds time) {
+        int n = 0;
+        for (const auto end = std::chrono::steady_clock::now() + time; std::chrono::steady_clock::now() < end; std::this_thread::sleep_for(1ms)) n += audio(kReleased) != 0;
+        return n;
+    };
+    released(50ms);
+    const u64 before = b2::rt::game_ticks();
+    b2::rt::hold_game_time(true);
+    const u64 at = b2::rt::game_ticks();
+    released(30ms);  // The one that was on its way
+    expect(released(150ms) == 0, "no buffer comes back while the game is held");
+    expect(at >= before && b2::rt::game_ticks() == at, "the clock stands still");
+    b2::rt::hold_game_time(false);
+    const u64 after = b2::rt::game_ticks();
+    expect(after >= at && after - at < b2::rt::kTicksPerSecond / 20, "the clock goes on from where it was");
+    expect(released(100ms) > 0, "and so does the sound");
+    expect(b2::rt::game_ticks() > after, "the clock goes on");
+    audio(kClose);
+    b2::platform::audio_config().muted = true;
+}
+
 // The game mixes for the number of channels it is told. Its movie player stops working with other numbers than 2 and 6.
 void test_sound_output() {
     b2::platform::audio_config().muted = true;
@@ -157,6 +191,8 @@ int main() {
     test_sound_output();
     test_closed_audio_forgets_its_buffers(true);
     test_closed_audio_forgets_its_buffers(false);
+    test_held_game(true);
+    test_held_game(false);
     test_silent_audio_keeps_time(true, "muted sound keeps the right pace");
     SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "no such driver");
     test_silent_audio_keeps_time(false, "sound keeps the right pace without a sound device");

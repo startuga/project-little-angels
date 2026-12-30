@@ -75,6 +75,10 @@ void input_shutdown();
 // Called on SDL event thread (VkContext::poll_events)
 void input_handle_sdl_event(const SDL_Event& ev, SDL_Window* window);
 
+// While the menu of this program is open, the game gets nothing of what is pressed and the mouse is free. What is still down when it
+// closes only counts once it is pressed again.
+void input_hold(bool held, SDL_Window* window);
+
 // Called once per rendered frame (from both windowed & headless present)
 void input_end_frame(u64 frame_number, SDL_Window* window);
 
