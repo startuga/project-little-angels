@@ -222,6 +222,7 @@ void SceneUpscaler::draw(VkCommandBuffer cmd, u32 command_buffer, const Scene& s
     };
     const auto work = {&depth_, &motion_, &light_};
     for (const WorkImage* w : work) change_layout(cmd, w->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    change_layout(cmd, result_.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);  // Both steps have all of them, also what they do not use
     dispatch(0, setup_.scene);
     for (const WorkImage* w : work) change_layout(cmd, w->image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
@@ -238,10 +239,13 @@ void SceneUpscaler::draw(VkCommandBuffer cmd, u32 command_buffer, const Scene& s
     p.milliseconds = milliseconds;
     p.first = first || starts_again_;
     starts_again_ = false;
-    change_layout(cmd, result_.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    wait(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
     const bool drawn = library_->draw(cmd, p);
     wait(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-    if (drawn && setup_.more_light) dispatch(1, setup_.result);
+    if (drawn && setup_.more_light) {
+        for (const WorkImage* w : work) change_layout(cmd, w->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        dispatch(1, setup_.result);
+    }
     if (drawn) {
         change_layout(cmd, result_.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         return;

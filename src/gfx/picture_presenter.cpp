@@ -382,7 +382,7 @@ void PicturePresenter::draw(double moment) {
         vkCmdCopyBuffer(shot.before, shot.buffer, values_, static_cast<u32>(copies_.size()), copies_.data());
         barrier(shot.before, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_UNIFORM_READ_BIT);
+                VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);  // TextureDecoder has other parts of the same buffer
     }
     if (upscaler_) upscaler_->begin(shot.before, p.scene.has_value());
     vkEndCommandBuffer(shot.before);
