@@ -1,0 +1,81 @@
+# Builds the project with both compilers and runs its tests. None of it needs the game, so the translated game itself is not built here.
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build:
+    name: ${{ matrix.preset }}
+    runs-on: windows-2025
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [mingw-release, clang-release]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      # In the folder where CMakePresets.json looks for it. A new version changes there and here.
+      - name: Get llvm-mingw
+        if: matrix.preset == 'mingw-release'
+        env:
+          URL: https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-x86_64.zip
+          SHA256: 3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797
+        run: |
+          $zip = "$env:RUNNER_TEMP\llvm-mingw.zip"
+          Invoke-WebRequest $env:URL -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:SHA256) { throw "This is not the expected llvm-mingw." }
+          $folder = New-Item -ItemType Directory "$env:GITHUB_WORKSPACE\..\ferramentas"
+          tar -xf $zip -C $folder.FullName
+
+      # The other Clang of these machines is too old for the C++ library of their Visual Studio
+      - name: Use the Clang of Visual Studio
+        if: matrix.preset == 'clang-release'
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Llvm.Clang -property installationPath
+          $folder = "$vs\VC\Tools\Llvm\x64\bin"
+          & "$folder\clang.exe" --version
+          $folder >> $env:GITHUB_PATH
+
+      # These machines have no graphics card. Chrome brings SwiftShader, which is a Vulkan driver that runs on the processor, and the
+      # library that finds the drivers. That one only looks in the registry when the program runs as administrator, as it does here.
+      - name: Vulkan without a graphics card
+        run: |
+          $driver = Get-ChildItem "$env:ProgramFiles\Google\Chrome\Application\*\vk_swiftshader.dll" | Select-Object -Last 1
+          if (!$driver) { throw "Chrome has no SwiftShader here." }
+          $folder = (New-Item -ItemType Directory "$env:RUNNER_TEMP\vulkan").FullName
+          Copy-Item $driver, "$($driver.DirectoryName)\vulkan-1.dll" $folder
+          @{ file_format_version = "1.0.0"; ICD = @{ library_path = "$folder\vk_swiftshader.dll"; api_version = "1.3.0" } } |
+            ConvertTo-Json | Set-Content "$folder\swiftshader.json"
+          $drivers = "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers"
+          New-Item $drivers -Force | Out-Null
+          New-ItemProperty $drivers -Name "$folder\swiftshader.json" -Value 0 -PropertyType DWord | Out-Null
+          $folder >> $env:GITHUB_PATH
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Test
+        run: ctest --test-dir build/${{ matrix.preset }} --output-on-failure --timeout 300
+
+      # It stops by itself if anything of the game were in it
+      - name: Package
+        if: matrix.preset == 'mingw-release'
+        run: cmake --build --preset ${{ matrix.preset }} --target b2_package

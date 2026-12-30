@@ -6,6 +6,7 @@
 
 English · [Português](README.pt.md)
 
+[![Build](https://github.com/startuga/project-little-angels/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/startuga/project-little-angels/actions/workflows/build.yml)
 ![Windows 10 and 11](https://img.shields.io/badge/Windows-10_%7C_11-1b6fb3)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-1b6fb3)
 ![Vulkan 1.3](https://img.shields.io/badge/Vulkan-1.3-1b6fb3)
@@ -110,7 +111,7 @@ cmake --build --preset mingw-release --target b2_package
 
 The first command downloads SDL 3, volk and the Vulkan headers. The last one makes `build/mingw-release/b2recomp-setup`, with the
 launcher and everything it needs to install the game. The preset `clang-release` builds the same code with the Clang of LLVM and the
-Windows SDK, which is handy for development.
+Windows SDK, which is handy for development. GitHub builds both and runs all the tests after each change.
 
 ## Where things are
 
