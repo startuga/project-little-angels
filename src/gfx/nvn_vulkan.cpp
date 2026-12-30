@@ -3440,7 +3440,14 @@ struct NvnVulkanEngine {
             start_commands();
         };
 
-        // The effects draw small pictures with the depth picture of the screen, which has another scale, so the colors come first
+        // The effects draw small pictures with the depth picture of the screen, which has another scale and is not needed. An upscaler can
+        // even make it the smaller of the two, and then it is left out.
+        const auto has_depth_of_screen = [&] { return cur_ds_tex && cur_num_rts != 0 && cur_fb_w < cur_ds_tex->width; };
+        const auto uses_depth = [&] {
+            if (!cur_ds_tex || !cur_ds_tex->image) return false;
+            const PictureScale& its = cur_ds_tex->backing->scale;
+            return !has_depth_of_screen() || (its.edge_x(cur_ds_tex->width) >= cur_scale.edge_x(cur_fb_w) && its.edge_y(cur_ds_tex->height) >= cur_scale.edge_y(cur_fb_h));
+        };
         const auto find_scale = [&] {
             const PictureScale last_scale = cur_scale;
             const PictureScale* scale = nullptr;
@@ -3450,7 +3457,7 @@ struct NvnVulkanEngine {
                 if (!scale || (its.width < scale->width && its.edge_x(std::max(1u, t->width >> mip)) < scale->edge_x(cur_fb_w))) scale = &its;
             };
             for (u32 i = 0; i < cur_num_rts; ++i) add(cur_rts[i], cur_rt_mip[i]);
-            add(cur_ds_tex, 0);
+            if (!has_depth_of_screen()) add(cur_ds_tex, 0);
             cur_scale = scale ? *scale : PictureScale{};
             if (cur_scale == last_scale) return;
             dyn_pc_dirty = dyn_vp_dirty = dyn_sc_dirty = true;
@@ -3528,8 +3535,8 @@ struct NvnVulkanEngine {
             }
             auto depth_att = vk_init<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
             auto stencil_att = vk_init<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
-            const bool has_d = cur_ds_tex && cur_ds_tex->image && cur_ds_tex->is_depth;
-            const bool has_s = cur_ds_tex && cur_ds_tex->image && cur_ds_tex->is_stencil;
+            const bool has_d = uses_depth() && cur_ds_tex->is_depth;
+            const bool has_s = uses_depth() && cur_ds_tex->is_stencil;
             if (has_d || has_s) {
                 transition_tex(frame_cmd, *cur_ds_tex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                 cur_ds_tex->backing->is_gpu_written = true;
@@ -3845,7 +3852,7 @@ struct NvnVulkanEngine {
                     if (cur_rts[i] && cur_rts[i]->image) pk.color_fmts[rc++] = cur_rts[i]->vk_format;
                 }
                 pk.num_colors = rc;
-                if (cur_ds_tex && cur_ds_tex->image) {
+                if (uses_depth()) {
                     if (cur_ds_tex->is_depth) pk.depth_fmt = cur_ds_tex->vk_format;
                     if (cur_ds_tex->is_stencil) pk.stencil_fmt = cur_ds_tex->vk_format;
                 }
