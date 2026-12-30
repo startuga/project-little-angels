@@ -113,6 +113,8 @@ static void apply_settings(const b2::platform::Settings& s) {
     gfx.shadow_scale = s.shadow_scale;
     gfx.clean_shadows = s.clean_shadows;
     gfx.ambient_occlusion = s.ambient_occlusion;
+    gfx.upscaler = s.upscaler;
+    gfx.upscaler_quality = s.upscaler_quality;
     gfx.anisotropy = s.anisotropy;
     gfx.sharper_textures = s.sharper_textures;
     gfx.hud_quality = s.hud_quality;
@@ -179,6 +181,7 @@ int main(int argc, char** argv) {
         settings.emplace(std::filesystem::absolute(settings_path));
         std::printf("[b2_runner] Settings: %s\n", settings->path().string().c_str());
         apply_settings(settings->values());
+        gfx_cfg.upscaler_folder = settings->path().parent_path() / b2::platform::kUpscalerFolder;
         main_nso = settings->resolve(settings->values().main_file);
         romfs_dir = settings->resolve(settings->values().romfs_dir);
         save_dir = settings->resolve(settings->values().save_dir);

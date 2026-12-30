@@ -22,6 +22,14 @@ enum class MaxwellStage : u32 {
 // Bits of the last push constant
 inline constexpr u32 kPushDepthMinusOneToOne = 1u;
 inline constexpr u32 kPushLowerLeftOrigin = 2u;
+inline constexpr u32 kPushShifted = 4u;  // Only for shaders for an `upscaler`: move all by the shift of this picture
+
+// In set 2, for those shaders: the shift, in the units of gl_Position after its division
+inline constexpr u32 kShiftBinding = 5u;
+// The set with the values of the picture before, with the same bindings as set 0
+inline constexpr u32 kValuesBeforeSet = 3u;
+// What goes from a Vertex to a Fragment Shader that write `motion`: where the point is and where it was, as x, y and w of gl_Position
+inline constexpr u32 kPlaceNow = 28u, kPlaceBefore = 29u;
 
 // Values that every draw gives to its shaders
 struct PushValues {
@@ -73,6 +81,9 @@ struct CompiledShader {
 // Optional more_light makes a Fragment Shader look at the last two PushValues.
 // Optional scene_light makes the one that `joins_picture` take a scene with more light than white, and leave all of it in the picture.
 // Optional ambient_occlusion makes a Fragment Shader of a material look at kShadeWord, and take away light before it adds the fog.
+// Optional upscaler makes a Vertex Shader look at kPushShifted.
+// Optional motion makes a Vertex Shader also work out where everything was in the picture before, and a Fragment Shader write only from
+// where to where, as a part of the picture to the right and down. False if the code already uses what that takes.
 bool compile_maxwell_to_spirv(
     const u8* ctrl_data,
     std::size_t ctrl_size,
@@ -88,6 +99,8 @@ bool compile_maxwell_to_spirv(
     bool clean_shadows = false,
     bool more_light = false,
     bool scene_light = false,
-    bool ambient_occlusion = false);
+    bool ambient_occlusion = false,
+    bool upscaler = false,
+    bool motion = false);
 
 }  // namespace b2::gfx

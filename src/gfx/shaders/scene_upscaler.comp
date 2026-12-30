@@ -1,0 +1,61 @@
+#version 460
+// What an upscaler needs to know about the 3D scene, and what it takes to give it colors with more light than white. See
+// scene_upscaler.hpp. After a change, `cmake -P cmake/shaders.cmake` writes scene_upscaler.inc again. It needs the Vulkan SDK.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(constant_id = 0) const int kStep = 0;
+const int kPlaces = 0;      // The depth, and from where each point is to where it was
+const int kPlacesAndLight = 1;  // And the colors, as light
+const int kColors = 2;      // From light to the values of a picture
+
+const float kNoMotion = 8.0;  // Above it nothing with a place of its own was drawn there
+
+layout(push_constant) uniform Values {
+    ivec2 size;
+    int has_motion;  // Whether anything was drawn to `scene_motion`
+} v;
+
+struct CameraRows { vec4 row[29]; };  // As the game gives it to its shaders, each matrix by rows
+layout(set = 0, binding = 0) uniform sampler2D scene_color;
+layout(set = 0, binding = 1) uniform sampler2D scene_depth;
+layout(set = 0, binding = 2) uniform sampler2D scene_motion;
+layout(set = 0, binding = 3, std140) uniform Now { CameraRows camera; } now;
+layout(set = 0, binding = 4, std140) uniform Before { CameraRows camera; } before;
+layout(set = 0, binding = 5, r32f) uniform writeonly image2D new_depth;
+layout(set = 0, binding = 6, rg16f) uniform writeonly image2D new_motion;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D new_color;
+layout(set = 0, binding = 8, rgba16f) uniform image2D result;
+
+const float kGamma = 2.2, kMostLight = 65000.0;
+
+// Of what only the camera moves
+vec2 motion_of_place(vec2 screen, float on_card) {
+    const float near = now.camera.row[28].x, range = now.camera.row[28].y, far = near + range;
+    const float depth = far * near / (far - on_card * range);
+    const vec2 across = (screen * vec2(2.0, -2.0) + vec2(-1.0, 1.0)) / vec2(now.camera.row[4].x, now.camera.row[5].y);
+    // Rows 0 to 2 go from the world to the camera, and 8 to 11 from there to the screen
+    const vec3 seen = vec3(across * depth, -depth) - vec3(now.camera.row[0].w, now.camera.row[1].w, now.camera.row[2].w);
+    const vec3 place = seen * inverse(mat3(now.camera.row[0].xyz, now.camera.row[1].xyz, now.camera.row[2].xyz));
+    const vec4 at = vec4(place, 1.0);
+    const float w = dot(before.camera.row[11], at);
+    if (w < 1e-3) return vec2(0.0);  // It was behind
+    const vec2 was = vec2(dot(before.camera.row[8], at), dot(before.camera.row[9], at)) / w;
+    return was * vec2(0.5, -0.5) + 0.5 - screen;
+}
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, v.size))) return;
+    if (kStep == kColors) {
+        const vec4 light = imageLoad(result, p);
+        imageStore(result, p, vec4(pow(max(light.rgb, 0.0), vec3(1.0 / kGamma)), 1.0));
+        return;
+    }
+    const float depth = texelFetch(scene_depth, p, 0).x;
+    vec2 motion = v.has_motion != 0 ? texelFetch(scene_motion, p, 0).xy : vec2(2.0 * kNoMotion);
+    if (motion.x > kNoMotion) motion = motion_of_place((vec2(p) + 0.5) / vec2(v.size), depth);
+    imageStore(new_depth, p, vec4(depth));
+    imageStore(new_motion, p, vec4(motion * vec2(v.size), 0.0, 0.0));
+    if (kStep == kPlacesAndLight) imageStore(new_color, p, vec4(min(pow(max(texelFetch(scene_color, p, 0).rgb, 0.0), vec3(kGamma)), kMostLight), 1.0));
+}

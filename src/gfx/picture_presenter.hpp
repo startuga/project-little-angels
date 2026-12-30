@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gfx/picture_motion.hpp"
+#include "gfx/scene_upscaler.hpp"
 #include "gfx/window_output.hpp"
 
 #include <array>
@@ -25,9 +26,13 @@ struct GamePicture {
         VkImageLayout first, last;
     };
     VkCommandBuffer draws = VK_NULL_HANDLE;
+    // With a SceneUpscaler: what is drawn after it, and what it has to know. `draws` only has the 3D scene then.
+    VkCommandBuffer draws_after = VK_NULL_HANDLE;
+    std::optional<SceneUpscaler::Scene> scene;
     VkFence drawn_once = VK_NULL_HANDLE;
     VkFence done = VK_NULL_HANDLE;  // Signaled when they will not be used again
     std::shared_ptr<const PictureValues> values;  // Null if it can only be drawn as it is
+    bool only_once = false;                       // It would take too long to draw it again
     std::vector<Image> images;
     ShownPicture shown;
     VkImageLayout shown_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -42,8 +47,9 @@ public:
     static constexpr double kNoLimit = 0.0;
 
     // `rate` in pictures per second. With `by_count` time does not matter: each picture is drawn the same number of times, as fast
-    // as possible. `values` is the buffer the shaders read their values from. `light` is null for pictures without more light than white.
-    PicturePresenter(VkContext& vk, VkBuffer values, double rate, bool by_count, LightOutput* light);
+    // as possible. `values` is the buffer the shaders read their values from. `light` is null for pictures without more light than white,
+    // and `upscaler` when there is none.
+    PicturePresenter(VkContext& vk, VkBuffer values, double rate, bool by_count, LightOutput* light, SceneUpscaler* upscaler);
     ~PicturePresenter();
     PicturePresenter(const PicturePresenter&) = delete;
     PicturePresenter& operator=(const PicturePresenter&) = delete;
@@ -70,12 +76,13 @@ private:
         Time added{}, begin{};
         double length = 0;  // Seconds
         bool prepared = false, moves = false;
+        bool goes_on = false;  // From the picture before
         u32 times_drawn = 0;
         double moment = -1;  // The last one drawn
     };
     // What one of the pictures that the graphics card still works on uses
     struct Shot {
-        VkCommandBuffer before = VK_NULL_HANDLE, after = VK_NULL_HANDLE;
+        VkCommandBuffer before = VK_NULL_HANDLE, between = VK_NULL_HANDLE, after = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -96,6 +103,7 @@ private:
     VkContext& vk_;
     VkBuffer values_;
     LightOutput* light_;
+    SceneUpscaler* upscaler_;
     double rate_;
     bool by_count_, ready_ = false;
 
@@ -109,6 +117,7 @@ private:
     // Only for the thread that draws
     std::optional<Step> current_;
     std::shared_ptr<const PictureValues> before_;
+    double last_moment_ = 1.0;  // Of the last one drawn of the step before
     PictureMotion motion_[2];  // Of the current step and of the next one
     u32 motion_now_ = 0;
     Time tick_{}, last_added_{}, last_screen_{};

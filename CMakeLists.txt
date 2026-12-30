@@ -126,11 +126,14 @@ add_library(b2_gfx STATIC
     src/gfx/image_memory.cpp
     src/gfx/larger_pictures.cpp
     src/gfx/ambient_occlusion.cpp
+    src/gfx/scene_upscaler.cpp
+    src/gfx/upscaler.cpp
     src/gfx/texture_decoder.cpp
     src/gfx/texture_convert.cpp
     src/gfx/window_output.cpp
 )
 target_include_directories(b2_gfx PUBLIC src)
+target_include_directories(b2_gfx SYSTEM PRIVATE third_party/fidelityfx/api/include third_party/fidelityfx/upscalers/include)
 target_link_libraries(b2_gfx PUBLIC b2_platform b2_runtime b2_common volk Vulkan::Headers SDL3::SDL3-static b2_warnings)
 
 add_library(b2_hle STATIC
@@ -171,9 +174,10 @@ add_library(b2_install STATIC
     src/install/game_package.cpp
     src/install/game_build.cpp
     src/install/installer.cpp
+    src/install/download.cpp
 )
 target_include_directories(b2_install PUBLIC src)
-target_link_libraries(b2_install PUBLIC b2_recomp_lib b2_loader b2_platform b2_common b2_warnings bcrypt)
+target_link_libraries(b2_install PUBLIC b2_recomp_lib b2_loader b2_platform b2_common b2_warnings bcrypt version winhttp)
 
 # Installs the game and then starts it
 add_executable(b2_launcher WIN32

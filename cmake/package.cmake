@@ -53,6 +53,7 @@ file(COPY_FILE "${VULKAN}/LICENSE.md" "${OUT}/licenses/Vulkan-Headers.txt")
 file(COPY_FILE "${VULKAN}/LICENSES/Apache-2.0.txt" "${OUT}/licenses/Vulkan-Headers-Apache-2.0.txt")
 file(COPY_FILE "${VULKAN}/LICENSES/MIT.txt" "${OUT}/licenses/Vulkan-Headers-MIT.txt")
 file(COPY_FILE "${CMAKE_CURRENT_LIST_DIR}/../licenses/XeGTAO.txt" "${OUT}/licenses/XeGTAO.txt")
+file(COPY_FILE "${CMAKE_CURRENT_LIST_DIR}/../licenses/FidelityFX.txt" "${OUT}/licenses/FidelityFX.txt")
 # Windows headers and libraries of the compiler, which our programs are linked with as well
 file(COPY "${COMPILER}/x86_64-w64-mingw32/share/mingw32/" DESTINATION "${OUT}/licenses/mingw-w64")
 if(NOT EXISTS "${OUT}/licenses/mingw-w64/COPYING.MinGW-w64-runtime.txt")

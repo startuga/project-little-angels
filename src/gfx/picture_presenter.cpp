@@ -11,7 +11,7 @@ namespace b2::gfx {
 namespace {
 
 constexpr double kStep = 1.0 / 60.0;
-constexpr VkDeviceSize kValueBytes = 4ull << 20;  // The largest place seen needs 300 KB
+constexpr VkDeviceSize kValueBytes = 4ull << 20;  // The largest place seen needs 300 KB. With an upscaler there are twice as many.
 
 void record(VkCommandBuffer cmd) {
     vkResetCommandBuffer(cmd, 0);
@@ -34,8 +34,8 @@ void barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 from, VkAccessFlags2 wri
 
 }  // namespace
 
-PicturePresenter::PicturePresenter(VkContext& vk, VkBuffer values, double rate, bool by_count, LightOutput* light)
-    : vk_(vk), values_(values), light_(light), rate_(rate), by_count_(by_count) {
+PicturePresenter::PicturePresenter(VkContext& vk, VkBuffer values, double rate, bool by_count, LightOutput* light, SceneUpscaler* upscaler)
+    : vk_(vk), values_(values), light_(light), upscaler_(upscaler), rate_(rate), by_count_(by_count) {
     ready_ = create();
     if (ready_) thread_ = std::thread([this] { run(); });
 }
@@ -76,9 +76,10 @@ bool PicturePresenter::create() {
         auto fci = vk_init<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
         fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         auto bci = vk_init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
-        bci.size = kValueBytes;
+        bci.size = upscaler_ ? 2 * kValueBytes : kValueBytes;
         bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
         if (vkAllocateCommandBuffers(dev, &cbai, &s.before) != VK_SUCCESS || vkAllocateCommandBuffers(dev, &cbai, &s.after) != VK_SUCCESS ||
+            vkAllocateCommandBuffers(dev, &cbai, &s.between) != VK_SUCCESS ||
             vkCreateFence(dev, &fci, nullptr, &s.fence) != VK_SUCCESS ||
             vkCreateBuffer(dev, &bci, nullptr, &s.buffer) != VK_SUCCESS) return false;
         VkMemoryRequirements req{};
@@ -245,7 +246,11 @@ void PicturePresenter::prepare(Step& step) {
     const GamePicture& p = step.picture;
     const auto& before = current_ ? current_->picture.values : before_;
     PictureMotion& motion = motion_[1 - motion_now_];
-    step.moves = p.draws != VK_NULL_HANDLE && p.steps == 1 && p.values && before && motion.match(*before, *p.values) && motion.bytes() <= kValueBytes;
+    // An upscaler also has to know what moved in a picture that is drawn once
+    const bool matters = (p.steps == 1 && !p.only_once) || p.scene;
+    const bool moved = p.draws != VK_NULL_HANDLE && matters && p.values && before && motion.match(*before, *p.values) && motion.bytes() <= kValueBytes;
+    step.moves = moved && p.steps == 1 && !p.only_once;
+    step.goes_on = matters && p.values && before && motion.same_scene() && motion.bytes() <= kValueBytes;
     step.prepared = true;
 
     step.added = Clock::now();
@@ -278,6 +283,7 @@ void PicturePresenter::end_current() {
     if (!current_) return;
     give(current_->picture.done);
     before_ = std::move(current_->picture.values);
+    last_moment_ = std::max(current_->moment, 0.0);
     current_.reset();
 }
 
@@ -348,17 +354,33 @@ void PicturePresenter::draw(double moment) {
     if (current_->times_drawn > 0) {
         for (const GamePicture::Image& i : p.images) transition_raw(shot.before, i.image, i.aspect, i.levels, i.layers, i.last, i.first);
     }
+    const PictureMotion& motion = motion_[motion_now_];
+    // The one that was shown before, in the steps of the game from the picture before to this one
+    const double last = current_->times_drawn > 0 ? current_->moment : last_moment_ - 1.0;
+    copies_.clear();
     if (current_->moves && (moment != 1.0 || current_->times_drawn > 0)) {
-        const PictureMotion& motion = motion_[motion_now_];
         motion.write(static_cast<float>(moment), shot.mapped);
-        copies_.clear();
         for (const PictureMotion::Block& b : motion.blocks()) copies_.push_back({b.offset, b.place, b.size});
+    }
+    if (p.scene && current_->goes_on && !motion.blocks().empty()) {
+        motion.write(static_cast<float>(last), shot.mapped + kValueBytes);
+        for (const PictureMotion::Block& b : motion.blocks()) {
+            if (b.before != 0) copies_.push_back({kValueBytes + b.offset, b.before, b.size});
+        }
+    }
+    if (!copies_.empty()) {
         vkCmdCopyBuffer(shot.before, shot.buffer, values_, static_cast<u32>(copies_.size()), copies_.data());
         barrier(shot.before, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_UNIFORM_READ_BIT);
     }
+    if (upscaler_) upscaler_->begin(shot.before, p.scene.has_value());
     vkEndCommandBuffer(shot.before);
+    if (p.scene) {
+        record(shot.between);
+        upscaler_->draw(shot.between, shot_, *p.scene, !current_->goes_on, static_cast<float>(std::max((moment - last) * p.steps * kStep * 1000.0, 1.0)));
+        vkEndCommandBuffer(shot.between);
+    }
 
     const u32 index = show ? *std::exchange(window_image_, std::nullopt) : 0;
     if (show) {
@@ -374,11 +396,13 @@ void PicturePresenter::draw(double moment) {
         vkEndCommandBuffer(shot.after);
     }
 
-    std::array<VkCommandBuffer, 3> buffers{shot.before};
+    std::array<VkCommandBuffer, 5> buffers{shot.before};
     auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
     si.commandBufferCount = 1;
     si.pCommandBuffers = buffers.data();
     if (p.draws != VK_NULL_HANDLE) buffers[si.commandBufferCount++] = p.draws;
+    if (p.scene) buffers[si.commandBufferCount++] = shot.between;
+    if (p.draws_after != VK_NULL_HANDLE) buffers[si.commandBufferCount++] = p.draws_after;
     if (show) {
         buffers[si.commandBufferCount++] = shot.after;
         si.signalSemaphoreCount = 1;

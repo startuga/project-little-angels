@@ -1,6 +1,7 @@
 #include "gfx/vk_context.hpp"
 
 #include "gfx/gpu_caps.hpp"
+#include "gfx/upscaler.hpp"
 #include "platform/host_input.hpp"
 
 #include <SDL3/SDL.h>
@@ -8,6 +9,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -40,11 +42,27 @@ bool has_extension(const std::vector<VkExtensionProperties>& exts, const char* n
     return false;
 }
 
+void add_names(std::vector<const char*>& names, const std::vector<const char*>& more) {
+    for (const char* name : more) {
+        if (std::ranges::none_of(names, [&](const char* known) { return std::strcmp(known, name) == 0; })) names.push_back(name);
+    }
+}
+
 bool has_layer(const std::vector<VkLayerProperties>& layers, const char* name) {
     for (const auto& l : layers) {
         if (std::strcmp(l.layerName, name) == 0) return true;
     }
     return false;
+}
+
+template <typename T>
+void turn_on_also(T& features, const VkBaseOutStructure* more) {
+    constexpr usize kFirst = sizeof(VkBaseOutStructure);
+    std::array<VkBool32, (sizeof(T) - kFirst) / sizeof(VkBool32)> ours, theirs;
+    std::memcpy(ours.data(), reinterpret_cast<const u8*>(&features) + kFirst, sizeof(ours));
+    std::memcpy(theirs.data(), reinterpret_cast<const u8*>(more) + kFirst, sizeof(theirs));
+    for (usize i = 0; i < ours.size(); ++i) ours[i] |= theirs[i];
+    std::memcpy(reinterpret_cast<u8*>(&features) + kFirst, ours.data(), sizeof(ours));
 }
 
 void paint_black(SDL_Window* window) {
@@ -179,6 +197,13 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
     has_hdr_formats_ = !headless_ && cfg_.hdr != b2::platform::Hdr::Off && has_extension(avail_exts, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     if (has_hdr_formats_) inst_exts.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
 
+    has_upscaler_needs_ = cfg_.upscaler != nullptr;
+    if (cfg_.upscaler) {
+        const std::vector<const char*> needed = cfg_.upscaler->instance_extensions();
+        has_upscaler_needs_ = std::ranges::all_of(needed, [&](const char* name) { return has_extension(avail_exts, name); });
+        if (has_upscaler_needs_) add_names(inst_exts, needed);
+    }
+
     std::vector<const char*> layers;
     bool use_debug_utils = false;
     if (validation_enabled_) {
@@ -277,33 +302,62 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
         }
     }
 
-    auto feats2 = vk_init<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
-    feats2.features = features_;
-    auto vk12 = enabled_features12();
-    auto vk13 = enabled_features13();
-    feats2.pNext = &vk12;
-    vk12.pNext = &vk13;
-    auto pipeline_lib = vk_init<VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>(
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT);
-    if (has_pipeline_library_) {
-        pipeline_lib.graphicsPipelineLibrary = VK_TRUE;
-        vk13.pNext = &pipeline_lib;
-    }
+    const auto create_device = [&](bool for_upscaler) {
+        auto feats2 = vk_init<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+        feats2.features = features_;
+        auto vk11 = vk_init<VkPhysicalDeviceVulkan11Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES);
+        auto vk12 = enabled_features12();
+        auto vk13 = enabled_features13();
+        feats2.pNext = &vk11;
+        vk11.pNext = &vk12;
+        vk12.pNext = &vk13;
+        auto pipeline_lib = vk_init<VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT);
+        if (has_pipeline_library_) {
+            pipeline_lib.graphicsPipelineLibrary = VK_TRUE;
+            vk13.pNext = &pipeline_lib;
+        }
+        std::vector<const char*> extensions = enabled_dev_exts;
+        if (for_upscaler) {
+            std::vector<const char*> needed;
+            void* features = nullptr;
+            if (!cfg_.upscaler->device_needs(instance_, phys_dev_, needed, features)) return VK_ERROR_FEATURE_NOT_PRESENT;
+            if (!std::ranges::all_of(needed, [&](const char* name) { return has_extension(dev_exts, name); })) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            add_names(extensions, needed);
+            for (auto* more = static_cast<VkBaseOutStructure*>(features); more != nullptr;) {
+                VkBaseOutStructure* const next = more->pNext;
+                switch (more->sType) {
+                    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: turn_on_also(feats2, more); break;
+                    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: turn_on_also(vk11, more); break;
+                    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: turn_on_also(vk12, more); break;
+                    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: turn_on_also(vk13, more); break;
+                    default:
+                        more->pNext = static_cast<VkBaseOutStructure*>(vk13.pNext);
+                        vk13.pNext = more;
+                }
+                more = next;
+            }
+        }
 
-    const float q_prio = 1.0f;
-    auto qci = vk_init<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
-    qci.queueFamilyIndex = gfx_queue_family_;
-    qci.queueCount = 1;
-    qci.pQueuePriorities = &q_prio;
+        const float q_prio = 1.0f;
+        auto qci = vk_init<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
+        qci.queueFamilyIndex = gfx_queue_family_;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &q_prio;
 
-    auto dci = vk_init<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
-    dci.pNext = &feats2;
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = static_cast<u32>(enabled_dev_exts.size());
-    dci.ppEnabledExtensionNames = enabled_dev_exts.data();
-
-    if (const VkResult r = vkCreateDevice(phys_dev_, &dci, nullptr, &device_); r != VK_SUCCESS) {
+        auto dci = vk_init<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
+        dci.pNext = &feats2;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = static_cast<u32>(extensions.size());
+        dci.ppEnabledExtensionNames = extensions.data();
+        const VkResult made = vkCreateDevice(phys_dev_, &dci, nullptr, &device_);
+        if (made == VK_SUCCESS) features_ = feats2.features;
+        return made;
+    };
+    // An upscaler that cannot work must not keep the game from starting
+    if (has_upscaler_needs_) has_upscaler_needs_ = create_device(true) == VK_SUCCESS;
+    if (const VkResult r = has_upscaler_needs_ ? VK_SUCCESS : create_device(false); r != VK_SUCCESS) {
         device_ = VK_NULL_HANDLE;
         err = driver_error("vkCreateDevice", r);
         return false;

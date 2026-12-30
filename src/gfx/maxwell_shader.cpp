@@ -370,8 +370,30 @@ public:
         return pc_var_;
     }
 
+    // See kShiftBinding
+    u32 load_shift() {
+        if (!shift_var_) {
+            const u32 st = alloc_id();
+            emit_op(types_, spv::OpTypeStruct, {st, t_v2f_});
+            decorate(st, spv::DecBlock);
+            member_decorate(st, 0, spv::DecOffset, {0});
+            const u32 ptr = alloc_id();
+            emit_op(types_, spv::OpTypePointer, {ptr, spv::SCUniform, st});
+            shift_ptr_type_ = alloc_id();
+            emit_op(types_, spv::OpTypePointer, {shift_ptr_type_, spv::SCUniform, t_v2f_});
+            shift_var_ = add_global_var(ptr, spv::SCUniform);
+            decorate(shift_var_, spv::DecDescriptorSet, {2});
+            decorate(shift_var_, spv::DecBinding, {kShiftBinding});
+        }
+        const u32 at = alloc_id(), value = alloc_id();
+        emit_op(body_, spv::OpAccessChain, {shift_ptr_type_, at, shift_var_, c_u0_});
+        emit_op(body_, spv::OpLoad, {t_v2f_, value, at});
+        return value;
+    }
+
     u32 ensure_cbuf_var(u32 desc_set, u32 bank) {
-        auto it = cbuf_vars_.find(bank);
+        const u32 key = desc_set << 8 | bank;
+        auto it = cbuf_vars_.find(key);
         if (it != cbuf_vars_.end()) return it->second;
         if (!cbuf_ptr_type_) {
             const u32 arr_len = const_u32(4096);  // 4096 * 16 = 64 KiB
@@ -388,7 +410,7 @@ public:
         const u32 var = add_global_var(cbuf_ptr_type_, spv::SCUniform);
         decorate(var, spv::DecDescriptorSet, {desc_set});
         decorate(var, spv::DecBinding, {bank});
-        cbuf_vars_[bank] = var;
+        cbuf_vars_[key] = var;
         return var;
     }
 
@@ -574,6 +596,7 @@ public:
             };
             for (u32 v : interface_vars) add_if(v);
             add_if(pc_var_);
+            add_if(shift_var_);
             for (const auto& [_, v] : cbuf_vars_) add_if(v);
             add_if(tex2d_arr_var_);
             add_if(tex2d_d_arr_var_);
@@ -615,6 +638,7 @@ public:
     u32 pc_var_ = 0;
     u32 cbuf_ptr_type_ = 0;
     std::map<u32, u32> cbuf_vars_;
+    u32 shift_var_ = 0, shift_ptr_type_ = 0;
     u32 table_var_ = 0;
     u32 t_img2d_ = 0, t_sampled_img2d_ = 0, t_ptr_img2d_ = 0, tex2d_arr_var_ = 0;
     u32 t_img2d_d_ = 0, t_sampled_img2d_d_ = 0, t_ptr_img2d_d_ = 0, tex2d_d_arr_var_ = 0;
@@ -784,6 +808,9 @@ struct ShaderState {
     u32 tex_slots = 0;
     bool sharper_textures = false;
     bool clean_shadows = false;
+    bool upscaler = false, motion = false;     // See compile_maxwell_to_spirv
+    bool of_before = false;                    // While it writes the code that works out where a vertex was
+    std::array<u32, 3> place_before{};         // x, y and w of that, once known
     bool joins_picture = false, scene_light = false;
     std::set<u32> fogged;  // See find_fog
     u32 open_light = 0;    // See write_shade
@@ -836,7 +863,8 @@ struct ShaderState {
         SpirvBuilder::emit_op(sb.body_, spv::OpStore, {p_vars[pred_idx], val_bool});
     }
 
-    u32 stage_cbuf_set() const { return (stage == MaxwellStage::Fragment) ? 1u : 0u; }
+    // Only the handles of the textures, bank 2, are always those of now
+    u32 stage_cbuf_set(u32 bank) const { return stage == MaxwellStage::Fragment ? 1u : of_before && bank != 2 ? kValuesBeforeSet : 0u; }
 
     u32 load_cbuf_u32(u32 bank, u32 woff) {
         if (bank == 0 && woff == kDriverMaxPointSizeWord) return sb.f32_to_u32(sb.const_f32(kMaxPointSize));
@@ -845,7 +873,7 @@ struct ShaderState {
             cbuf_mask |= (1u << bank);
             cbuf_reads[bank][woff % 4u] |= u64{1} << std::min(woff / 4u, 63u);
         }
-        return sb.load_cbuf_u32(stage_cbuf_set(), bank, woff, c1_data, c1_size);
+        return sb.load_cbuf_u32(stage_cbuf_set(bank), bank, woff, c1_data, c1_size);
     }
     u32 load_cbuf_f32(u32 bank, u32 woff) {
         return sb.u32_to_f32(load_cbuf_u32(bank, woff));
@@ -857,7 +885,7 @@ struct ShaderState {
             cbuf_mask |= (1u << bank);
             cbuf_reads[bank].fill(~u64{0});
         }
-        return sb.load_cbuf_u32_dyn(stage_cbuf_set(), bank, byte_off_u32);
+        return sb.load_cbuf_u32_dyn(stage_cbuf_set(bank), bank, byte_off_u32);
     }
 
     u32 ensure_in_attr(u32 loc) {
@@ -1392,6 +1420,23 @@ struct ShaderState {
         return fma(color, op(spv::OpFSub, f32, {sb.glsl1(f32, spv::GLSL_Sqrt, light), sb.c_f1_}), without_fog);
     }
 
+    // The way back: from where a point is to where it was
+    void write_motion() {
+        const u32 f32 = sb.t_f32_;
+        const auto place = [&](u32 location) {
+            const u32 var = sb.add_global_var(sb.t_ptr_in_v4f_, spv::SCInput);
+            sb.decorate(var, spv::DecLocation, {location});
+            iface_vars.push_back(var);
+            const u32 at = op(spv::OpLoad, sb.t_v4f_, {var});
+            const u32 w = sb.glsl2(f32, spv::GLSL_NMax, op(spv::OpCompositeExtract, f32, {at, 2}), sb.const_f32(1e-3f));
+            return std::array<u32, 2>{op(spv::OpFDiv, f32, {op(spv::OpCompositeExtract, f32, {at, 0}), w}), op(spv::OpFDiv, f32, {op(spv::OpCompositeExtract, f32, {at, 1}), w})};
+        };
+        const auto now = place(kPlaceNow), before = place(kPlaceBefore);
+        const u32 right = op(spv::OpFMul, f32, {op(spv::OpFSub, f32, {before[0], now[0]}), sb.const_f32(0.5f)});
+        const u32 down = op(spv::OpFMul, f32, {op(spv::OpFSub, f32, {now[1], before[1]}), sb.const_f32(0.5f)});
+        SpirvBuilder::emit_op(sb.body_, spv::OpStore, {ensure_out_attr(0), op(spv::OpCompositeConstruct, sb.t_v4f_, {right, down, sb.c_f0_, sb.c_f1_})});
+    }
+
     // See PushValues
     void to_picture_with_light(u32 (&color)[4]) {
         const u32 f32 = sb.t_f32_;
@@ -1455,6 +1500,25 @@ struct ShaderState {
             SpirvBuilder::emit_op(sb.body_, spv::OpSelect, {sb.t_f32_, fz, is_gl_depth, z_gl, pc_vals[2]});
             pc_vals[2] = fz;
 
+            if (place_before[0] != 0) {
+                const auto store = [&](u32 location, u32 x, u32 y, u32 w) {
+                    const u32 var = sb.add_global_var(sb.t_ptr_out_v4f_, spv::SCOutput);
+                    sb.decorate(var, spv::DecLocation, {location});
+                    iface_vars.push_back(var);
+                    SpirvBuilder::emit_op(sb.body_, spv::OpStore, {var, op(spv::OpCompositeConstruct, sb.t_v4f_, {x, y, w, sb.c_f0_})});
+                };
+                store(kPlaceNow, pc_vals[0], pc_vals[1], pc_vals[3]);
+                store(kPlaceBefore, place_before[0], place_before[1], place_before[2]);
+            }
+            if (upscaler) {
+                const u32 shifted = op(spv::OpINotEqual, sb.t_bool_, {op(spv::OpBitwiseAnd, sb.t_u32_, {fl, sb.const_u32(kPushShifted)}), sb.c_u0_});
+                const u32 shift = sb.load_shift();
+                for (u32 c = 0; c < 2; ++c) {
+                    const u32 by = op(spv::OpFMul, sb.t_f32_, {op(spv::OpCompositeExtract, sb.t_f32_, {shift, c}), pc_vals[3]});
+                    pc_vals[c] = op(spv::OpSelect, sb.t_f32_, {shifted, op(spv::OpFAdd, sb.t_f32_, {pc_vals[c], by}), pc_vals[c]});
+                }
+            }
+
             const u32 pos_vec = sb.alloc_id();
             SpirvBuilder::emit_op(sb.body_, spv::OpCompositeConstruct,
                                   {sb.t_v4f_, pos_vec, pc_vals[0], pc_vals[1], pc_vals[2], pc_vals[3]});
@@ -1510,6 +1574,7 @@ struct ShaderState {
                     SpirvBuilder::emit_op(sb.body_, spv::OpStore, {out_var, vec});
                 }
             }
+            if (motion) write_motion();
             // Optional NVN alpha test driven by push constants (alpha_func != 0 && != 8)
             if (rt0_alpha != 0) {
                 const u32 pc = sb.ensure_push_constants();
@@ -1603,7 +1668,7 @@ struct ShaderState {
             if (pred_idx == 7 && !pred_neg) {
                 if (use_loop) {
                     SpirvBuilder::emit_op(sb.body_, spv::OpStore, {run_var, sb.c_false_});
-                } else {
+                } else if (!of_before) {
                     emit_stage_epilogue();
                     SpirvBuilder::emit_op(sb.body_, spv::OpReturn, {});
                     emitted_spv_terminator = true;
@@ -2681,7 +2746,9 @@ bool compile_maxwell_to_spirv(
     bool clean_shadows,
     bool more_light,
     bool scene_light,
-    bool ambient_occlusion) {
+    bool ambient_occlusion,
+    bool upscaler,
+    bool motion) {
     out = CompiledShader{};
     if (!ctrl_data || ctrl_size < 0x720 || !gpu_data || gpu_size < 0x90) {
         err = "Invalid NVN shader control/code buffer";
@@ -2713,6 +2780,8 @@ bool compile_maxwell_to_spirv(
     st.fs_rt_mask = fs_rt_mask;
     st.sharper_textures = sharper_textures;
     st.sb.more_light = more_light;
+    st.upscaler = upscaler;
+    st.motion = motion;
     std::memcpy(st.sph, gpu_data + sph_off, 80);
     const u32 st_code = (st.sph[0] >> 10) & 0xFu;
     switch (st_code) {
@@ -2775,6 +2844,10 @@ bool compile_maxwell_to_spirv(
         if (i + 1 < insns.size()) block_starts.insert(next_off);
         st.use_loop = true;
     }
+    if (motion) {  // It has to come to the end from everywhere
+        constexpr u32 kAlways = 7;
+        st.use_loop |= std::ranges::any_of(insns, [](const DecodedInsn& i) { return bits(i.raw, 63, 52) == 0xE30u && bits(i.raw, 19, 16) != kAlways; });
+    }
 
     // Initialize SPIR-V module
     st.sb.init_base_types();
@@ -2819,18 +2892,22 @@ bool compile_maxwell_to_spirv(
     }
 
     // Zero-initialize registers & predicates in entry block (guarantees deterministic execution!)
-    for (u32 r = 0; r < gpr_cnt; ++r) {
-        SpirvBuilder::emit_op(st.sb.body_, spv::OpStore, {st.r_vars[r], st.sb.c_u0_});
-    }
-    for (u32 p = 0; p < 7; ++p) {
-        SpirvBuilder::emit_op(st.sb.body_, spv::OpStore, {st.p_vars[p], st.sb.c_false_});
-    }
-    if (st.stage == MaxwellStage::Vertex) {
+    const auto start_registers = [&] {
+        for (u32 r = 0; r < gpr_cnt; ++r) {
+            SpirvBuilder::emit_op(st.sb.body_, spv::OpStore, {st.r_vars[r], st.sb.c_u0_});
+        }
+        for (u32 p = 0; p < 7; ++p) {
+            SpirvBuilder::emit_op(st.sb.body_, spv::OpStore, {st.p_vars[p], st.sb.c_false_});
+        }
+        if (st.stage != MaxwellStage::Vertex) return;
         SpirvBuilder::emit_op(st.sb.body_, spv::OpStore, {st.pos_fn_vars[0], st.sb.c_u0_});
         SpirvBuilder::emit_op(st.sb.body_, spv::OpStore, {st.pos_fn_vars[1], st.sb.c_u0_});
         SpirvBuilder::emit_op(st.sb.body_, spv::OpStore, {st.pos_fn_vars[2], st.sb.c_u0_});
         SpirvBuilder::emit_op(st.sb.body_, spv::OpStore, {st.pos_fn_vars[3], st.sb.const_u32(0x3F800000u)});
         SpirvBuilder::emit_op(st.sb.body_, spv::OpStore, {st.pointsize_fn_var, st.sb.const_u32(0x3F800000u)});
+    };
+    start_registers();
+    if (st.stage == MaxwellStage::Vertex) {
         for (u32 loc = 0; loc < 32; ++loc) {
             if (extra_outputs & (1u << loc)) st.ensure_out_attr(loc);
         }
@@ -2838,8 +2915,8 @@ bool compile_maxwell_to_spirv(
 
     if (!st.fogged.empty()) st.find_shade();
 
-    if (!st.use_loop) {
-        // Straight-line fast path (zero control-flow loop overhead!)
+    // Straight-line fast path (zero control-flow loop overhead!). False if it already came to the end.
+    const auto emit_straight = [&] {
         bool ended = false;
         bool spv_term = false;
         for (std::size_t i = 0; i < insns.size(); ++i) {
@@ -2847,11 +2924,9 @@ bool compile_maxwell_to_spirv(
             st.emit_instruction(insns[i], next_pc, ended, spv_term);
             if (ended) break;
         }
-        if (!spv_term) {
-            st.emit_stage_epilogue();
-            SpirvBuilder::emit_op(st.sb.body_, spv::OpReturn, {});
-        }
-    } else {
+        return !spv_term;
+    };
+    const auto emit_loop = [&] {
         // Structured PC-switch dispatcher loop (100% valid SPIR-V for ANY Maxwell CFG!)
         struct Block {
             u32 start_pc = 0;
@@ -2930,8 +3005,29 @@ bool compile_maxwell_to_spirv(
         SpirvBuilder::emit_op(st.sb.body_, spv::OpBranch, {lbl_loop_hdr});
 
         SpirvBuilder::emit_op(st.sb.body_, spv::OpLabel, {lbl_loop_exit});
+        return true;
+    };
+    const auto emit_code = [&] { return st.use_loop ? emit_loop() : emit_straight(); };
+    if (motion && st.stage == MaxwellStage::Vertex) {
+        st.of_before = true;
+        emit_code();
+        st.of_before = false;
+        for (u32 c = 0; c < 3; ++c) st.place_before[c] = st.sb.u32_to_f32(st.op(spv::OpLoad, st.sb.t_u32_, {st.pos_fn_vars[c == 2 ? 3 : c]}));
+        start_registers();
+        for (const auto& [loc, _] : st.out_attr_vars) {
+            for (u32 c = 0; c < 4; ++c) SpirvBuilder::emit_op(st.sb.body_, spv::OpStore, {st.out_attr_fn_vars[c][loc], c == 3 ? st.sb.const_u32(0x3F800000u) : st.sb.c_u0_});
+        }
+    }
+    if (emit_code()) {
         st.emit_stage_epilogue();
         SpirvBuilder::emit_op(st.sb.body_, spv::OpReturn, {});
+    }
+    if (motion) {
+        const auto& between = st.stage == MaxwellStage::Vertex ? st.out_attr_vars : st.in_attr_vars;
+        if (between.contains(kPlaceNow) || between.contains(kPlaceBefore)) {
+            err = "No place left between the shaders for the motion";
+            return false;
+        }
     }
 
     // Fill metadata & finalize SPIR-V words

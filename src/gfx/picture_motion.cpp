@@ -295,8 +295,14 @@ u32 PictureValues::add_values(u64 place, const u8* data, u32 size, bool stay) {
     const u32 first = static_cast<u32>(words_.size()), words = size / 4;
     words_.resize(first + words);
     std::memcpy(words_.data() + first, data, words * 4ull);
-    groups_.push_back({place, first, words, stay, true, {}, 0, {}});
+    groups_.push_back({place, 0, first, words, stay, true, {}, 0, {}});
     return it->second;
+}
+
+void PictureValues::add_reads(u32 group, u64 rows) {
+    Group& g = groups_[group];
+    for (u64& r : g.reads) g.rows |= r |= rows;
+    g.flat = false;
 }
 
 void PictureValues::add_draw(u64 kind, u64 mesh, bool flat, const Bound& bound, const Reads& vertex, const Reads& fragment) {
@@ -319,6 +325,7 @@ bool PictureMotion::match(const PictureValues& before, const PictureValues& now)
     end_.clear();
     change_.clear();
     bends_.clear();
+    same_scene_ = false;
 
     // The camera of a picture is the one that most of its draws use
     const auto view_of = [](const PictureValues& p) {
@@ -860,7 +867,7 @@ bool PictureMotion::match(const PictureValues& before, const PictureValues& now)
             row += all;
         }
         if (moves) {
-            blocks_.push_back({g.place, at * sizeof(float), g.words * sizeof(float)});
+            blocks_.push_back({g.place, g.before, at * sizeof(float), g.words * sizeof(float)});
         } else {
             end_.resize(at);
             change_.resize(at);
@@ -869,7 +876,8 @@ bool PictureMotion::match(const PictureValues& before, const PictureValues& now)
     }
     // The first picture of a scene comes with where all was in the scene before, for the blur, and nothing goes from there to
     // what the second one has. The first step of a flight looked like a cut, and it was none if the next one goes on like it.
-    if (before.after_cut_ && !in_flight) blocks_.clear();
+    same_scene_ = !before.after_cut_ || in_flight;
+    if (!same_scene_) blocks_.clear();
     return !blocks_.empty();
 }
 

@@ -82,6 +82,21 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     add("video", "internal_resolution", "Internal Resolution", "Size the game draws at. If something looks wrong, go back to Original.",
         std::move(internal), s.internal_height == kInternalHeights[0] ? "original" : written({s.internal_height * 16 / 9, s.internal_height}));
 
+    constexpr std::string_view kUpscalerHelp[] = {"Smooth edges in the 3D scene, made out of the last pictures. Each one needs a download.",
+                                                  "From NVIDIA, only for its RTX cards. If something looks wrong, go back to Off.",
+                                                  "From AMD, for most graphics cards. If something looks wrong, go back to Off.",
+                                                  "From Intel, for most graphics cards. If something looks wrong, go back to Off."};
+    add("video", "upscaler", "Upscaler", kUpscalerHelp[static_cast<usize>(s.upscaler)],
+        {{"off", "Off"}, {"dlss", "NVIDIA DLSS"}, {"fsr", "AMD FSR"}, {"xess", "Intel XeSS"}}, kUpscalers[static_cast<usize>(s.upscaler)]);
+    constexpr std::string_view kSizeHelp[] = {"The 3D scene is as large as Internal Resolution. The best picture, and the slowest.",
+                                              "The 3D scene is drawn 1.5 times smaller on each side than Internal Resolution.",
+                                              "The 3D scene is drawn 1.7 times smaller on each side than Internal Resolution.",
+                                              "The 3D scene is drawn 2 times smaller on each side than Internal Resolution.",
+                                              "The 3D scene is drawn 3 times smaller on each side than Internal Resolution."};
+    add("video", "upscaler_quality", "Upscaler Quality", kSizeHelp[static_cast<usize>(s.upscaler_quality)],
+        {{"native", "Native AA"}, {"quality", "Quality"}, {"balanced", "Balanced"}, {"performance", "Performance"}, {"ultra_performance", "Ultra Performance"}},
+        kUpscalerQualities[static_cast<usize>(s.upscaler_quality)]);
+
     const auto as_times = [](u32 v) { return v == 1 ? std::string("original") : std::to_string(v) + "x"; };
     std::vector<Choice> shadows;
     for (u32 i = 1; i <= kMaxShadowScale; ++i) {

@@ -48,13 +48,17 @@ private:
     enum class Screen { Menu, Install, Options, Progress, Starting };
     enum class Entry { Play, Install, Rebuild, Options, Quit, GameOptions, LauncherOptions };
     enum Slot { kXci, kUpdate, kKeys, kFolder, kSlots };
+    enum class Work { Install, Rebuild, Download };
+    enum Answer { kYes, kNo, kLicense };
     struct Installation;
     struct GpuCheck;
     struct Message {
         std::string title, text;
         bool question = false;
-        bool yes = false;
         void (Launcher::*accepted)() = nullptr;
+        std::string license = {};  // A page that a question can open. It stays open meanwhile.
+        int answer = kNo;
+        int answers() const { return license.empty() ? 2 : 3; }
     };
     struct Spot {  // Something the mouse can use
         Rect box;
@@ -74,13 +78,18 @@ private:
     std::filesystem::path own_shortcut() const;
     void change_shortcut();
     bool save_options();
+    std::filesystem::path upscaler_path() const;  // Of the file that the chosen one needs, empty when it needs none
+    void ask_about_upscaler();
+    void download_upscaler();
+    void remove_upscaler();
+    void open_visual_cpp();
     void ask_for(const SDL_DialogFileFilter* kind, std::function<void(const std::filesystem::path&)> chosen);
     void choose_file(Slot slot);
     void set_slot(Slot slot, const std::filesystem::path& path);
     void start_installation();
     void open_rebuild();
     void start_rebuild(const std::filesystem::path& folder);
-    void start_work(const std::filesystem::path& destination, bool rebuild, std::function<void(const install::InstallEvents&)> work);
+    void start_work(const std::filesystem::path& destination, Work kind, std::function<void(const install::InstallEvents&)> work);
     void stop_installation();
     void installation_ended();
     void play();
@@ -125,6 +134,7 @@ private:
     std::vector<platform::Option> options_;  // Of this page
     std::filesystem::path shortcut_;         // On the desktop, empty when there is none
     u32 monitors_ = 1;
+    platform::Upscaler asked_ = platform::Upscaler::Off;  // About its download, and the answer was not yes
 
     Sound sound_;
 

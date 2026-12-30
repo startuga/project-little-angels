@@ -12,6 +12,8 @@ namespace b2::platform {
 enum class WindowMode { Window, Borderless, Fullscreen };
 enum class HudQuality { Original, Smooth, Enhanced };
 enum class AmbientOcclusion { Off, XeGtao, GtVbao };
+enum class Upscaler { Off, Dlss, Fsr, Xess };  // From NVIDIA, AMD and Intel
+enum class UpscalerQuality { NativeAa, Quality, Balanced, Performance, UltraPerformance };
 enum class Hdr { Off, Hdr10, ScRgb };  // The last two are the two ways in which Windows takes a picture with more brightness than white
 enum class ButtonIcons { Original, Auto, Keyboard, PlayStation, Xbox };  // Auto: those of what was touched last
 
@@ -29,6 +31,10 @@ inline constexpr SoundOutput kSoundOutputs[] = {{"original", "Original (5.1)", 6
                                                 {"2.1", "2.1", 3}, {"4.0", "4.0", 4}, {"7.1", "7.1", 8}};
 // Heights the game can draw at. The first one is the original. The width is that of 16:9, and more with other shapes.
 inline constexpr u32 kInternalHeights[] = {720, 1080, 1440, 1620, 2160, 2880, 3240, 4320};
+// As they are in the settings file
+inline constexpr std::string_view kUpscalers[] = {"off", "dlss", "fsr", "xess"};
+inline constexpr std::string_view kUpscalerQualities[] = {"native", "quality", "balanced", "performance", "ultra_performance"};
+inline constexpr std::string_view kUpscalerFolder = "upscalers";  // Next to the settings file, for what the launcher downloads
 inline constexpr u32 kWindowWidth = 1280, kWindowHeight = 720;  // Unless another resolution is chosen for it
 inline constexpr u32 kShadowSize = 1024, kMaxShadowScale = 8;  // From the original size of the shadows to 8K
 inline constexpr u32 kMaxShadowDistance = 4;                    // Times the original
@@ -55,6 +61,8 @@ struct Settings {
     bool clean_shadows = false;  // Without the patches of shadow that some surfaces make on themselves
     bool steady_shadows = false;  // Objects keep their shadow wherever the camera is
     AmbientOcclusion ambient_occlusion = AmbientOcclusion::Off;  // The game has none
+    Upscaler upscaler = Upscaler::Off;
+    UpscalerQuality upscaler_quality = UpscalerQuality::Quality;
     u32 object_distance = kObjectDistances[0];
     u32 anisotropy = kAnisotropies[0];
     bool sharper_textures = false;

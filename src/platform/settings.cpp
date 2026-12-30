@@ -161,6 +161,14 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
         else return false;
         return true;
     }
+    const auto choose = [&](const auto& names, auto& chosen) {
+        const auto it = std::ranges::find_if(names, [&](std::string_view name) { return same_text(value, name); });
+        if (it == std::end(names)) return false;
+        chosen = static_cast<std::remove_cvref_t<decltype(chosen)>>(it - std::begin(names));
+        return true;
+    };
+    if (is("video", "upscaler")) return choose(kUpscalers, s.upscaler);
+    if (is("video", "upscaler_quality")) return choose(kUpscalerQualities, s.upscaler_quality);
     if (is("video", "object_distance")) {
         u32 times = *std::rbegin(kObjectDistances);
         if (!same_text(value, "max") && !parse_times(value, times)) return false;
@@ -362,6 +370,13 @@ aspect_ratio = original
 ; picture is reduced to it, which smooths the edges. With a wider aspect_ratio the height stays and the width grows.
 ; If something looks wrong, go back to original.
 internal_resolution = original
+; Draws the 3D scene smaller and makes the picture of internal_resolution out of the last ones, with smooth edges: off, dlss
+; (only NVIDIA RTX), fsr or xess (most graphics cards). The launcher downloads the files that each one needs, which go in the
+; folder upscalers next to this file. Without them the game is drawn as with off. If something looks wrong, go back to off.
+upscaler = off
+; How much smaller, on each side: native (as large as the picture, only for smooth edges), quality (1.5 times), balanced (1.7),
+; performance (2) or ultra_performance (3).
+upscaler_quality = quality
 ; Detail of the shadows: original, 2x, 3x, 4x, 5x, 6x, 7x or 8x. From 2x on, thin shadows far away flicker less.
 ; 8x takes 512 MB of the memory of the graphics card. If something looks wrong, go back to original.
 shadow_resolution = original

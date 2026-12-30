@@ -55,6 +55,8 @@ inline PictureShape shape_of_screen(u32 width, u32 height) {
 // of the window take twice as much, and there are 2 more like them. When the 3D scene has its light too, the 9 of the scene also take
 // twice as much, and instead of those 2 there are its 2 copies cut at white.
 constexpr u32 screen_pictures(bool hdr, bool scene_light) { return !hdr ? 15 : scene_light ? 15 + 3 + 9 + 2 : 15 + 3 + 2 * 2; }
+// And what an upscaler takes, of which the most is for its own work. The 3D scene is smaller than that count says.
+constexpr u32 kUpscalerPictures = 12;
 
 // The internal resolution, up to `wanted` lines, for a card with pictures up to `widest` and this much memory. The `pictures` of the
 // whole screen get at most half of it: what does not fit goes to the memory of the PC, which is slow, and a picture that does not

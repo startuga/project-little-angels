@@ -20,6 +20,8 @@ struct SDL_Window;
 
 namespace b2::gfx {
 
+class Upscaler;
+
 // Zero-initialize any Vulkan struct with sType set (clean under -Wmissing-field-initializers).
 template <typename T>
 constexpr T vk_init(VkStructureType st) {
@@ -55,6 +57,7 @@ struct VkContextConfig {
     bool hdr_srgb_gamma = false;
     bool headless = false;
     bool enable_validation = false;
+    Upscaler* upscaler = nullptr;  // What it takes is turned on too, if the graphics card has it
     std::string title = kProductName;
 };
 
@@ -102,6 +105,7 @@ public:
     // Shaders can be compiled on their own and linked into a pipeline at once
     bool has_pipeline_library() const { return has_pipeline_library_; }
     const std::string& device_name() const { return device_name_; }
+    bool has_upscaler_needs() const { return has_upscaler_needs_; }  // Those of the one in the configuration
 
     // The first memory type in `type_bits` that has all of `props` and none of `without`, or UINT32_MAX.
     VkDeviceSize card_memory() const;  // The largest part that belongs to the graphics card
@@ -174,6 +178,7 @@ private:
     VkPhysicalDeviceFeatures features_{};
     VkPhysicalDeviceLimits limits_{};
     bool has_pipeline_library_ = false;
+    bool has_upscaler_needs_ = false;
     bool has_full_screen_exclusive_ = false;
     bool has_hdr_formats_ = false, has_hdr_metadata_ = false;
     VkDeviceSize host_import_align_ = 0;  // 0 = VK_EXT_external_memory_host not available

@@ -2,6 +2,8 @@
 
 #include "common/product.hpp"
 #include "gfx/gpu_caps.hpp"
+#include "install/download.hpp"
+#include "platform/upscaler_files.hpp"
 #include "shortcut.hpp"
 
 #include <SDL3/SDL.h>
@@ -21,7 +23,8 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr const char* kLogFile = "b2recomp.log";
-constexpr std::string_view kShortcut = "shortcut";  // The only option that is not in the settings file
+// These two options are not in the settings file
+constexpr std::string_view kShortcut = "shortcut", kUpscalerFile = "upscaler_file";
 
 constexpr Color kBright{0.72f, 0.95f, 1.0f, 1};
 constexpr Color kDim{0.42f, 0.66f, 0.76f, 1};
@@ -98,7 +101,7 @@ struct Launcher::Installation {
     bool cancelled = false;  // This and `error` are for after `ended`
     std::string error;
     fs::path destination;
-    bool rebuild = false;  // Of a game that is already there
+    Work kind = Work::Install;
     std::thread thread;
 
     ~Installation() {
@@ -169,14 +172,19 @@ void Launcher::press(Action action) {
     if (*dialog_open_) return;  // Windows takes a moment to block this window
     if (message_) {
         if (message_->question && (action == Action::Left || action == Action::Right)) {
-            if (message_->yes != (action == Action::Left)) sound_.play(Effect::Move);
-            message_->yes = action == Action::Left;
+            const int next = std::clamp(message_->answer + (action == Action::Left ? -1 : 1), 0, message_->answers() - 1);
+            if (message_->answer != next) sound_.play(Effect::Move);
+            message_->answer = next;
         }
         if (action != Action::Ok && action != Action::Back) return;
         sound_.play(action == Action::Ok ? Effect::Enter : Effect::Back);
+        if (message_->question && message_->answer == kLicense && action == Action::Ok) {
+            SDL_OpenURL(message_->license.c_str());
+            return;
+        }
         const Message message = *message_;
         message_.reset();
-        if (message.accepted && action == Action::Ok && (message.yes || !message.question)) (this->*message.accepted)();
+        if (message.accepted && action == Action::Ok && (message.answer == kYes || !message.question)) (this->*message.accepted)();
         else quit_after_ = false;
         return;
     }
@@ -219,13 +227,22 @@ void Launcher::press(Action action) {
             if (action == Action::Right || action == Action::Ok) change_option(1);
             if (action == Action::Back) {
                 sound_.play(Effect::Back);
-                if (save_options()) show_menu(options_page_);
+                if (!save_options()) break;
+                show_menu(options_page_);
+                if (std::error_code ec; options_page_ == Entry::GameOptions && asked_ != settings_->values().upscaler && !upscaler_path().empty() &&
+                                        !fs::exists(upscaler_path(), ec)) {
+                    ask_about_upscaler();
+                }
             }
             break;
         case Screen::Progress:
             if (action == Action::Back && !installation_->cancel) {
                 sound_.play(Effect::Back);
-                const bool extracting = installation_->step == install::InstallStep::Extract, rebuild = installation_->rebuild;
+                if (installation_->kind == Work::Download) {
+                    stop_installation();
+                    break;
+                }
+                const bool extracting = installation_->step == install::InstallStep::Extract, rebuild = installation_->kind == Work::Rebuild;
                 message_ = {.title = rebuild ? "Stop the rebuild?" : "Stop the installation?",
                             .text = rebuild      ? "The installed game stays as it was."
                                     : extracting ? "What was extracted from the game until now will be deleted."
@@ -239,14 +256,14 @@ void Launcher::press(Action action) {
 
 void Launcher::select(const Spot& spot) {
     if (spot.index < 0) return;
-    if (message_) message_->yes = spot.index == 0;
+    if (message_) message_->answer = spot.index;
     else selected_ = spot.index;
 }
 
 void Launcher::point(float x, float y) {
     // The main menu turns towards the selection: following the mouse would move the entry away from it
     if (screen_ == Screen::Menu && !message_) return;
-    const auto chosen = [&] { return std::pair(selected_, message_ && message_->yes); };
+    const auto chosen = [&] { return std::pair(selected_, message_ ? message_->answer : 0); };
     const auto before = chosen();
     for (const Spot& s : spots_) {
         if (s.box.contains(x, y)) select(s);
@@ -379,7 +396,7 @@ bool Launcher::can_start() const {
 
 void Launcher::start_installation() {
     const install::InstallRequest request{.xci = slots_[kXci], .update = slots_[kUpdate], .keys = slots_[kKeys], .destination = slots_[kFolder]};
-    start_work(request.destination, false, [request, program = program_](const install::InstallEvents& events) { install::install_game(request, program, events); });
+    start_work(request.destination, Work::Install, [request, program = program_](const install::InstallEvents& events) { install::install_game(request, program, events); });
 }
 
 // The game that this launcher knows, or else the one that the user shows
@@ -391,23 +408,23 @@ void Launcher::open_rebuild() {
 void Launcher::start_rebuild(const fs::path& folder) {
     try {
         const fs::path game = install::installed_in(folder);
-        start_work(game, true, [game, program = program_](const install::InstallEvents& events) { install::rebuild_game(game, program, events); });
+        start_work(game, Work::Rebuild, [game, program = program_](const install::InstallEvents& events) { install::rebuild_game(game, program, events); });
     } catch (const install::InstallError& e) {
         tell("Nothing to rebuild", e.what());
     }
 }
 
-void Launcher::start_work(const fs::path& destination, bool rebuild, std::function<void(const install::InstallEvents&)> work) {
+void Launcher::start_work(const fs::path& destination, Work kind, std::function<void(const install::InstallEvents&)> work) {
     installation_ = std::make_unique<Installation>();
     installation_->destination = destination;
-    installation_->rebuild = rebuild;
-    if (rebuild) installation_->step = install::InstallStep::Build;
+    installation_->kind = kind;
+    if (kind == Work::Rebuild) installation_->step = install::InstallStep::Build;
     installation_->thread = std::thread([state = installation_.get(), work = std::move(work)] {
         SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);  // The computer does not go to sleep meanwhile
         try {
             work({
                 .progress = [&](install::InstallStep step, u64 done, u64 total) {
-                    const float extract_part = state->rebuild ? 0.0f : 0.2f;  // Compiling takes most of the time
+                    const float extract_part = state->kind == Work::Install ? 0.2f : state->kind == Work::Rebuild ? 0.0f : 1.0f;  // Compiling takes most of the time
                     const float part = static_cast<float>(done) / static_cast<float>(std::max<u64>(total, 1));
                     state->step = step;
                     state->fraction = step == install::InstallStep::Extract ? part * extract_part : extract_part + part * (1 - extract_part);
@@ -433,7 +450,21 @@ void Launcher::installation_ended() {
     done->thread.join();
     message_.reset();
     if (quit_after_) finished_ = true;
-    if (done->rebuild) {
+    if (done->kind == Work::Download) {
+        open_options(Entry::GameOptions);
+        const auto row = std::ranges::find(options_, kUpscalerFile, &platform::Option::key);
+        if (row != options_.end()) selected_ = static_cast<int>(row - options_.begin());
+        if (!done->error.empty()) tell("The download failed", done->error);
+        const platform::UpscalerFile* const file = platform::file_of(settings_->values().upscaler);
+        if (done->error.empty() && !done->cancelled && file && file->needs_visual_cpp && !install::has_visual_cpp()) {
+            message_ = {.title = "One more thing is missing",
+                        .text = std::string(file->label) + " also needs the newest Microsoft Visual C++ Redistributable (x64), which this PC does not have.\n\nOpen the page of Microsoft where it is?",
+                        .question = true, .accepted = &Launcher::open_visual_cpp};
+        }
+        return;
+    }
+    const bool rebuild = done->kind == Work::Rebuild;
+    if (rebuild) {
         show_menu(Entry::Rebuild);
     } else {
         screen_ = Screen::Install;
@@ -441,14 +472,14 @@ void Launcher::installation_ended() {
     }
     if (done->cancelled) return;
     if (!done->error.empty()) {
-        tell(done->rebuild ? "The game was not rebuilt" : "The game was not installed", done->error);
+        tell(rebuild ? "The game was not rebuilt" : "The game was not installed", done->error);
         return;
     }
     game_ = done->destination;
     std::ofstream(remember_file()) << game_.string() << "\n";
     read_settings();
     show_menu(Entry::Play);
-    if (done->rebuild) {
+    if (rebuild) {
         tell("The game is rebuilt", game_.string() + "\n\nIt has the version of this launcher now. Your saves and options are as they were.");
         return;
     }
@@ -479,6 +510,7 @@ void Launcher::change_option(int direction) {
         const usize next = (o.current + (direction > 0 ? 1 : count - 1)) % count;
         sound_.play(Effect::Move);
         if (o.key == kShortcut) change_shortcut();
+        else if (o.key == kUpscalerFile) ask_about_upscaler();
         else settings_->set(o.section, o.key, o.choices[next].value);
     }
     // The list is made again, because the resolutions depend on the monitor
@@ -492,9 +524,19 @@ void Launcher::change_option(int direction) {
     }
     options_ = platform::list_options(s, monitors_, {static_cast<u32>(area.w), static_cast<u32>(area.h)}, monitor_modes(area));
     std::erase_if(options_, [&](const platform::Option& o) {
-        if (o.key.starts_with("hdr_") && s.hdr == platform::Hdr::Off) return true;  // They come after the option they depend on, so the chosen row stays
+        // They come after the option they depend on, so the chosen row stays
+        if (o.key.starts_with("hdr_") && s.hdr == platform::Hdr::Off) return true;
+        if (o.key.starts_with("upscaler_") && s.upscaler == platform::Upscaler::Off) return true;
         return (o.section == "launcher" || o.section == "log") != (options_page_ == Entry::LauncherOptions);
     });
+    if (const auto quality = std::ranges::find(options_, "upscaler_quality", &platform::Option::key); quality != options_.end()) {
+        std::error_code ec;
+        const std::string size = " (" + size_text(platform::file_of(s.upscaler)->size) + ")";
+        const bool there = fs::exists(upscaler_path(), ec);
+        options_.insert(quality + 1, {{}, kUpscalerFile, "Upscaler File", there ? "It is in the folder of the game. Choose this to remove it."
+                                                                                  : "Until it is downloaded, the game runs as with Off. Choose this to download it.",
+                                      {{"no", "Not Downloaded" + size}, {"yes", "Downloaded" + size}}, there ? usize{1} : usize{0}});
+    }
     if (options_page_ == Entry::LauncherOptions) {
         options_.push_back({{}, kShortcut, "Desktop Shortcut", "Opens this launcher from the desktop.", {{"on", "On"}, {"off", "Off"}}, shortcut_.empty() ? usize{1} : usize{0}});
     }
@@ -534,6 +576,48 @@ bool Launcher::save_options() {
     change_option(0);
     return false;
 }
+
+// ---- The files of the upscalers ----
+
+fs::path Launcher::upscaler_path() const {
+    const platform::UpscalerFile* const file = platform::file_of(settings_->values().upscaler);
+    return file ? settings_->path().parent_path() / platform::kUpscalerFolder / file->name : fs::path();
+}
+
+void Launcher::ask_about_upscaler() {
+    const platform::UpscalerFile& file = *platform::file_of(settings_->values().upscaler);
+    const std::string label(file.label), owner(file.owner), what = std::string(file.name) + " (" + size_text(file.size) + ")";
+    std::error_code ec;
+    if (fs::exists(upscaler_path(), ec)) {
+        message_ = {.title = "Remove " + label + "?", .text = what + " is deleted from the folder of the game.\n\nIt can be downloaded again at any time.",
+                    .question = true, .accepted = &Launcher::remove_upscaler};
+        return;
+    }
+    asked_ = file.which;
+    message_ = {.title = "Download " + label + "?",
+                .text = what + "\nfrom " + std::string(file.source) + "\n\nIt belongs to " + owner + " and is not part of this program. With YES you accept its license.",
+                .question = true, .accepted = &Launcher::download_upscaler, .license = std::string(file.license)};
+}
+
+void Launcher::download_upscaler() {
+    if (!save_options()) return;
+    const platform::UpscalerFile& file = *platform::file_of(settings_->values().upscaler);
+    const install::RemoteFile remote{.url = std::string(file.url), .size = file.size, .sha256 = std::string(file.sha256)};
+    start_work(upscaler_path(), Work::Download, [remote, path = upscaler_path()](const install::InstallEvents& events) {
+        install::download_file(remote, path, [&](u64 done) { events.progress(install::InstallStep::Extract, done, remote.size); }, events.cancelled);
+    });
+}
+
+void Launcher::remove_upscaler() {
+    const fs::path path = upscaler_path();
+    std::error_code ec;
+    fs::remove(path, ec);
+    if (ec) tell("The file was not removed", "Windows did not allow to delete\n" + path.string() + "\n\nIs the game still open?");
+    fs::remove(path.parent_path(), ec);  // Only when nothing else is in it
+    change_option(0);
+}
+
+void Launcher::open_visual_cpp() { SDL_OpenURL("https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist"); }
 
 // ---- Playing ----
 
@@ -731,10 +815,14 @@ void Launcher::draw_progress(Canvas& canvas) {
     canvas.cloud({kWidth / 2 - 110, middle - 60, 220, 120});
     canvas.progress_ring(kWidth / 2, middle, 456, fraction);
     canvas.text(std::to_string(static_cast<int>(fraction * 100)) + "%", {kWidth / 2 - 150, middle - 50, 300, 100}, {.size = 62, .color = kBright, .align = Align::Center});
+    const platform::UpscalerFile* const file = installation_->kind == Work::Download ? platform::file_of(settings_->values().upscaler) : nullptr;
     const bool extracting = installation_->step.load() == install::InstallStep::Extract;
-    const std::string step = installation_->cancel ? "Stopping..." : extracting ? "Taking the files out of the dumps" : "Compiling the game for this computer";
+    const std::string step = installation_->cancel ? "Stopping..."
+                             : file                ? "Downloading " + std::string(file->label)
+                             : extracting          ? "Taking the files out of the dumps"
+                                                   : "Compiling the game for this computer";
     canvas.text(step, {140, 556, 1000, 40}, {.size = 26, .color = {0.90f, 0.90f, 1, 1}, .align = Align::Center, .spacing = 1.4f});
-    canvas.text("The computer can be used meanwhile, a little slower.", {140, 594, 1000, 30}, {.size = 18, .color = kDim, .align = Align::Center, .spacing = 0.6f});
+    canvas.text(file ? "From " + std::string(file->source) + "." : "The computer can be used meanwhile, a little slower.", {140, 594, 1000, 30}, {.size = 18, .color = kDim, .align = Align::Center, .spacing = 0.6f});
 }
 
 void Launcher::draw_message(Canvas& canvas) {
@@ -744,13 +832,14 @@ void Launcher::draw_message(Canvas& canvas) {
     canvas.text(message_->text, {box.x + 20, box.y + 72, box.w - 40, message_->question ? 170.0f : 260.0f},
                 {.size = 22, .color = kSoft, .align = Align::Center, .spacing = 0.4f, .smallest = 11});
     if (!message_->question) return;
-    for (const bool yes : {true, false}) {
-        const float x = kWidth / 2 + (yes ? -95.0f : 95.0f);
-        const bool on = message_->yes == yes;
-        const Rect answer{x - 80, 436, 160, 56};
+    static constexpr const char* kAnswers[] = {"YES", "NO", "LICENSE"};
+    for (int i = 0; i < message_->answers(); ++i) {
+        const float x = kWidth / 2 + 190 * (static_cast<float>(i) - static_cast<float>(message_->answers() - 1) / 2);
+        const bool on = message_->answer == i;
+        const Rect answer{x - 90, 436, 180, 56};
         if (on) canvas.row(answer, true);
-        canvas.text(yes ? "YES" : "NO", answer, {.size = 28, .color = on ? kBright : kDim, .align = Align::Center, .spacing = 3});
-        spots_.push_back({answer, yes ? 0 : 1, Action::Ok});
+        canvas.text(kAnswers[i], answer, {.size = 28, .color = on ? kBright : kDim, .align = Align::Center, .spacing = 3});
+        spots_.push_back({answer, i, Action::Ok});
     }
 }
 

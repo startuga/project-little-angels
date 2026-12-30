@@ -87,6 +87,23 @@ XeGTAO é uma tradução do código da Intel (licença MIT, em `licenses/XeGTAO.
 artigo de Therrien et al. de 2023, que dá uma espessura às coisas: atrás de grades e cabelos passa mais luz, e a placa gráfica precisa
 de mais do dobro do tempo. Acima de 2160 linhas a sombra é calculada com metade dos pontos de cada lado.
 
+Upscaler usa o NVIDIA DLSS, o AMD FSR ou o Intel XeSS, que juntam as últimas imagens da cena 3D numa só, com as bordas mais suaves. A
+Internal Resolution continua a ser o tamanho da imagem acabada, onde ficam o HUD e os menus; Upscaler Quality diz quantas vezes mais
+pequena é a cena (Native AA, do mesmo tamanho, até Ultra Performance, 3 vezes mais pequena de cada lado). Os ficheiros são da NVIDIA, da
+AMD e da Intel e não vêm com o programa: o launcher pergunta, mostra a licença e descarrega o que for escolhido, do repositório oficial e
+sempre da mesma versão, para a pasta `upscalers` ao lado do `b2recomp.ini`. Só o guarda se o SHA-256 for o esperado
+(`src/platform/upscaler_files.hpp` e `src/install/download.cpp`), e também o apaga. Sem o ficheiro, ou numa placa que não sirva, o jogo
+corre como com Off e diz porquê no log. O DLSS só dá em placas RTX; o FSR 4 só em algumas Radeon RX, e nas outras o mesmo ficheiro usa o
+FSR 3.1; o FSR e o XeSS precisam do Microsoft Visual C++ Redistributable.
+
+O jogo não tem nada disto, por isso cada imagem é desenhada com um pequeno deslocamento, e um passo a mais escreve quanto se mexeu cada
+ponto desde a imagem anterior, com os valores que o jogo deu a cada objeto nas duas (`src/gfx/scene_upscaler.cpp`, a parte `motion` de
+`src/gfx/maxwell_shader.cpp` e `src/gfx/picture_motion.cpp`). O fumo, o fogo e as faíscas não têm esse movimento. As três bibliotecas
+estão atrás da mesma interface, em `src/gfx/upscaler.cpp`; do FSR usam-se os cabeçalhos da AMD (licença MIT, em `third_party/fidelityfx` e
+`licenses/FidelityFX.txt`), e do DLSS e do XeSS, que têm licenças próprias, só declarações escritas para este projeto. A cena deste jogo é
+leve, e o próprio upscaler demora: numa RTX 4090 a 7680x4320 a placa gráfica passou de 4,7 ms por imagem para 7,6 (FSR), 9,3 (DLSS) e 10,0 ms
+(XeSS) com Quality. Serve para a imagem, não para ter mais fps numa placa dessas; em placas mais lentas não foi medido.
+
 HUD Quality trata da barra de vida, dos ícones, dos menus e das letras, que o jogo tem desenhados para 1280x720. Smooth tira os
 quadrados aos que o jogo mostra sem suavizar. Enhanced também amplia essas imagens e volta a desenhar-lhes os contornos, na placa
 gráfica, quando cada uma aparece pela primeira vez (`src/gfx/larger_pictures.cpp` e `src/gfx/shaders/larger_picture.comp`); só

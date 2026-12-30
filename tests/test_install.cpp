@@ -1,5 +1,7 @@
+#include "install/download.hpp"
 #include "install/game_package.hpp"
 #include "install/installer.hpp"
+#include "platform/upscaler_files.hpp"
 
 #include <process.h>
 
@@ -347,6 +349,35 @@ void test_rebuild() {
     fs::remove_all(root);
 }
 
+void test_download() {
+    const fs::path root = fs::temp_directory_path() / ("b2recomp_download_" + std::to_string(_getpid())), file = root / "new folder" / "library.dll";
+    const std::vector<u8> data = {'a', 'b', 'c'};
+    const RemoteFile right{.url = "https://localhost/", .size = 3, .sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"};
+    write_checked(right, data, file);
+    CHECK(open_file(file)->read_all(0, 3) == data && fs::file_size(file) == 3);
+
+    // Anything else is not kept, and what was there stays
+    RemoteFile wrong = right;
+    wrong.sha256[63] = 'e';
+    CHECK(error_of([&] { write_checked(wrong, data, file); }).find("not the expected file") != std::string::npos);
+    wrong = right;
+    wrong.size = 4;
+    CHECK(throws([&] { write_checked(wrong, data, file); }));
+    CHECK(throws([&] { write_checked(right, std::vector<u8>{'a', 'b', 'd'}, file); }));
+    CHECK(open_file(file)->read_all(0, 3) == data && std::distance(fs::directory_iterator(file.parent_path()), {}) == 1);
+
+    // Never without encryption
+    CHECK(throws([&] { download_file({.url = "http://localhost/", .size = 3, .sha256 = right.sha256}, file, [](u64) {}, [] { return false; }); }));
+    fs::remove_all(root);
+
+    for (const platform::UpscalerFile& f : platform::kUpscalerFiles) {
+        CHECK(f.url.starts_with("https://raw.githubusercontent.com/") && f.url.ends_with(std::string("/") + f.name) && f.license.starts_with("https://github.com/"));
+        CHECK(f.size > 1'000'000 && f.sha256.size() == 64 && f.sha256.find_first_not_of("0123456789abcdef") == std::string_view::npos);
+        CHECK(platform::file_of(f.which) == &f);
+    }
+    CHECK(std::size(platform::kUpscalerFiles) == std::size(platform::kUpscalers) - 1 && platform::file_of(platform::Upscaler::Off) == nullptr);
+}
+
 int main() {
     test_crypto();
     test_keys();
@@ -357,6 +388,7 @@ int main() {
     test_romfs();
     test_destination();
     test_rebuild();
+    test_download();
     if (g_failures == 0) std::printf("[b2_install_tests] ALL PASSED!\n");
     return g_failures == 0 ? 0 : 1;
 }
