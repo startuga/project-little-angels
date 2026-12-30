@@ -43,6 +43,7 @@ file(COPY "${COMPILER}/${clang}/lib/windows/libclang_rt.builtins-x86_64.a" DESTI
 # Licences of what is given out with it. A missing file stops the packaging.
 file(COPY_FILE "${COMPILER}/LICENSE.TXT" "${compiler}/LICENSE.TXT")
 file(MAKE_DIRECTORY "${OUT}/licenses")
+file(COPY_FILE "${CMAKE_CURRENT_LIST_DIR}/../LICENSE" "${OUT}/licenses/Project Little Angels.txt")
 file(COPY_FILE "${SDL}/LICENSE.txt" "${OUT}/licenses/SDL3.txt")
 file(COPY_FILE "${SDL}/src/hidapi/LICENSE.txt" "${OUT}/licenses/SDL3-hidapi.txt")
 file(COPY_FILE "${SDL}/src/hidapi/LICENSE-bsd.txt" "${OUT}/licenses/SDL3-hidapi-bsd.txt")
