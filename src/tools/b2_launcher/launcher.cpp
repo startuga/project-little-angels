@@ -32,6 +32,13 @@ constexpr Color kGold{0.90f, 0.74f, 0.38f, 1};
 constexpr Color kSoft{0.80f, 0.85f, 1.0f, 1};
 
 constexpr float kRowLeft = 100, kRowWidth = 1080;
+constexpr int kTabs = static_cast<int>(platform::Category::Launcher);  // All before it are about the game
+
+std::string upper(std::string_view text) {
+    std::string out(text);
+    for (char& c : out) c = static_cast<char>(SDL_toupper(c));
+    return out;
+}
 
 std::string upper_extension(const fs::path& path) {
     std::string e = path.extension().string();
@@ -225,6 +232,9 @@ void Launcher::press(Action action) {
         case Screen::Options:
             if (action == Action::Left) change_option(-1);
             if (action == Action::Right || action == Action::Ok) change_option(1);
+            if (action == Action::PreviousTab || action == Action::NextTab) {
+                open_tab(static_cast<platform::Category>((static_cast<int>(tab_) + (action == Action::NextTab ? 1 : kTabs - 1)) % kTabs));
+            }
             if (action == Action::Back) {
                 sound_.play(Effect::Back);
                 if (!save_options()) break;
@@ -281,6 +291,7 @@ void Launcher::click(float x, float y) {
         if (!s->box.contains(x, y)) continue;
         select(*s);
         if (s->action) press(*s->action);
+        if (s->tab) open_tab(*s->tab);
         return;
     }
 }
@@ -451,6 +462,7 @@ void Launcher::installation_ended() {
     message_.reset();
     if (quit_after_) finished_ = true;
     if (done->kind == Work::Download) {
+        tab_ = platform::Category::Graphics;
         open_options(Entry::GameOptions);
         const auto row = std::ranges::find(options_, kUpscalerFile, &platform::Option::key);
         if (row != options_.end()) selected_ = static_cast<int>(row - options_.begin());
@@ -502,6 +514,14 @@ void Launcher::open_options(Entry page) {
     change_option(0);
 }
 
+void Launcher::open_tab(platform::Category tab) {
+    if (options_page_ != Entry::GameOptions || tab == tab_) return;
+    sound_.play(Effect::Move);
+    tab_ = tab;
+    selected_ = 0;
+    change_option(0);
+}
+
 void Launcher::change_option(int direction) {
     if (direction != 0) {
         const platform::Option& o = options_[static_cast<usize>(selected_)];
@@ -527,18 +547,18 @@ void Launcher::change_option(int direction) {
         // They come after the option they depend on, so the chosen row stays
         if (o.key.starts_with("hdr_") && s.hdr == platform::Hdr::Off) return true;
         if (o.key.starts_with("upscaler_") && s.upscaler == platform::Upscaler::Off) return true;
-        return (o.section == "launcher" || o.section == "log") != (options_page_ == Entry::LauncherOptions);
+        return o.category != (options_page_ == Entry::LauncherOptions ? platform::Category::Launcher : tab_);
     });
     if (const auto quality = std::ranges::find(options_, "upscaler_quality", &platform::Option::key); quality != options_.end()) {
         std::error_code ec;
         const std::string size = " (" + size_text(platform::file_of(s.upscaler)->size) + ")";
         const bool there = fs::exists(upscaler_path(), ec);
-        options_.insert(quality + 1, {{}, kUpscalerFile, "Upscaler File", there ? "It is in the folder of the game. Choose this to remove it."
+        options_.insert(quality + 1, {quality->category, {}, kUpscalerFile, "Upscaler File", there ? "It is in the folder of the game. Choose this to remove it."
                                                                                   : "Until it is downloaded, the game runs as with Off. Choose this to download it.",
                                       {{"no", "Not Downloaded" + size}, {"yes", "Downloaded" + size}}, there ? usize{1} : usize{0}});
     }
     if (options_page_ == Entry::LauncherOptions) {
-        options_.push_back({{}, kShortcut, "Desktop Shortcut", "Opens this launcher from the desktop.", {{"on", "On"}, {"off", "Off"}}, shortcut_.empty() ? usize{1} : usize{0}});
+        options_.push_back({platform::Category::Launcher, {}, kShortcut, "Desktop Shortcut", "Opens this launcher from the desktop.", {{"on", "On"}, {"off", "Off"}}, shortcut_.empty() ? usize{1} : usize{0}});
     }
     selected_ = std::min(selected_, static_cast<int>(options_.size()) - 1);  // After changes that could not be saved there may be fewer
 }
@@ -693,7 +713,7 @@ void Launcher::draw(Canvas& canvas, const Buttons& buttons) {
     switch (screen_) {
         case Screen::Menu: if (!message_) draw_menu(canvas); break;
         case Screen::Install: if (!message_) draw_install(canvas); break;
-        case Screen::Options: if (!message_) draw_options(canvas); break;
+        case Screen::Options: if (!message_) draw_options(canvas, buttons); break;
         case Screen::Progress: if (!message_) draw_progress(canvas); break;
         case Screen::Starting:
             canvas.magic_circle(kWidth / 2, kHeight / 2, 560, 0.28f);
@@ -705,11 +725,7 @@ void Launcher::draw(Canvas& canvas, const Buttons& buttons) {
 }
 
 void Launcher::draw_menu(Canvas& canvas) {
-    if (in_main_menu()) {
-        std::string title = kProductName;
-        for (char& c : title) c = static_cast<char>(SDL_toupper(c));
-        canvas.page_title(title);
-    }
+    if (in_main_menu()) canvas.page_title(upper(kProductName));
     const auto name = [](Entry e) {
         switch (e) {
             case Entry::Play: return "PLAY";
@@ -738,7 +754,7 @@ void Launcher::draw_menu(Canvas& canvas) {
         switch (entries_[static_cast<usize>(selected_)]) {
             case Entry::Play: return "Start the game.";
             case Entry::Options: return "Options of the game and of this launcher.";
-            case Entry::GameOptions: return "Change the screen, the language, the sound and the mouse of the game.";
+            case Entry::GameOptions: return "The screen, the graphics, the sound and the controls of the game.";
             case Entry::LauncherOptions: return "The sounds, the window and the shortcut of this launcher, and the log of the game.";
             case Entry::Install: return game_.empty() ? "Install the game from your own dumps." : "Install the game again or in another folder.";
             case Entry::Rebuild: return game_.empty() ? "Bring an installed game to this version: choose its folder." : "Bring the installed game to this version, without the dumps.";
@@ -778,18 +794,38 @@ void Launcher::draw_install(Canvas& canvas) {
     canvas.text(help, {140, 598, 1000, 34}, {.size = 19, .color = kSoft, .align = Align::Center, .spacing = 0.8f, .shorten = true});
 }
 
-void Launcher::draw_options(Canvas& canvas) {
+void Launcher::draw_tabs(Canvas& canvas, const Buttons& buttons) {
+    constexpr float kTop = 98, kTall = 36, kKey = 34, kSide = 56;
+    constexpr float kTabWidth = (kRowWidth - 2 * kSide) / kTabs;
+    for (int i = 0; i < kTabs; ++i) {
+        const auto tab = static_cast<platform::Category>(i);
+        const Rect box{kRowLeft + kSide + kTabWidth * static_cast<float>(i), kTop, kTabWidth, kTall};
+        if (tab == tab_) canvas.row(box, true);
+        canvas.text(upper(platform::kCategoryNames[i]), box, {.size = 19, .color = tab == tab_ ? kBright : kDim, .align = Align::Center, .spacing = 1.6f, .shorten = true});
+        spots_.push_back({box, -1, std::nullopt, tab});
+    }
+    const Rect previous{kRowLeft + 10, kTop + 7, kKey, 22}, next{kRowLeft + kRowWidth - 10 - kKey, kTop + 7, kKey, 22};
+    canvas.key(buttons.previous_tab, previous);
+    canvas.key(buttons.next_tab, next);
+    spots_.push_back({previous, -1, Action::PreviousTab});
+    spots_.push_back({next, -1, Action::NextTab});
+}
+
+void Launcher::draw_options(Canvas& canvas, const Buttons& buttons) {
+    const bool tabs = options_page_ == Entry::GameOptions;
     canvas.magic_circle(kWidth / 2, 355, 560, 0.30f);
-    canvas.page_title(options_page_ == Entry::LauncherOptions ? "LAUNCHER OPTIONS" : "GAME OPTIONS");
-    constexpr float kTop = 112, kBottom = 582;
+    canvas.page_title(tabs ? "GAME OPTIONS" : "LAUNCHER OPTIONS");
+    if (tabs) draw_tabs(canvas, buttons);
+    const float top = tabs ? 156 : 112;
+    constexpr float kBottom = 582;
     constexpr float kGap = 6;  // Between the rows. The tails of the letters may use it.
-    const float step = std::min(44.0f, (kBottom - kTop) / static_cast<float>(options_.size())), row_height = step - kGap;
-    const float letters = std::min(22.0f, 0.75f * step);
+    const float step = std::min(48.0f, (kBottom - top) / static_cast<float>(options_.size())), row_height = step - kGap;
+    const float letters = std::min(23.0f, 0.75f * step);
     for (usize i = 0; i < options_.size(); ++i) {
         const platform::Option& o = options_[i];
         const int index = static_cast<int>(i);
         const bool on = selected_ == index;
-        const Rect box{kRowLeft, kTop + step * static_cast<float>(i), kRowWidth, row_height};
+        const Rect box{kRowLeft, top + step * static_cast<float>(i), kRowWidth, row_height};
         const float middle = box.y + row_height / 2;
         const Rect left{box.x + 560, box.y, 50, row_height}, right{box.x + 960, box.y, 50, row_height};
         const bool fixed = o.choices.size() == 1;

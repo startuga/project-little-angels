@@ -55,11 +55,13 @@ v1.2.0 (`.nsp`) e `prod.keys`; o jogo é traduzido e compilado no computador del
 O `Project Little Angels.exe` instala o jogo, muda as opções (`b2recomp.ini`) e abre-o. Na pasta do jogo fica uma cópia dele, já sem a
 parte de instalar, e o que o jogo escreve na consola vai para `b2recomp.log`. A interface segue o estilo dos menus do jogo,
 mas é toda desenhada em código (`src/tools/b2_launcher/canvas.cpp`, com Direct2D): não usa imagens nem letras do jogo. Os sons
-também são calculados (`synth.cpp`, na mesma pasta) e nenhum vem do jogo. As opções estão em duas páginas: GAME, as do jogo, e
+também são calculados (`synth.cpp`, na mesma pasta) e nenhum vem do jogo. As opções estão em duas páginas: GAME, as do jogo, em
+separadores (Display, Graphics, Shadows, HDR, Interface, Sound e Controls; mudam-se com Q e E, L1 e R1 ou o rato), e
 LAUNCHER, onde se desligam o som de fundo, os sons de escolher, as bordas da janela (que depois se arrasta por qualquer sítio
 livre) e o log, inteiro ou por partes, e se cria ou tira um atalho no ambiente de trabalho, que abre a cópia do launcher que
-está com o jogo. O volume, na página do jogo, serve para os dois. A saída de som (Sound Output) escolhe as colunas para que o
-próprio jogo mistura o som: 5.1, como na consola, ou mono, estéreo, 2.1, 4.0, 7.1 ou as que o Windows tiver.
+está com o jogo. O volume, no separador Sound, serve para os dois. A saída de som (Sound Output) escolhe as colunas para que o
+próprio jogo mistura o som: 5.1, como na consola, ou mono, estéreo, 2.1, 4.0, 7.1 ou as que o Windows tiver. A lista das opções e o
+separador de cada uma estão em `src/platform/options.cpp`, fora do launcher, para que outro menu a possa usar.
 
 Texture Quality trata das texturas do mundo e das personagens, feitas também para 1280x720. Enhanced desenha com um filtro mais
 nítido as que aparecem maiores do que são, por isso nota-se sobretudo perto da câmara e com uma Internal Resolution acima da

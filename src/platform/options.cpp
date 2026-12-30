@@ -49,11 +49,12 @@ std::vector<Choice> resolutions(const Settings& s, ScreenSize desktop, const std
 
 std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize desktop, const std::vector<ScreenSize>& modes) {
     std::vector<Option> out;
+    Category category = Category::Display;  // Of what is added
     const auto add = [&](std::string_view section, std::string_view key, std::string_view label, std::string_view help,
                          std::vector<Choice> choices, std::string_view current) {
         const auto it = std::ranges::find(choices, current, &Choice::value);
         const usize index = it == choices.end() ? 0 : static_cast<usize>(it - choices.begin());
-        out.push_back({section, key, label, help, std::move(choices), index});
+        out.push_back({category, section, key, label, help, std::move(choices), index});
     };
     const std::vector<Choice> on_off = {{"on", "On"}, {"off", "Off"}};
     const auto as_switch = [](bool on) { return on ? "on" : "off"; };
@@ -67,11 +68,32 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     add("video", "resolution", "Resolution", kResolutionHelp[static_cast<usize>(s.window_mode)], resolutions(s, desktop, modes),
         written({s.resolution_width, s.resolution_height}));
 
+    std::vector<Choice> monitor_choices;
+    for (u32 i = 1; i <= std::max(monitors, s.monitor); ++i) monitor_choices.push_back({std::to_string(i), i == 1 ? "1 (main)" : std::to_string(i)});
+    add("video", "monitor", "Monitor", "Where the game appears.", std::move(monitor_choices), std::to_string(s.monitor));
     std::vector<Choice> shapes;
     for (const AspectRatio& r : kAspectRatios) shapes.push_back({std::string(r.name), std::string(r.label)});
     add("video", "aspect_ratio", "Aspect Ratio", "Wider pictures show more at the sides. If something looks wrong, go back to Original.",
         std::move(shapes), kAspectRatios[s.aspect_ratio].name);
+    std::vector<Choice> views;
+    for (const u32 v : kFieldsOfView) {
+        const std::string degrees = std::to_string(v);
+        if (v == kFieldsOfView[0]) views.push_back({"original", "Original (" + degrees + "°)"});
+        else views.push_back({degrees, degrees + "°"});
+    }
+    add("video", "field_of_view", "Field of View", "Shows more around the character while playing. If something looks wrong, go back to Original.",
+        std::move(views), s.field_of_view == kFieldsOfView[0] ? "original" : std::to_string(s.field_of_view));
+    const auto as_rate = [](u32 v) { return v == kFrameRates[0] ? std::string("original") : v == 0 ? std::string("unlimited") : std::to_string(v); };
+    std::vector<Choice> rates;
+    for (const u32 v : kFrameRates) rates.push_back({as_rate(v), std::to_string(v) + " fps"});
+    rates.front().label = "Original (60 fps)";
+    rates.back().label = "Unlimited";
+    add("video", "frame_rate", "Frame Rate", "Smoother movement while playing. If something looks wrong, go back to Original.", std::move(rates), as_rate(s.frame_rate));
+    add("video", "cutscene_fps", "Cutscene Frame Rate", "Recorded movies always stay at 30 fps. If something looks wrong, go back to Original.",
+        {{"original", "Original (30 fps)"}, {"60", "Same as Gameplay"}}, s.cutscenes_60fps ? "60" : "original");  // frame_rate adds to the 60 here too
+    add("video", "vsync", "V-Sync", "Off lowers the delay a little, but the picture may tear.", on_off, as_switch(s.vsync));
 
+    category = Category::Graphics;
     std::vector<Choice> internal;
     for (const u32 h : kInternalHeights) {
         const ScreenSize size{h * 16 / 9, h};
@@ -96,8 +118,25 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     add("video", "upscaler_quality", "Upscaler Quality", kSizeHelp[static_cast<usize>(s.upscaler_quality)],
         {{"native", "Native AA"}, {"quality", "Quality"}, {"balanced", "Balanced"}, {"performance", "Performance"}, {"ultra_performance", "Ultra Performance"}},
         kUpscalerQualities[static_cast<usize>(s.upscaler_quality)]);
-
     const auto as_times = [](u32 v) { return v == 1 ? std::string("original") : std::to_string(v) + "x"; };
+    add("video", "texture_quality", "Texture Quality", s.sharper_textures ? "Sharper up close, with a higher Internal Resolution. If it looks wrong, go back to Original."
+                                                                               : "The textures of the world and the characters as the game has them, made for 1280 x 720.",
+        {{"original", "Original"}, {"enhanced", "Enhanced"}}, s.sharper_textures ? "enhanced" : "original");
+    std::vector<Choice> filters;
+    for (const u32 v : kAnisotropies) filters.push_back({as_times(v), v == 1 ? "Original" : as_times(v)});
+    add("video", "anisotropic_filtering", "Anisotropic Filtering", "Keeps floors and walls sharp in the distance. If something looks wrong, go back to Original.",
+        std::move(filters), as_times(s.anisotropy));
+    const auto as_distance = [&](u32 v) { return v == *std::rbegin(kObjectDistances) ? std::string("max") : as_times(v); };
+    std::vector<Choice> distances;
+    for (const u32 v : kObjectDistances) distances.push_back({as_distance(v), v == 1 ? "Original" : as_distance(v)});
+    distances.back().label = "Maximum";
+    add("video", "object_distance", "Object Distance", "Objects keep their detail farther away. If something looks wrong, go back to Original.",
+        std::move(distances), as_distance(s.object_distance));
+    add("video", "texture_decoding", "Texture Decoding", s.gpu_texture_decoding ? "Areas load a little faster. If something looks wrong, go back to CPU."
+                                                                                 : "The picture is the same with both. With GPU areas load a little faster.",
+        {{"cpu", "CPU"}, {"gpu", "GPU"}}, s.gpu_texture_decoding ? "gpu" : "cpu");
+
+    category = Category::Shadows;
     std::vector<Choice> shadows;
     for (u32 i = 1; i <= kMaxShadowScale; ++i) {
         shadows.push_back({as_times(i), (i == 1 ? "Original" : as_times(i)) + " (" + std::to_string(kShadowSize * i) + ")"});
@@ -120,54 +159,8 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
                                                 "The same, with more light behind thin things. It needs more of the graphics card."};
     add("video", "ambient_occlusion", "Ambient Occlusion", kShadesHelp[static_cast<usize>(s.ambient_occlusion)],
         {{"off", "Off"}, {"xegtao", "XeGTAO"}, {"gtvbao", "GTVBAO"}}, kShades[static_cast<usize>(s.ambient_occlusion)]);
-    const auto as_distance = [&](u32 v) { return v == *std::rbegin(kObjectDistances) ? std::string("max") : as_times(v); };
-    std::vector<Choice> distances;
-    for (const u32 v : kObjectDistances) distances.push_back({as_distance(v), v == 1 ? "Original" : as_distance(v)});
-    distances.back().label = "Maximum";
-    add("video", "object_distance", "Object Distance", "Objects keep their detail farther away. If something looks wrong, go back to Original.",
-        std::move(distances), as_distance(s.object_distance));
-    std::vector<Choice> filters;
-    for (const u32 v : kAnisotropies) filters.push_back({as_times(v), v == 1 ? "Original" : as_times(v)});
-    add("video", "anisotropic_filtering", "Anisotropic Filtering", "Keeps floors and walls sharp in the distance. If something looks wrong, go back to Original.",
-        std::move(filters), as_times(s.anisotropy));
-    add("video", "texture_quality", "Texture Quality", s.sharper_textures ? "Sharper up close, with a higher Internal Resolution. If it looks wrong, go back to Original."
-                                                                               : "The textures of the world and the characters as the game has them, made for 1280 x 720.",
-        {{"original", "Original"}, {"enhanced", "Enhanced"}}, s.sharper_textures ? "enhanced" : "original");
-    constexpr std::string_view kQualities[] = {"original", "smooth", "enhanced"};
-    constexpr std::string_view kQualityHelp[] = {"The life bar, icons, menus and letters as the game has them, made for 1280 x 720.",
-                                                 "No more squares in the pictures of the HUD. If something looks wrong, go back to Original.",
-                                                 "Sharp contours too, with a higher Internal Resolution. If it looks wrong, go back to Original."};
-    add("video", "hud_quality", "HUD Quality", kQualityHelp[static_cast<usize>(s.hud_quality)],
-        {{"original", "Original"}, {"smooth", "Smooth"}, {"enhanced", "Enhanced"}}, kQualities[static_cast<usize>(s.hud_quality)]);
-    constexpr std::string_view kIcons[] = {"original", "auto", "keyboard", "playstation", "xbox"};
-    constexpr std::string_view kIconsHelp[] = {"The game shows the buttons of the Switch.",
-                                               "The game shows the buttons of what you touched last: keyboard and mouse, or controller.",
-                                               "The game always shows keys and the mouse.", "The game always shows the buttons of a PlayStation controller.",
-                                               "The game always shows the buttons of an Xbox controller."};
-    add("video", "button_icons", "Button Icons", kIconsHelp[static_cast<usize>(s.button_icons)],
-        {{"original", "Original (Switch)"}, {"auto", "Auto"}, {"keyboard", "Keyboard and Mouse"}, {"playstation", "PlayStation"}, {"xbox", "Xbox"}},
-        kIcons[static_cast<usize>(s.button_icons)]);
-    const auto as_rate = [](u32 v) { return v == kFrameRates[0] ? std::string("original") : v == 0 ? std::string("unlimited") : std::to_string(v); };
-    std::vector<Choice> rates;
-    for (const u32 v : kFrameRates) rates.push_back({as_rate(v), std::to_string(v) + " fps"});
-    rates.front().label = "Original (60 fps)";
-    rates.back().label = "Unlimited";
-    add("video", "frame_rate", "Frame Rate", "Smoother movement while playing. If something looks wrong, go back to Original.", std::move(rates), as_rate(s.frame_rate));
-    add("video", "cutscene_fps", "Cutscene Frame Rate", "Recorded movies always stay at 30 fps. If something looks wrong, go back to Original.",
-        {{"original", "Original (30 fps)"}, {"60", "Same as Gameplay"}}, s.cutscenes_60fps ? "60" : "original");  // frame_rate adds to the 60 here too
-    std::vector<Choice> views;
-    for (const u32 v : kFieldsOfView) {
-        const std::string degrees = std::to_string(v);
-        if (v == kFieldsOfView[0]) views.push_back({"original", "Original (" + degrees + "°)"});
-        else views.push_back({degrees, degrees + "°"});
-    }
-    add("video", "field_of_view", "Field of View", "Shows more around the character while playing. If something looks wrong, go back to Original.",
-        std::move(views), s.field_of_view == kFieldsOfView[0] ? "original" : std::to_string(s.field_of_view));
 
-    std::vector<Choice> monitor_choices;
-    for (u32 i = 1; i <= std::max(monitors, s.monitor); ++i) monitor_choices.push_back({std::to_string(i), i == 1 ? "1 (main)" : std::to_string(i)});
-    add("video", "monitor", "Monitor", "Where the game appears.", std::move(monitor_choices), std::to_string(s.monitor));
-    add("video", "vsync", "V-Sync", "Off lowers the delay a little, but the picture may tear.", on_off, as_switch(s.vsync));
+    category = Category::Hdr;
     constexpr std::string_view kHdr[] = {"off", "hdr10", "scrgb"};
     add("video", "hdr", "HDR", s.hdr != Hdr::Off ? "Needs HDR turned on in the display settings of Windows, or nothing changes."
                                                : "What shines gets brighter than white, on a screen with HDR.",
@@ -193,16 +186,29 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
         s.hdr_highlights ? "Shapes and colors inside the sun, fire and shine. If it looks wrong, go back to Original."
                          : "More Detail: shapes and colors inside the sun, fire and shine. Slower, needs more memory.",
         {{"original", "Original"}, {"detailed", "More Detail"}}, s.hdr_highlights ? "detailed" : "original");
-    add("video", "texture_decoding", "Texture Decoding", s.gpu_texture_decoding ? "Areas load a little faster. If something looks wrong, go back to CPU."
-                                                                                 : "The picture is the same with both. With GPU areas load a little faster.",
-        {{"cpu", "CPU"}, {"gpu", "GPU"}}, s.gpu_texture_decoding ? "gpu" : "cpu");
 
+    category = Category::Interface;
+    constexpr std::string_view kQualities[] = {"original", "smooth", "enhanced"};
+    constexpr std::string_view kQualityHelp[] = {"The life bar, icons, menus and letters as the game has them, made for 1280 x 720.",
+                                                 "No more squares in the pictures of the HUD. If something looks wrong, go back to Original.",
+                                                 "Sharp contours too, with a higher Internal Resolution. If it looks wrong, go back to Original."};
+    add("video", "hud_quality", "HUD Quality", kQualityHelp[static_cast<usize>(s.hud_quality)],
+        {{"original", "Original"}, {"smooth", "Smooth"}, {"enhanced", "Enhanced"}}, kQualities[static_cast<usize>(s.hud_quality)]);
+    constexpr std::string_view kIcons[] = {"original", "auto", "keyboard", "playstation", "xbox"};
+    constexpr std::string_view kIconsHelp[] = {"The game shows the buttons of the Switch.",
+                                               "The game shows the buttons of what you touched last: keyboard and mouse, or controller.",
+                                               "The game always shows keys and the mouse.", "The game always shows the buttons of a PlayStation controller.",
+                                               "The game always shows the buttons of an Xbox controller."};
+    add("video", "button_icons", "Button Icons", kIconsHelp[static_cast<usize>(s.button_icons)],
+        {{"original", "Original (Switch)"}, {"auto", "Auto"}, {"keyboard", "Keyboard and Mouse"}, {"playstation", "PlayStation"}, {"xbox", "Xbox"}},
+        kIcons[static_cast<usize>(s.button_icons)]);
     add("game", "language", "Language", "Language of the game.",
         {{"en-US", "English (US)"}, {"en-GB", "English (UK)"}, {"ja", "日本語"}, {"fr", "Français"}, {"fr-CA", "Français (Canada)"},
          {"de", "Deutsch"}, {"it", "Italiano"}, {"es", "Español"}, {"es-419", "Español (Latinoamérica)"}, {"ko", "한국어"},
          {"zh-Hans", "简体中文"}, {"zh-Hant", "繁體中文"}},
         s.language);
 
+    category = Category::Sound;
     std::vector<u32> percents = {s.volume};
     for (u32 v = 0; v <= 100; v += 5) {
         if (v != s.volume) percents.push_back(v);
@@ -216,6 +222,8 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     for (const SoundOutput& o : kSoundOutputs) outputs.push_back({std::string(o.name), std::string(o.label)});
     add("audio", "output", "Sound Output", "The speakers the game mixes its sound for. If something sounds wrong, go back to Original.",
         std::move(outputs), kSoundOutputs[s.sound_output].name);
+
+    category = Category::Controls;
     std::vector<float> speeds = {s.mouse_speed};
     for (int tenths = 1; tenths <= 100; tenths += tenths < 20 ? 1 : tenths < 50 ? 5 : 10) {
         const float v = static_cast<float>(tenths) / 10.0f;
@@ -227,7 +235,7 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     add("mouse", "speed", "Mouse Speed", "How fast the mouse turns the camera.", std::move(speed_choices), written(s.mouse_speed));
     add("mouse", "invert_y", "Invert Mouse", "Swaps up and down in the camera.", on_off, as_switch(s.invert_mouse_y));
 
-    // The launcher shows these on a page of its own
+    category = Category::Launcher;
     add("launcher", "ambience", "Ambience", "The quiet sound behind the menus of this launcher.", on_off, as_switch(s.launcher_ambience));
     add("launcher", "menu_sounds", "Menu Sounds", "The sounds of moving and choosing in this launcher.", on_off, as_switch(s.launcher_menu_sounds));
     add("launcher", "borders", "Window Borders", "Of this launcher. Without them, drag any free place to move the window.", on_off, as_switch(s.launcher_borders));

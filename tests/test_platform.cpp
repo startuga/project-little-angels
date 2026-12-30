@@ -7,6 +7,7 @@
 #include <process.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -720,29 +721,53 @@ void test_options() {
             CHECK(after.choices.size() == options[i].choices.size());
         }
     }
-    for (const int i : {2, 3, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18}) CHECK(options[i].current == 0 && options[i].choices[0].value == "original");  // What the game has on the console
-    CHECK(options[2].choices.size() == 4 && options[2].choices[1].value == "21:9" && options[2].choices.back().value == "screen");
-    CHECK(options[3].choices.size() == 8 && options[3].choices.back().value == "7680x4320");
-    CHECK(options[4].key == "upscaler" && options[4].choices.size() == 4 && options[4].current == 0 && options[4].choices[0].value == "off");
-    CHECK(options[5].key == "upscaler_quality" && options[5].choices.size() == 5 && options[5].choices[options[5].current].value == "quality");
-    CHECK(options[6].choices[0].label == "Original (1024)" && options[6].choices.back().label == "8x (8192)");
-    CHECK(options[7].choices.size() == 4 && options[7].choices.back().value == "4x");
-    CHECK(options[8].key == "shadow_patches" && options[8].choices.size() == 2 && options[8].choices.back().value == "fixed");
-    CHECK(options[9].key == "shadow_culling" && options[9].choices.size() == 2 && options[9].choices.back().value == "off");
-    CHECK(options[10].key == "ambient_occlusion" && options[10].choices.size() == 3 && options[10].choices[options[10].current].value == "off");
-    CHECK(options[11].choices.size() == 5 && options[11].choices[1].value == "2x" && options[11].choices.back().value == "max");
-    CHECK(options[12].choices.size() == 5 && options[12].choices.back().value == "16x");
-    CHECK(options[13].key == "texture_quality" && options[13].choices.size() == 2 && options[13].choices.back().value == "enhanced");
-    CHECK(options[14].key == "hud_quality" && options[14].choices.size() == 3 && options[14].choices.back().value == "enhanced");
-    CHECK(options[15].key == "button_icons" && options[15].choices.size() == 5 && options[15].choices[1].value == "auto" && options[15].choices.back().value == "xbox");
-    CHECK(options[16].choices.size() == 8 && options[16].choices[2].value == "120" && options[16].choices.back().value == "unlimited");
-    CHECK(options[17].choices.size() == 2 && options[17].choices.back().value == "60");
-    CHECK(options[18].choices.size() == 5 && options[18].choices[0].label == "Original (50°)" && options[18].choices.back().value == "70");
-    CHECK(options[21].key == "hdr" && options[21].choices.size() == 3 && options[21].choices[options[21].current].value == "off" && options[21].choices[1].value == "hdr10");
-    for (const int i : {22, 23, 24, 25, 26}) CHECK(options[i].key.starts_with("hdr_") && options[i].current == 0);
-    CHECK(options[24].choices[0].label == "Same as the Picture" && options[25].choices[0].value == "2.2");
-    CHECK(options[27].key == "texture_decoding" && options[27].choices.size() == 2 && options[27].choices[options[27].current].value == "cpu");
-    CHECK(options[31].key == "output" && options[31].current == 0 && options[31].choices.size() == 7 && options[31].choices[0].label == "Original (5.1)");
+    const auto find = [](const std::vector<Option>& all, std::string_view key) { return *std::ranges::find(all, key, &Option::key); };
+    const auto value = [](const Option& o) { return o.choices[o.current].value; };
+    const auto option = [&](std::string_view key) { return find(options, key); };
+    const auto offers = [&](std::string_view key, std::size_t count, std::string_view current, std::string_view last) {
+        const Option o = option(key);
+        return o.choices.size() == count && value(o) == current && o.choices.back().value == last;
+    };
+
+    // The pages of the menus: in order, each in one piece, and short enough to be read
+    CHECK(std::ranges::is_sorted(options, {}, &Option::category));
+    for (std::size_t c = 0; c < std::size(kCategoryNames); ++c) {
+        const auto count = std::ranges::count(options, static_cast<Category>(c), &Option::category);
+        CHECK(count >= 2 && count <= 8);
+    }
+    for (const Option& o : options) {
+        CHECK((o.category == Category::Launcher) == (o.section == "launcher" || o.section == "log"));
+        CHECK((o.category == Category::Hdr) == o.key.starts_with("hdr"));
+        if (o.key.starts_with("upscaler_")) CHECK(o.category == option("upscaler").category);
+    }
+
+    // What the game has on the console
+    for (const std::string_view key : {"aspect_ratio", "internal_resolution", "shadow_resolution", "shadow_distance", "shadow_patches", "shadow_culling", "object_distance",
+                                       "anisotropic_filtering", "texture_quality", "hud_quality", "button_icons", "frame_rate", "cutscene_fps", "field_of_view"}) {
+        CHECK(option(key).current == 0 && option(key).choices[0].value == "original");
+    }
+    CHECK(offers("aspect_ratio", 4, "original", "screen") && option("aspect_ratio").choices[1].value == "21:9");
+    CHECK(offers("internal_resolution", 8, "original", "7680x4320"));
+    CHECK(offers("upscaler", 4, "off", "xess") && option("upscaler").current == 0);
+    CHECK(offers("upscaler_quality", 5, "quality", "ultra_performance"));
+    CHECK(option("shadow_resolution").choices[0].label == "Original (1024)" && option("shadow_resolution").choices.back().label == "8x (8192)");
+    CHECK(offers("shadow_distance", 4, "original", "4x"));
+    CHECK(offers("shadow_patches", 2, "original", "fixed"));
+    CHECK(offers("shadow_culling", 2, "original", "off"));
+    CHECK(offers("ambient_occlusion", 3, "off", "gtvbao"));
+    CHECK(offers("object_distance", 5, "original", "max") && option("object_distance").choices[1].value == "2x");
+    CHECK(offers("anisotropic_filtering", 5, "original", "16x"));
+    CHECK(offers("texture_quality", 2, "original", "enhanced"));
+    CHECK(offers("hud_quality", 3, "original", "enhanced"));
+    CHECK(offers("button_icons", 5, "original", "xbox") && option("button_icons").choices[1].value == "auto");
+    CHECK(offers("frame_rate", 8, "original", "unlimited") && option("frame_rate").choices[2].value == "120");
+    CHECK(offers("cutscene_fps", 2, "original", "60"));
+    CHECK(offers("field_of_view", 5, "original", "70") && option("field_of_view").choices[0].label == "Original (50°)");
+    CHECK(offers("hdr", 3, "off", "scrgb") && option("hdr").choices[1].value == "hdr10");
+    for (const Option& o : options) CHECK(!o.key.starts_with("hdr_") || o.current == 0);
+    CHECK(option("hdr_hud_brightness").choices[0].label == "Same as the Picture" && option("hdr_gamma").choices[0].value == "2.2");
+    CHECK(offers("texture_decoding", 2, "cpu", "gpu"));
+    CHECK(option("output").current == 0 && option("output").choices.size() == 7 && option("output").choices[0].label == "Original (5.1)");
 
     // Values written by hand stay selected
     Settings odd;
@@ -754,21 +779,21 @@ void test_options() {
     odd.hdr_peak = 1337;
     odd.hdr_picture = 80;
     const std::vector<Option> custom = list(odd);
-    CHECK(custom[1].choices[custom[1].current].value == "1500x850");
-    CHECK(custom[19].choices[custom[19].current].value == "3");
-    CHECK(custom[29].choices[custom[29].current].value == "37");
-    CHECK(custom[22].choices[custom[22].current].value == "1337" && custom[22].choices[custom[22].current + 1].value == "1400");
-    CHECK(custom[23].current == 1 && custom[23].choices[2].value == "100");
-    CHECK(custom[32].choices[custom[32].current].value == "1.1");
-    CHECK(custom[29].choices[custom[29].current - 1].value == "35");
+    const auto value_at = [&](std::string_view key, int away) { const Option o = find(custom, key); return o.choices[o.current + static_cast<std::size_t>(away)].value; };
+    CHECK(value_at("resolution", 0) == "1500x850" && value_at("monitor", 0) == "3");
+    CHECK(value_at("volume", 0) == "37" && value_at("volume", -1) == "35");
+    CHECK(value_at("hdr_peak_brightness", 0) == "1337" && value_at("hdr_peak_brightness", 1) == "1400");
+    CHECK(find(custom, "hdr_picture_brightness").current == 1 && value_at("hdr_picture_brightness", 1) == "100");
+    CHECK(value_at("speed", 0) == "1.1");
 
     // Without a log there is nothing to choose for its parts, but what was chosen is not forgotten
     Settings no_log;
     no_log.log = no_log.log_performance = false;
     const std::vector<Option> parts = list(no_log);
-    CHECK(parts[37].key == "file" && parts[37].choices.size() == 2 && parts[37].choices[parts[37].current].value == "off");
-    CHECK(parts[38].choices.size() == 1 && parts[38].choices[0].value == "off" && parts[38].choices[0].label == "Off");
-    CHECK(parts[39].choices.size() == 1 && parts[39].choices[0].value == "on" && parts[39].choices[0].label == "Off");
+    CHECK(find(parts, "file").choices.size() == 2 && value(find(parts, "file")) == "off");
+    for (const auto& [key, kept] : {std::pair("performance", "off"), std::pair("game_calls", "on")}) {
+        CHECK(find(parts, key).choices.size() == 1 && value(find(parts, key)) == kept && find(parts, key).choices[0].label == "Off");
+    }
 }
 
 // One resolution: of the window, or of the monitor in fullscreen mode

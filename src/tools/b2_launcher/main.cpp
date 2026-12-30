@@ -31,16 +31,33 @@ std::string button_name(SDL_Gamepad* gamepad, SDL_GamepadButton button) {
     }
 }
 
-// The same buttons as in the menus of the game
+Buttons buttons_of(SDL_Gamepad* gamepad) {
+    Buttons out{.ok = button_name(gamepad, SDL_GAMEPAD_BUTTON_EAST), .back = button_name(gamepad, SDL_GAMEPAD_BUTTON_SOUTH),
+                .previous_tab = "LB", .next_tab = "RB", .gamepad = true};
+    switch (SDL_GetGamepadType(gamepad)) {
+        case SDL_GAMEPAD_TYPE_PS3: case SDL_GAMEPAD_TYPE_PS4: case SDL_GAMEPAD_TYPE_PS5:
+            out.previous_tab = "L1";
+            out.next_tab = "R1";
+            break;
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT: case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+        case SDL_GAMEPAD_TYPE_GAMECUBE:
+            out.previous_tab = "L";
+            out.next_tab = "R";
+            break;
+        default: break;
+    }
+    return out;
+}
+
+// The same buttons as in the menus of the game. The directions are in held_direction, because they repeat.
 std::optional<Action> action_of(SDL_GamepadButton button) {
     switch (button) {
+        case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: return Action::PreviousTab;
+        case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return Action::NextTab;
         case SDL_GAMEPAD_BUTTON_EAST:
         case SDL_GAMEPAD_BUTTON_START: return Action::Ok;
         case SDL_GAMEPAD_BUTTON_SOUTH: return Action::Back;
-        case SDL_GAMEPAD_BUTTON_DPAD_UP: return Action::Up;
-        case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return Action::Down;
-        case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return Action::Left;
-        case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return Action::Right;
         default: return std::nullopt;
     }
 }
@@ -55,6 +72,11 @@ std::optional<Action> action_of(const SDL_KeyboardEvent& key) {
         case SDL_SCANCODE_A: return Action::Left;
         case SDL_SCANCODE_RIGHT:
         case SDL_SCANCODE_D: return Action::Right;
+        case SDL_SCANCODE_Q:
+        case SDL_SCANCODE_PAGEUP: return Action::PreviousTab;
+        case SDL_SCANCODE_E:
+        case SDL_SCANCODE_PAGEDOWN: return Action::NextTab;
+        case SDL_SCANCODE_TAB: return key.mod & SDL_KMOD_SHIFT ? Action::PreviousTab : Action::NextTab;
         case SDL_SCANCODE_RETURN:
         case SDL_SCANCODE_KP_ENTER: return key.repeat ? std::nullopt : std::optional(Action::Ok);
         case SDL_SCANCODE_ESCAPE:
@@ -179,10 +201,8 @@ void run(int argc, char** argv) {
                     buttons = {};
                     break;
                 case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
-                    SDL_Gamepad* g = SDL_GetGamepadFromID(ev.gbutton.which);
-                    buttons = {button_name(g, SDL_GAMEPAD_BUTTON_EAST), button_name(g, SDL_GAMEPAD_BUTTON_SOUTH), true};
-                    const auto action = action_of(static_cast<SDL_GamepadButton>(ev.gbutton.button));
-                    if (action == Action::Ok || action == Action::Back) launcher.press(*action);  // Directions repeat, below
+                    buttons = buttons_of(SDL_GetGamepadFromID(ev.gbutton.which));
+                    if (const auto action = action_of(static_cast<SDL_GamepadButton>(ev.gbutton.button))) launcher.press(*action);
                     break;
                 }
                 default: break;

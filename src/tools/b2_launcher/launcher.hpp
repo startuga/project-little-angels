@@ -18,11 +18,11 @@ struct SDL_Window;
 
 namespace b2::launcher {
 
-enum class Action { Up, Down, Left, Right, Ok, Back };
+enum class Action { Up, Down, Left, Right, Ok, Back, PreviousTab, NextTab };
 
-// What the last used device calls the buttons for "OK" and "Back"
+// What the last used device calls the buttons
 struct Buttons {
-    std::string ok = "Enter", back = "Esc";
+    std::string ok = "Enter", back = "Esc", previous_tab = "Q", next_tab = "E";
     bool gamepad = false;
 };
 
@@ -64,6 +64,7 @@ private:
         Rect box;
         int index = -1;
         std::optional<Action> action;
+        std::optional<platform::Category> tab = {};
     };
 
     void select(const Spot& spot);
@@ -71,6 +72,7 @@ private:
     void open_install();
     bool warn_about_gpu();
     void open_options(Entry page);
+    void open_tab(platform::Category tab);
     void read_settings();
     void update_sound();
     void change_option(int direction);
@@ -101,7 +103,8 @@ private:
     bool in_main_menu() const { return entries_.back() == Entry::Quit; }  // Not in the one behind OPTIONS
     void draw_menu(Canvas& canvas);
     void draw_install(Canvas& canvas);
-    void draw_options(Canvas& canvas);
+    void draw_options(Canvas& canvas, const Buttons& buttons);
+    void draw_tabs(Canvas& canvas, const Buttons& buttons);
     void draw_progress(Canvas& canvas);
     void draw_message(Canvas& canvas);
     void draw_hints(Canvas& canvas, const Buttons& buttons);
@@ -131,7 +134,8 @@ private:
 
     std::unique_ptr<platform::SettingsFile> settings_;  // Of the installed game
     Entry options_page_ = Entry::GameOptions;
-    std::vector<platform::Option> options_;  // Of this page
+    platform::Category tab_ = platform::Category::Display;  // Of the game options
+    std::vector<platform::Option> options_;                 // Of this page and tab
     std::filesystem::path shortcut_;         // On the desktop, empty when there is none
     u32 monitors_ = 1;
     platform::Upscaler asked_ = platform::Upscaler::Off;  // About its download, and the answer was not yes
