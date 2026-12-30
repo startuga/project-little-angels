@@ -21,6 +21,7 @@ namespace b2::gfx {
 
 namespace {
 
+using platform::DlssModel;
 using platform::UpscalerQuality;
 
 struct Library {
@@ -526,6 +527,7 @@ public:
         values_->set("PerfQualityValue", static_cast<i32>(quality_of(setup.quality)));
         values_->set("DLSS.Feature.Create.Flags", static_cast<i32>(ngx::kSmallMotion | (setup.more_light ? ngx::kMoreLight | ngx::kAutoExposure : 0u)));
         values_->set("DLSS.Enable.Output.Subrects", 0);
+        values_->set(model_value(setup.quality), model_number(setup.model));
         VkCommandBuffer cmd = vk.begin_immediate();
         const ngx::Result r = create_(device_, cmd, ngx::kSuperSampling, values_, &feature_);
         vk.end_immediate(cmd);
@@ -568,15 +570,17 @@ public:
 
     std::string name() const override {
         // The driver can use a newer one than that of the file
+        const std::string model = setup_.model == DlssModel::Automatic ? "" : std::string(" with model ") + " JKLM"[static_cast<usize>(setup_.model)];
         const std::wstring file = folder_ + L"\\nvngx_dlss.dll";
         std::vector<u8> info(GetFileVersionInfoSizeW(file.c_str(), nullptr));
         VS_FIXEDFILEINFO* version = nullptr;
         UINT size = 0;
         if (info.empty() || !GetFileVersionInfoW(file.c_str(), 0, static_cast<DWORD>(info.size()), info.data()) ||
             !VerQueryValueW(info.data(), L"\\", reinterpret_cast<void**>(&version), &size) || !version) {
-            return "DLSS";
+            return "DLSS" + model;
         }
-        return "DLSS " + std::to_string(HIWORD(version->dwFileVersionMS)) + "." + std::to_string(LOWORD(version->dwFileVersionMS)) + "." + std::to_string(HIWORD(version->dwFileVersionLS));
+        return "DLSS " + std::to_string(HIWORD(version->dwFileVersionMS)) + "." + std::to_string(LOWORD(version->dwFileVersionMS)) + "." + std::to_string(HIWORD(version->dwFileVersionLS)) +
+               model;
     }
 
 private:
@@ -587,6 +591,25 @@ private:
             case UpscalerQuality::Performance: return ngx::kPerformance;
             case UpscalerQuality::UltraPerformance: return ngx::kUltraPerformance;
             default: return ngx::kQuality;
+        }
+    }
+    // NVIDIA calls the models "render presets". Each quality has a value for its own, and one that DLSS does not know is as 0.
+    static const char* model_value(UpscalerQuality quality) {
+        switch (quality) {
+            case UpscalerQuality::NativeAa: return "DLSS.Hint.Render.Preset.DLAA";
+            case UpscalerQuality::Balanced: return "DLSS.Hint.Render.Preset.Balanced";
+            case UpscalerQuality::Performance: return "DLSS.Hint.Render.Preset.Performance";
+            case UpscalerQuality::UltraPerformance: return "DLSS.Hint.Render.Preset.UltraPerformance";
+            default: return "DLSS.Hint.Render.Preset.Quality";
+        }
+    }
+    static u32 model_number(DlssModel model) {
+        switch (model) {
+            case DlssModel::J: return 10;
+            case DlssModel::K: return 11;
+            case DlssModel::L: return 12;
+            case DlssModel::M: return 13;
+            default: return 0;  // NVIDIA chooses
         }
     }
     bool needed_extensions() {

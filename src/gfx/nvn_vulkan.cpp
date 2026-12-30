@@ -1858,7 +1858,7 @@ struct NvnVulkanEngine {
     void start_upscaler(std::string why_not) {
         if (nvn_config().upscaler == platform::Upscaler::Off) return;
         const VkExtent2D scene{scene_scale.width, scene_scale.height}, result{screen_scale.width, screen_scale.height};
-        if (upscaler && !scene_upscaler.start(vk, image_memory, *upscaler, {scene, result, nvn_config().upscaler_quality, scene_light}, ring_buf, why_not)) upscaler = nullptr;
+        if (upscaler && !scene_upscaler.start(vk, image_memory, *upscaler, {scene, result, nvn_config().upscaler_quality, nvn_config().dlss_model, scene_light}, ring_buf, why_not)) upscaler = nullptr;
         if (!upscaler) {
             stop_upscaler(why_not);
             return;
@@ -5172,7 +5172,7 @@ struct NvnVulkanEngine {
 
     // The sizes in the configuration changed, or the upscaler, or `hdr` and `scene_light`, or the frame rate, or what takes the memory
     // for them. The graphics card must be idle.
-    void follow_sizes(bool other_upscaler, bool other_light, bool other_rate) {
+    void follow_sizes(bool other_upscaler, bool other_model, bool other_light, bool other_rate) {
         const PictureScale screen = screen_scale, scene = scene_scale, shadows = shadow_scale;
         if (other_upscaler) change_upscaler();
         const bool had_upscaler = upscaler != nullptr;
@@ -5180,7 +5180,7 @@ struct NvnVulkanEngine {
         if (screen_scale != screen) say_resolution();
         if (shadow_scale != shadows) say_shadow_resolution();
         const bool other_scene = screen_scale != screen || scene_scale != scene;
-        const bool upscales = upscaler && (other_scene || other_upscaler || other_light);
+        const bool upscales = upscaler && (other_scene || other_upscaler || other_model || other_light);
         if (upscales) scene_upscaler.stop();
         if (other_scene) ambient_occlusion.stop();
         if (other_scene || other_upscaler || other_light || shadow_scale != shadows) resize_pictures();
@@ -5293,7 +5293,8 @@ struct NvnVulkanEngine {
         }
         sizes |= take(&Options::internal_height, cfg.internal_height);
         sizes |= take(&Options::upscaler_quality, cfg.upscaler_quality);
-        other_upscaler |= sizes && !upscaler && library_of(cfg.upscaler).can_start;  // It may start with these
+        const bool model = take(&Options::dlss_model, cfg.dlss_model) && cfg.upscaler == platform::Upscaler::Dlss;
+        other_upscaler |= (sizes || model) && !upscaler && library_of(cfg.upscaler).can_start;  // It may start with these
         const bool shadows = take(&Options::shadow_scale, cfg.shadow_scale);
         const bool shade = take(&Options::ambient_occlusion, cfg.ambient_occlusion);
         bool shaders = take(&Options::sharper_textures, cfg.sharper_textures);
@@ -5302,11 +5303,11 @@ struct NvnVulkanEngine {
         bool hud = take(&Options::hud_quality, cfg.hud_quality);
         hud |= take(&Options::button_icons, cfg.button_icons);
         const bool rate = take(&Options::frame_rate, cfg.frame_rate);
-        const bool draws = other_upscaler || sizes || shadows || shade || shaders || filter || hud || other_light;
+        const bool draws = other_upscaler || model || sizes || shadows || shade || shaders || filter || hud || other_light;
         if (draws || rate) wait_idle();
         const bool had_shade = ambient_occlusion.ready();
         const float wider = game.wider;
-        if (other_upscaler || sizes || shadows || shade || other_light || rate) follow_sizes(other_upscaler, other_light, rate);
+        if (other_upscaler || model || sizes || shadows || shade || other_light || rate) follow_sizes(other_upscaler, model, other_light, rate);
         view |= game.wider != wider;
         if (rate) say_frame_rate();
         if (shade) ambient_occlusion.stop();

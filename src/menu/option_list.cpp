@@ -42,6 +42,7 @@ std::vector<platform::Option> options_of(platform::Category page, const platform
         // They come after the option they depend on, so the chosen row stays
         if (o.key.starts_with("hdr_") && s.hdr == platform::Hdr::Off) return true;
         if (o.key.starts_with("upscaler_") && s.upscaler == platform::Upscaler::Off) return true;
+        if (o.key.starts_with("dlss_") && s.upscaler != platform::Upscaler::Dlss) return true;
         return o.category != page;
     });
     return options;

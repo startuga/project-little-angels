@@ -516,11 +516,12 @@ void Launcher::change_option(int direction) {
     // The list is made again, because the resolutions depend on the monitor
     const platform::Settings& s = settings_->values();
     options_ = menu::options_of(options_page_ == Entry::LauncherOptions ? platform::Category::Launcher : tab_, s);
-    if (const auto quality = std::ranges::find(options_, "upscaler_quality", &platform::Option::key); quality != options_.end()) {
+    const auto is_part = [](const platform::Option& o) { return o.key.starts_with("upscaler_") || o.key.starts_with("dlss_"); };
+    if (const auto part = std::ranges::find_if(options_, is_part); part != options_.end()) {
         std::error_code ec;
         const std::string size = " (" + size_text(platform::file_of(s.upscaler)->size) + ")";
         const bool there = fs::exists(upscaler_path(), ec);
-        options_.insert(quality + 1, {quality->category, {}, kUpscalerFile, "Upscaler File", there ? "It is in the folder of the game. Choose this to remove it."
+        options_.insert(std::find_if_not(part, options_.end(), is_part), {part->category, {}, kUpscalerFile, "Upscaler File", there ? "It is in the folder of the game. Choose this to remove it."
                                                                                   : "Until it is downloaded, the game runs as with Off. Choose this to download it.",
                                       {{"no", "Not Downloaded" + size}, {"yes", "Downloaded" + size}}, there ? usize{1} : usize{0}});
     }

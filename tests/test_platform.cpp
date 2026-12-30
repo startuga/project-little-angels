@@ -475,7 +475,7 @@ void test_settings_text() {
     Settings s = parse_settings("\xEF\xBB\xBF[game]\r\nmain = C:\\Jogos\\Ação; #1 = (En,Ja)\\main\r\nlanguage=ZH-hant\r\n"
                                 "[Video]\n  Mode =  Fullscreen \nresolution = 2560 x 1440\n"
                                 "internal_resolution = 3840x2160\nshadow_resolution = 4X\nanisotropic_filtering = 16x\ncutscene_fps = 60\nfield_of_view = 65\naspect_ratio = Screen\n"
-                                "shadow_distance = 3x\nshadow_patches = Fixed\nshadow_culling = Off\nambient_occlusion = GTVBAO\nupscaler = DLSS\nupscaler_quality = Ultra_Performance\nobject_distance = Max\ntexture_quality = Enhanced\nhud_quality = Enhanced\nbutton_icons = PlayStation\nframe_rate = Unlimited\n"
+                                "shadow_distance = 3x\nshadow_patches = Fixed\nshadow_culling = Off\nambient_occlusion = GTVBAO\nupscaler = DLSS\nupscaler_quality = Ultra_Performance\ndlss_model = K\nobject_distance = Max\ntexture_quality = Enhanced\nhud_quality = Enhanced\nbutton_icons = PlayStation\nframe_rate = Unlimited\n"
                                 "monitor = 2\nvsync = no\nhdr = HDR10\nhdr_peak_brightness = 1000\nhdr_picture_brightness = 250\nhdr_hud_brightness = 120\nhdr_gamma = sRGB\nhdr_highlights = Detailed\ntexture_decoding = GPU\n[audio]\n; volume = 5\nvolume = 35\nmute = on\noutput = Stereo\n"
                                 "[mouse]\nspeed = 2.5\ninvert_y = TRUE\n[launcher]\nambience = off\nmenu_sounds = off\nborders = off\n"
                                 "[log]\nfile = off\nperformance = off\ngame_calls = off", problems);
@@ -487,7 +487,7 @@ void test_settings_text() {
     CHECK(s.internal_height == 2160 && s.shadow_scale == 4 && s.anisotropy == 16 && s.cutscenes_60fps && s.field_of_view == 65);
     CHECK(s.shadow_distance == 3 && s.clean_shadows && s.steady_shadows && s.object_distance == 1000 && s.sharper_textures && s.hud_quality == HudQuality::Enhanced && s.frame_rate == 0);
     CHECK(s.button_icons == ButtonIcons::PlayStation && s.ambient_occlusion == AmbientOcclusion::GtVbao);
-    CHECK(s.upscaler == Upscaler::Dlss && s.upscaler_quality == UpscalerQuality::UltraPerformance);
+    CHECK(s.upscaler == Upscaler::Dlss && s.upscaler_quality == UpscalerQuality::UltraPerformance && s.dlss_model == DlssModel::K);
     CHECK(s.hdr == Hdr::Hdr10 && s.hdr_peak == 1000 && s.hdr_picture == 250 && s.hdr_hud == 120 && s.hdr_srgb_gamma && s.hdr_highlights);
     CHECK(kAspectRatios[s.aspect_ratio].name == "screen" && kAspectRatios[s.aspect_ratio].width == 0);
     CHECK(s.volume == 35 && s.mute && s.mouse_speed == 2.5f && s.invert_mouse_y);
@@ -554,12 +554,13 @@ void test_settings_text() {
     CHECK(problems.size() == 7);
 
     problems.clear();
-    CHECK(parse_settings("[video]\nupscaler = Off\nupscaler_quality = Quality", problems) == Settings{});
+    CHECK(parse_settings("[video]\nupscaler = Off\nupscaler_quality = Quality\ndlss_model = Auto", problems) == Settings{});
+    CHECK(parse_settings("[video]\ndlss_model = j", problems).dlss_model == DlssModel::J && parse_settings("[video]\ndlss_model = M", problems).dlss_model == DlssModel::M);
     CHECK(parse_settings("[video]\nupscaler = fsr\nupscaler_quality = native", problems).upscaler_quality == UpscalerQuality::NativeAa && problems.empty());
-    for (const char* wrong : {"upscaler = on", "upscaler = fsr2", "upscaler =", "upscaler_quality = 2x", "upscaler_quality = ultra"}) {
+    for (const char* wrong : {"upscaler = on", "upscaler = fsr2", "upscaler =", "upscaler_quality = 2x", "upscaler_quality = ultra", "dlss_model = f", "dlss_model = 11"}) {
         CHECK(parse_settings(std::string("[video]\n") + wrong, problems) == Settings{});
     }
-    CHECK(problems.size() == 5);
+    CHECK(problems.size() == 7);
 
     problems.clear();
     CHECK(parse_settings("[video]\nshadow_patches = Original", problems) == Settings{});
@@ -729,7 +730,7 @@ void test_options() {
     const std::vector<ScreenSize> modes = {{640, 480}, {1920, 1080}, {1280, 1024}, {1920, 1080}, {3840, 2160}, {1366, 768}};
     const auto list = [&](const Settings& s) { return list_options(s, 2, {2560, 1440}, modes); };
     const std::vector<Option> options = list(Settings{});
-    CHECK(options.size() == 40);
+    CHECK(options.size() == 41);
     for (std::size_t i = 0; i < options.size(); ++i) {
         CHECK(options[i].choices.size() >= 2);
         for (std::size_t c = 0; c < options[i].choices.size(); ++c) {
@@ -759,7 +760,7 @@ void test_options() {
     for (const Option& o : options) {
         CHECK((o.category == Category::Launcher) == (o.section == "launcher" || o.section == "log"));
         CHECK((o.category == Category::Hdr) == o.key.starts_with("hdr"));
-        if (o.key.starts_with("upscaler_")) CHECK(o.category == option("upscaler").category);
+        if (o.key.starts_with("upscaler_") || o.key.starts_with("dlss_")) CHECK(o.category == option("upscaler").category);
     }
 
     // What the game has on the console
@@ -771,6 +772,7 @@ void test_options() {
     CHECK(offers("internal_resolution", 8, "original", "7680x4320"));
     CHECK(offers("upscaler", 4, "off", "xess") && option("upscaler").current == 0);
     CHECK(offers("upscaler_quality", 5, "quality", "ultra_performance"));
+    CHECK(offers("dlss_model", 5, "auto", "m") && option("dlss_model").current == 0);
     CHECK(option("shadow_resolution").choices[0].label == "Original (1024)" && option("shadow_resolution").choices.back().label == "8x (8192)");
     CHECK(offers("shadow_distance", 4, "original", "4x"));
     CHECK(offers("shadow_patches", 2, "original", "fixed"));

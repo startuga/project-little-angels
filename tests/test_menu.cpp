@@ -82,6 +82,38 @@ void test_notice(const std::filesystem::path& folder) {
     }
 }
 
+// The options of an upscaler are only there with it, right after it
+void test_upscaler_rows(const std::filesystem::path& folder) {
+    const auto after_upscaler = [](platform::Upscaler which) {
+        platform::Settings s;
+        s.upscaler = which;
+        std::string found;
+        bool after = false;
+        for (const platform::Option& o : options_of(platform::Category::Graphics, s)) {
+            if (after && (o.key.starts_with("upscaler_") || o.key.starts_with("dlss_"))) found += std::string(o.key) + " ";
+            else if (after) break;
+            after |= o.key == "upscaler";
+        }
+        return found;
+    };
+    CHECK(after_upscaler(platform::Upscaler::Off).empty());
+    CHECK(after_upscaler(platform::Upscaler::Dlss) == "upscaler_quality dlss_model ");
+    for (const auto other : {platform::Upscaler::Fsr, platform::Upscaler::Xess}) CHECK(after_upscaler(other) == "upscaler_quality ");
+
+    // Without the file of DLSS each one of its rows says so
+    platform::SettingsFile file(folder / "upscaler.ini");
+    file.set("video", "upscaler", "dlss");
+    GameMenu menu(file, {.upscaler_folder = folder / "upscalers"});
+    press(menu, SDL_SCANCODE_F5);
+    int without_file = 0;
+    const auto rows = options_of(platform::Category::Graphics, file.values()).size();
+    for (usize row = 0; row < rows; ++row) {
+        without_file += !menu.notice().empty();
+        press(menu, SDL_SCANCODE_DOWN);
+    }
+    CHECK(without_file == 3);
+}
+
 void test_not_saved(const std::filesystem::path& folder) {
     platform::SettingsFile file(folder / "no folder" / "x.ini");
     GameMenu menu(file, {});
@@ -122,6 +154,7 @@ int main() {
     std::filesystem::create_directories(folder);
     test_keys(folder);
     test_notice(folder);
+    test_upscaler_rows(folder);
     test_not_saved(folder);
     test_picture(folder);
     std::filesystem::remove_all(folder);

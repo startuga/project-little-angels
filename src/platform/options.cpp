@@ -118,6 +118,13 @@ std::vector<Option> list_options(const Settings& s, u32 monitors, ScreenSize des
     add("video", "upscaler_quality", "Upscaler Quality", kSizeHelp[static_cast<usize>(s.upscaler_quality)],
         {{"native", "Native AA"}, {"quality", "Quality"}, {"balanced", "Balanced"}, {"performance", "Performance"}, {"ultra_performance", "Ultra Performance"}},
         kUpscalerQualities[static_cast<usize>(s.upscaler_quality)]);
+    constexpr std::string_view kModelHelp[] = {"NVIDIA chooses: K, but M with Performance and L with Ultra Performance.",
+                                               "As fast as K. What moves may leave less of a trace, but thin lines flicker more.",
+                                               "As fast as J, and steadier. The one of Automatic for Native AA, Quality and Balanced.",
+                                               "The sharpest when things move, but slower than the others. Best on an RTX 40 or newer.",
+                                               "Almost as sharp as L when things move, and a little faster. Best on an RTX 40 or newer."};
+    add("video", "dlss_model", "DLSS Model", kModelHelp[static_cast<usize>(s.dlss_model)], {{"auto", "Automatic"}, {"j", "J"}, {"k", "K"}, {"l", "L"}, {"m", "M"}},
+        kDlssModels[static_cast<usize>(s.dlss_model)]);
     const auto as_times = [](u32 v) { return v == 1 ? std::string("original") : std::to_string(v) + "x"; };
     add("video", "texture_quality", "Texture Quality", s.sharper_textures ? "Sharper up close, with a higher Internal Resolution. If it looks wrong, go back to Original."
                                                                                : "The textures of the world and the characters as the game has them, made for 1280 x 720.",

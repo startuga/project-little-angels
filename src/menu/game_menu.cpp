@@ -156,7 +156,7 @@ std::string_view GameMenu::notice() const {
     const std::string_view key = options_[static_cast<usize>(selected_)].key;
     const platform::Settings& s = file_.values();
     bool other_upscaler = false;
-    if (const platform::UpscalerFile* const file = platform::file_of(s.upscaler); file && key.starts_with("upscaler")) {
+    if (const platform::UpscalerFile* const file = platform::file_of(s.upscaler); file && (key.starts_with("upscaler") || key.starts_with("dlss_"))) {
         std::error_code ec;
         if (!std::filesystem::exists(running_.upscaler_folder / file->name, ec)) return "The launcher still has to download it.";
         const UpscalerState state = running_.upscalers[static_cast<usize>(s.upscaler)];

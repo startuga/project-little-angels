@@ -169,6 +169,7 @@ bool apply_setting(Settings& s, std::string_view section, std::string_view key, 
     };
     if (is("video", "upscaler")) return choose(kUpscalers, s.upscaler);
     if (is("video", "upscaler_quality")) return choose(kUpscalerQualities, s.upscaler_quality);
+    if (is("video", "dlss_model")) return choose(kDlssModels, s.dlss_model);
     if (is("video", "object_distance")) {
         u32 times = *std::rbegin(kObjectDistances);
         if (!same_text(value, "max") && !parse_times(value, times)) return false;
@@ -377,6 +378,9 @@ upscaler = off
 ; How much smaller, on each side: native (as large as the picture, only for smooth edges), quality (1.5 times), balanced (1.7),
 ; performance (2) or ultra_performance (3).
 upscaler_quality = quality
+; What dlss makes the picture with: auto (NVIDIA chooses one for each upscaler_quality), j, k, l or m. l and m are sharper when
+; things move, but take about twice as long as j and k, and more than that on cards older than the RTX 40.
+dlss_model = auto
 ; Detail of the shadows: original, 2x, 3x, 4x, 5x, 6x, 7x or 8x. From 2x on, thin shadows far away flicker less.
 ; 8x takes 512 MB of the memory of the graphics card. If something looks wrong, go back to original.
 shadow_resolution = original

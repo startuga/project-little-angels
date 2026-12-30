@@ -31,6 +31,7 @@ struct NvnBackendConfig {
     u32 anisotropy = 1;         // Anisotropic filtering of the textures of the world, up to 16; 1 keeps the one of the game
     b2::platform::Upscaler upscaler = b2::platform::Upscaler::Off;  // Draws the 3D scene smaller, or as it is, and makes the picture out of the last ones
     b2::platform::UpscalerQuality upscaler_quality = b2::platform::UpscalerQuality::Quality;
+    b2::platform::DlssModel dlss_model = b2::platform::DlssModel::Automatic;
     std::filesystem::path upscaler_folder;  // With the files of its library
     b2::platform::AmbientOcclusion ambient_occlusion = b2::platform::AmbientOcclusion::Off;  // The shade that things make where they are close together
     b2::platform::HudQuality hud_quality = b2::platform::HudQuality::Original;

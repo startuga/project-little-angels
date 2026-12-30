@@ -112,6 +112,11 @@ sempre da mesma versão, para a pasta `upscalers` ao lado do `b2recomp.ini`. Só
 corre como com Off e diz porquê no log. O DLSS só dá em placas RTX; o FSR 4 só em algumas Radeon RX, e nas outras o mesmo ficheiro usa o
 FSR 3.1; o FSR e o XeSS precisam do Microsoft Visual C++ Redistributable.
 
+DLSS Model escolhe com que modelo o DLSS faz a imagem (a NVIDIA chama-lhes "render presets"). Automatic deixa a escolha à NVIDIA: K,
+mas M com Performance e L com Ultra Performance. L e M são mais nítidos com a câmara a andar e demoram mais: numa RTX 4090, com Quality,
+J e K levam 1,0 ms por imagem a 3840x2160 e 3,6 a 7680x4320, M 1,9 e 7,7, e L 2,3 e 9,8. Nas RTX 20 e 30 a diferença é maior, segundo a
+NVIDIA. Os modelos E e F, que ela já não aconselha, não estão na lista.
+
 O jogo não tem nada disto, por isso cada imagem é desenhada com um pequeno deslocamento, e um passo a mais escreve quanto se mexeu cada
 ponto desde a imagem anterior, com os valores que o jogo deu a cada objeto nas duas (`src/gfx/scene_upscaler.cpp`, a parte `motion` de
 `src/gfx/maxwell_shader.cpp` e `src/gfx/picture_motion.cpp`). O fumo, o fogo e as faíscas não têm esse movimento. As três bibliotecas

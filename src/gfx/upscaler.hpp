@@ -32,6 +32,7 @@ public:
     struct Setup {
         VkExtent2D scene{}, result{};
         platform::UpscalerQuality quality = platform::UpscalerQuality::Quality;
+        platform::DlssModel model = platform::DlssModel::Automatic;  // Only for DLSS
         bool more_light = false;  // `color` and `result` can have more than white, and are linear. Otherwise they are as for a screen.
     };
     // One picture. `result` is in VK_IMAGE_LAYOUT_GENERAL and the others in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, and they stay so.

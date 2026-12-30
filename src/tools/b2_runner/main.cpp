@@ -115,6 +115,7 @@ static void apply_settings(const b2::platform::Settings& s) {
     gfx.ambient_occlusion = s.ambient_occlusion;
     gfx.upscaler = s.upscaler;
     gfx.upscaler_quality = s.upscaler_quality;
+    gfx.dlss_model = s.dlss_model;
     gfx.anisotropy = s.anisotropy;
     gfx.sharper_textures = s.sharper_textures;
     gfx.hud_quality = s.hud_quality;
