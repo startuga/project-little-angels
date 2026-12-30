@@ -376,6 +376,7 @@ struct VkImageBacking {
     VkImage image = VK_NULL_HANDLE;
     ImageMemory* pool = nullptr;
     ImageMemory::Allocation memory;
+    VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     PictureScale scale;  // Every size elsewhere is the one of the game
     bool is_gpu_written = false;
@@ -410,7 +411,7 @@ struct BackingKey {
     u64 pool_offset = 0;
     u32 width = 0, height = 0, depth = 0, levels = 0, array_layers = 0, target = 0;
     VkFormat vk_format = VK_FORMAT_UNDEFINED;
-    bool astc = false;  // The images for those are made in another way
+    u32 astc = 0;  // 1 if the CPU decodes it, 2 if the graphics card does. The images for those are made in another way.
     bool operator==(const BackingKey& o) const {
         return pool_va == o.pool_va && pool_offset == o.pool_offset &&
                width == o.width && height == o.height && depth == o.depth &&
@@ -456,6 +457,7 @@ struct NvnTexture {
     u64 storage_size = 0;
 
     VkFormat vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+    VkFormat plain_format = VK_FORMAT_R8G8B8A8_UNORM;  // The one it has without more light
     bool unpack_rgba4 = false;
     bool decode_astc = false;
     bool decode_on_card = false;  // By `texture_decoder`, which then writes to the image
@@ -998,6 +1000,7 @@ struct NvnVulkanEngine {
         if (vkCreateImage(vk.device(), &ici, nullptr, &bk->image) != VK_SUCCESS) return nullptr;
         bk->dev = vk.device();
         bk->pool = &image_memory;
+        bk->format = format;
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(bk->dev, bk->image, &req);
         bk->memory = image_memory.allocate(vk, req, false);
@@ -1192,6 +1195,7 @@ struct NvnVulkanEngine {
         const u32 times = hud_times;
         const char* why = hud_quality != nvn_config().hud_quality ? ", because its pictures already have the size of the internal resolution" : "";
         const ButtonIcons icons = nvn_config().button_icons;
+        rt::g_game_options.other_buttons = false;
         if (times > 0) {
             const VkDeviceSize most = std::clamp<VkDeviceSize>(vk.card_memory() / 16, 256u << 20, 2048u << 20);
             const bool started = start_larger_pictures(times, most);
@@ -1217,6 +1221,13 @@ struct NvnVulkanEngine {
             }
         }
         if (hud_quality != HudQuality::Original) std::fprintf(stderr, "[b2_gfx] HUD quality: %s%s\n", hud_quality == HudQuality::Smooth ? "smooth" : "enhanced", why);
+    }
+
+    // The screens that the game already made get the buttons that the options have now. True if there was something to change.
+    bool change_buttons() {
+        if (!rt::signs_are_old() || button_pictures.has_work()) return false;
+        rt::find_signs_again();
+        return true;
     }
 
     void restart_hud_quality() {
@@ -1369,9 +1380,16 @@ struct NvnVulkanEngine {
         std::fprintf(stderr, "[b2_gfx] Anisotropic filtering: %.0fx%s\n", anisotropy, anisotropy < static_cast<float>(nvn_config().anisotropy) ? ", the most this graphics card can do" : "");
     }
 
+    PictureShape wanted_shape() const {
+        const auto& cfg = nvn_config();
+        if (cfg.shape_width != 0) return {cfg.shape_width, cfg.shape_height};
+        return shape_of_screen(vk.swapchain_extent().width, vk.swapchain_extent().height);
+    }
+
     void ensure_init() {
         if (initialized) return;
         const auto& cfg = nvn_config();
+        const bool has_menu = cfg.settings && !cfg.headless;  // What it can turn on needs its room from the start
         VkContextConfig vcfg{};
         vcfg.window_mode = cfg.window_mode;
         vcfg.width = cfg.width;
@@ -1397,12 +1415,12 @@ struct NvnVulkanEngine {
         if (cfg.upscaler != platform::Upscaler::Off) load_upscaler(cfg.upscaler);
         for (const platform::UpscalerFile& file : platform::kUpscalerFiles) {
             std::error_code ec;
-            if (cfg.settings && !cfg.headless && file.which != cfg.upscaler && std::filesystem::exists(cfg.upscaler_folder / file.name, ec)) load_upscaler(file.which);
+            if (has_menu && file.which != cfg.upscaler && std::filesystem::exists(cfg.upscaler_folder / file.name, ec)) load_upscaler(file.which);
         }
 
         std::string err;
         if (!vk.init(vcfg, err)) start_failed(err);
-        menu::Running running{.hdr = cfg.hdr != platform::Hdr::Off, .upscaler_folder = cfg.upscaler_folder};
+        menu::Running running{.upscaler_folder = cfg.upscaler_folder};
         bool can_upscale = false;
         for (const platform::UpscalerFile& file : platform::kUpscalerFiles) {
             UpscalerLibrary& u = library_of(file.which);
@@ -1419,8 +1437,7 @@ struct NvnVulkanEngine {
             }
         }
         upscaler = library_of(cfg.upscaler).loaded.get();
-        picture_shape = {cfg.shape_width, cfg.shape_height};
-        if (picture_shape.width == 0) picture_shape = shape_of_screen(vk.swapchain_extent().width, vk.swapchain_extent().height);
+        picture_shape = wanted_shape();
         choose_sizes();
         if (screen_scale != PictureScale{}) say_resolution();
         if (cfg.shadow_scale > 1) say_shadow_resolution();
@@ -1515,7 +1532,7 @@ struct NvnVulkanEngine {
         }
 
         // 5. Per-slot UBO DescriptorPools
-        if (cfg.frame_rate != kGameFrameRate || can_upscale) slots_made = kMaxFramesInFlight;
+        if (cfg.frame_rate != kGameFrameRate || can_upscale || has_menu) slots_made = kMaxFramesInFlight;
         {
             VkDescriptorPoolSize sz{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768u * 15u};
             auto dpci = vk_init<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
@@ -1534,7 +1551,7 @@ struct NvnVulkanEngine {
             bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                         VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                         VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-            if (cfg.gpu_texture_decoding) bci.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            if (cfg.gpu_texture_decoding || has_menu) bci.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
             bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
             need(vkCreateBuffer(dev, &bci, nullptr, &ring_buf), "buffer for the drawing data");
 
@@ -1748,23 +1765,18 @@ struct NvnVulkanEngine {
             shader_parts.start(vk.device(), pipeline_layout, std::max(1u, std::thread::hardware_concurrency() / 2));
         }
 
-        hdr = cfg.hdr != platform::Hdr::Off;
-        scene_light = hdr && cfg.hdr_highlights;
+        std::tie(hdr, scene_light) = wanted_light();
         if (hdr && !light_output.start(vk)) start_failed("The graphics card \"" + vk.device_name() + "\" could not start HDR.\n\nTurn it off in the options.");
         start_upscaler(why_not_upscaled[static_cast<usize>(cfg.upscaler)]);
         make_presenter();
-        if (cfg.frame_rate != kGameFrameRate) {
-            std::fprintf(stderr, "[b2_gfx] Frame rate: %s\n", !presenter ? "60, no memory for more" : cfg.frame_rate == 0 ? "no limit" : std::to_string(cfg.frame_rate).c_str());
-        }
+        if (cfg.frame_rate != kGameFrameRate) say_frame_rate();
 
         if (cfg.sharper_textures) std::fprintf(stderr, "[b2_gfx] Texture quality: enhanced\n");
         if (cfg.clean_shadows) std::fprintf(stderr, "[b2_gfx] Shadow patches: fixed\n");
         if (cfg.ambient_occlusion != platform::AmbientOcclusion::Off) start_ambient_occlusion();
+        rt::g_game_options.follow_buttons = has_menu;
         start_hud_quality();
-        if (cfg.gpu_texture_decoding) {
-            const bool started = texture_decoder.start(vk, ring_buf, kRingSliceSize);
-            std::fprintf(stderr, "[b2_gfx] Texture decoding: %s\n", started ? "graphics card" : "CPU, because the graphics card could not");
-        }
+        if (cfg.gpu_texture_decoding) start_texture_decoder();
 
         initialized = true;
         if (cfg.settings && vk.window()) {
@@ -1772,6 +1784,28 @@ struct NvnVulkanEngine {
             followed = cfg.settings->values();
             if (menu_output.start(vk)) vk.set_event_taker([this](const SDL_Event& e) { return menu->take(e, vk.window()); });
         }
+    }
+
+    void say_frame_rate() const {
+        const u32 rate = nvn_config().frame_rate;
+        std::fprintf(stderr, "[b2_gfx] Frame rate: %s\n", rate != kGameFrameRate && !presenter ? "60, no memory for more" : rate == 0 ? "no limit" : std::to_string(rate).c_str());
+    }
+
+    void start_texture_decoder() {
+        const bool ready = texture_decoder.ready() || texture_decoder.start(vk, ring_buf, kRingSliceSize);
+        std::fprintf(stderr, "[b2_gfx] Texture decoding: %s\n", ready ? "graphics card" : "CPU, because the graphics card could not");
+    }
+
+    // What the options have for `hdr` and `scene_light`
+    std::pair<bool, bool> wanted_light() const {
+        const bool on = nvn_config().hdr != platform::Hdr::Off;
+        return {on, on && nvn_config().hdr_highlights};
+    }
+    // The graphics card must be idle. The pictures of the game follow in resize_pictures.
+    void change_light() {
+        std::tie(hdr, scene_light) = wanted_light();
+        if (hdr && !light_output.ready() && !light_output.start(vk)) hdr = scene_light = false;
+        if (!hdr) std::fprintf(stderr, "[b2_gfx] HDR: off%s\n", wanted_light().first ? ", because this graphics card could not start it" : "");
     }
 
     void start_ambient_occlusion() {
@@ -2352,6 +2386,14 @@ struct NvnVulkanEngine {
         return is_shadow_map(t) ? shadow_scale : PictureScale{};
     }
 
+    // What the options give it for `more_light` and `is_scene`
+    std::pair<bool, bool> light_for(const NvnTexture& t) const {
+        // Only the pictures of the window have the second format, and only the 3D scene, its copies and what menus show in 3D the first
+        const bool scene = scene_light && t.plain_format == VK_FORMAT_R8G8B8A8_UNORM && !t.decode_astc;
+        if (!(scene || (hdr && t.plain_format == VK_FORMAT_B8G8R8A8_UNORM)) || !is_screen_picture(t)) return {false, false};
+        return {true, scene};
+    }
+
     static VkRect2D scaled_rect(PictureScale s, i64 x, i64 y, i64 w, i64 h) {
         const i32 left = s.edge_x(x), top = s.edge_y(y);
         return {{left, top}, {static_cast<u32>(s.edge_x(x + w) - left), static_cast<u32>(s.edge_y(y + h) - top)}};
@@ -2379,7 +2421,7 @@ struct NvnVulkanEngine {
         if (t.nvn_format >= 121u && t.nvn_format <= 148u) {  // ASTC. Few PC graphics cards read it, so none is asked to.
             t.vk_format = fi.is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
             t.decode_astc = true;
-            t.decode_on_card = texture_decoder.ready() && t.target != 2 && t.levels <= TextureDecoder::kMostLevels;  // Not the 3D ones
+            t.decode_on_card = nvn_config().gpu_texture_decoding && texture_decoder.ready() && t.target != 2 && t.levels <= TextureDecoder::kMostLevels;  // Not the 3D ones
         }
         if (t.vk_format == VK_FORMAT_UNDEFINED) t.vk_format = VK_FORMAT_R8G8B8A8_UNORM;
         // Safety guard: never pass an unsupported VkFormat to vkCreateImage on desktop GPUs
@@ -2389,9 +2431,8 @@ struct NvnVulkanEngine {
             t.vk_format = fi.is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
         }
 
-        // Only the pictures of the window have the first format, and only the 3D scene, its copies and what menus show in 3D the second
-        t.is_scene = scene_light && t.vk_format == VK_FORMAT_R8G8B8A8_UNORM && !t.decode_astc && is_screen_picture(t);
-        t.more_light = t.is_scene || (hdr && t.vk_format == VK_FORMAT_B8G8R8A8_UNORM && is_screen_picture(t));
+        t.plain_format = t.vk_format;
+        std::tie(t.more_light, t.is_scene) = light_for(t);
         if (t.more_light) t.vk_format = LightOutput::kPicture;
 
         t.array_layers = 1;
@@ -2423,7 +2464,7 @@ struct NvnVulkanEngine {
         }
 
         // Reuse existing VkImageBacking if another live non-packaged NVNtexture aliases this exact VRAM region & format!
-        BackingKey bkey{t.pool_va, t.pool_offset, t.width, t.height, img_depth, t.levels, t.array_layers, t.target, t.vk_format, t.decode_astc};
+        BackingKey bkey{t.pool_va, t.pool_offset, t.width, t.height, img_depth, t.levels, t.array_layers, t.target, t.vk_format, t.decode_on_card ? 2u : t.decode_astc ? 1u : 0u};
         if (t.pool_va != 0 && !t.has_packaged) {
             auto bit = backing_cache.find(bkey);
             if (bit != backing_cache.end()) {
@@ -2481,6 +2522,7 @@ struct NvnVulkanEngine {
             bk->image = img;
             bk->pool = &image_memory;
             bk->memory = mem;
+            bk->format = t.vk_format;
             bk->layout = VK_IMAGE_LAYOUT_UNDEFINED;
             bk->scale = scale;
             t.backing = bk;
@@ -4893,6 +4935,7 @@ struct NvnVulkanEngine {
     platform::Settings followed;    // The options that the game has now
     bool follows_menu = false;      // From when it opens until the game goes on
     u32 steps_left = 0;             // Pictures that the game still makes before it is held
+    u32 redraws_for_hud = 0;        // At most, for the pictures of the HUD that are made a part at a time
     bool hides_steps = false;       // They are not shown, because the menu is there already
     bool notes_uses = false;        // See note_use
     u64 noted_submissions = 1;      // Counts them
@@ -4922,6 +4965,7 @@ struct NvnVulkanEngine {
         kind.array_layers = t.array_layers;
         kind.nvn_format = t.nvn_format;
         kind.vk_format = t.vk_format;
+        kind.plain_format = t.plain_format;
         kind.is_depth = t.is_depth;
         kind.is_stencil = t.is_stencil;
         kind.more_light = t.more_light;
@@ -4931,7 +4975,7 @@ struct NvnVulkanEngine {
         return kind;
     }
 
-    // Outside of a rendering. All of a picture of this kind goes to another image, which can have another size.
+    // Outside of a rendering. All of a picture of this kind goes to another image, which can have another size, and more or less light.
     void copy_whole(VkCommandBuffer cmd, const NvnTexture& kind, VkImageBacking& from, VkImageBacking& to) {
         const VkImageAspectFlags aspect = tex_aspect(kind);
         const auto change = [&](VkImageBacking& b, VkImageLayout before, VkImageLayout now) {
@@ -4941,7 +4985,7 @@ struct NvnVulkanEngine {
         change(from, from.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         change(to, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         const VkExtent2D size = scaled_rect(from.scale, 0, 0, kind.width, kind.height).extent, new_size = scaled_rect(to.scale, 0, 0, kind.width, kind.height).extent;
-        if (from.scale == to.scale) {
+        if (from.scale == to.scale && from.format == to.format) {
             for (u32 level = 0; level < kind.levels; ++level) {
                 VkImageCopy all{};
                 all.srcSubresource = all.dstSubresource = {aspect, level, 0, kind.array_layers};
@@ -4953,7 +4997,7 @@ struct NvnVulkanEngine {
             whole.srcSubresource = whole.dstSubresource = {aspect, 0, 0, kind.array_layers};
             whole.srcOffsets[1] = {static_cast<i32>(size.width), static_cast<i32>(size.height), 1};
             whole.dstOffsets[1] = {static_cast<i32>(new_size.width), static_cast<i32>(new_size.height), 1};
-            const bool smooth = !kind.is_depth && !kind.is_stencil && kind.vk_format != VK_FORMAT_R32_SFLOAT;
+            const bool smooth = from.scale != to.scale && !kind.is_depth && !kind.is_stencil && kind.vk_format != VK_FORMAT_R32_SFLOAT;
             vkCmdBlitImage(cmd, from.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &whole, smooth ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
         } else {  // Only some depths. The game draws them again in every picture.
             constexpr VkClearDepthStencilValue kFar{1, 0};
@@ -5029,7 +5073,7 @@ struct NvnVulkanEngine {
         redraws = false;
     }
 
-    // Gives the pictures of the game the sizes that the options have now, with what was in them. The graphics card must be idle.
+    // Gives the pictures of the game the sizes and the light that the options have now, with what was in them. The graphics card must be idle.
     void resize_pictures() {
         half_pictures.clear();
         for (CutPicture& cut : cut_pictures) {
@@ -5037,14 +5081,15 @@ struct NvnVulkanEngine {
             cut = {};
         }
         most_cut_pictures = kCutPictures;
+        for (LightPlace& place : light_places) {
+            if (place.view != VK_NULL_HANDLE) vkDestroyImageView(vk.device(), place.view, nullptr);
+            place = {};
+        }
 
         // One at a time, so that there is never memory for all of them twice
         const auto replace = [&](const std::shared_ptr<VkImageBacking>& before, const NvnTexture& now) {
             for (KeptPicture& k : kept_pictures) {
-                if (k.of.backing == before) {
-                    k.of.backing = now.backing;
-                    k.of.image = now.image;
-                }
+                if (k.of.backing == before) k.of = kind_of(now);
                 if (is_same(k.light.in, before)) k.light.in = now.backing;
             }
             if (!hdr) return;
@@ -5069,7 +5114,8 @@ struct NvnVulkanEngine {
         for (auto& [_, t] : textures) {
             if (!t.backing || !(is_screen_picture(t) || is_shadow_map(t))) continue;
             const bool other_large = t.backing->large && t.backing->large->backing && t.backing->large->backing->scale != screen_scale;
-            if (t.backing->scale != wanted_scale(t) || other_large) images[t.backing.get()].push_back(&t);
+            const bool other_light = light_for(t) != std::pair{t.more_light, t.is_scene};
+            if (t.backing->scale != wanted_scale(t) || other_large || other_light) images[t.backing.get()].push_back(&t);
         }
         std::unordered_set<const NvnTexture*> made;
         for (const auto& [_, shared] : images) {
@@ -5094,14 +5140,17 @@ struct NvnVulkanEngine {
         }
         for (auto [picture, missing] : {std::pair{&light_picture, &no_light_picture}, std::pair{&held_picture, &no_held_picture}}) {
             *missing = false;
-            if (!picture->backing || picture->backing->scale == screen_scale) continue;
+            const bool used = hdr && !scene_light;
+            if (!picture->backing || (used && picture->backing->scale == screen_scale)) continue;
             const std::shared_ptr<VkImageBacking> before = picture->backing;
             const u32 width = picture->width, height = picture->height;
             vkDestroyImageView(vk.device(), picture->attach_view, nullptr);
             *picture = {};
-            *missing = !make_light_picture(*picture, width, height, screen_scale);
-            if (*missing) *picture = {};
-            else fill(*picture, *before, *picture->backing);
+            if (used) {
+                *missing = !make_light_picture(*picture, width, height, screen_scale);
+                if (*missing) *picture = {};
+                else fill(*picture, *before, *picture->backing);
+            }
             replace(before, *picture);
         }
         std::erase_if(kept_pictures, [](const KeptPicture& k) { return !k.of.backing; });
@@ -5114,26 +5163,26 @@ struct NvnVulkanEngine {
         }
     }
 
-    // The sizes in the configuration changed, or the upscaler, or what takes the memory for them. The graphics card must be idle.
-    void follow_sizes(bool other_upscaler) {
+    // The sizes in the configuration changed, or the upscaler, or `hdr` and `scene_light`, or the frame rate, or what takes the memory
+    // for them. The graphics card must be idle.
+    void follow_sizes(bool other_upscaler, bool other_light, bool other_rate) {
         const PictureScale screen = screen_scale, scene = scene_scale, shadows = shadow_scale;
         if (other_upscaler) change_upscaler();
+        const bool had_upscaler = upscaler != nullptr;
         choose_sizes();
         if (screen_scale != screen) say_resolution();
         if (shadow_scale != shadows) say_shadow_resolution();
         const bool other_scene = screen_scale != screen || scene_scale != scene;
-        if (!other_scene && !other_upscaler && shadow_scale == shadows) return;
-        const bool upscales = upscaler && (other_scene || other_upscaler);
+        const bool upscales = upscaler && (other_scene || other_upscaler || other_light);
         if (upscales) scene_upscaler.stop();
         if (other_scene) ambient_occlusion.stop();
-        resize_pictures();
+        if (other_scene || other_upscaler || other_light || shadow_scale != shadows) resize_pictures();
         if (upscales) start_upscaler("");
-        if (other_upscaler || (upscales && !upscaler)) {
-            make_presenter();
-            forget_shaders();
-        }
-        if (upscales && !upscaler) resize_pictures();  // It did not start
-        if (const platform::Upscaler which = nvn_config().upscaler; (upscales || other_upscaler) && which != platform::Upscaler::Off) {
+        if (other_upscaler || other_light || other_rate || (upscales && !upscaler)) make_presenter();
+        const bool lost_upscaler = had_upscaler && !upscaler;  // It did not start, or its presenter did not
+        if (other_upscaler || other_light || lost_upscaler) forget_shaders();
+        if (lost_upscaler) resize_pictures();
+        if (const platform::Upscaler which = nvn_config().upscaler; (upscales || other_upscaler || lost_upscaler) && which != platform::Upscaler::Off) {
             menu->set_upscaler(which, upscaler ? menu::UpscalerState::Ready : menu::UpscalerState::CannotRun);
         }
         if (!other_scene) return;
@@ -5164,7 +5213,9 @@ struct NvnVulkanEngine {
         }
     }
 
-    enum class Change { None, Redraw, Step };  // How to see it: the same picture drawn again, or the next ones of the game
+    // How to see it: the same picture drawn again, or the next ones of the game. For another View it takes one more of them, because some
+    // effects of the game, like what is out of focus, read the picture before.
+    enum class Change { None, Redraw, Step, View };
 
     // Only the options that the menu changed. The command line may have other values than the settings file.
     Change follow_options(const platform::Settings& now) {
@@ -5188,21 +5239,44 @@ struct NvnVulkanEngine {
         bool window = take(&Options::window_mode, cfg.window_mode);
         window |= take(&Options::resolution_width, cfg.width);
         window |= take(&Options::resolution_height, cfg.height);
-        if (window) vk.change_window(cfg.window_mode, cfg.width, cfg.height);
+        window |= take(&Options::monitor, cfg.monitor);
+        if (window) vk.change_window(cfg.window_mode, cfg.width, cfg.height, cfg.monitor);
+        bool sizes = false;
+        if (now.aspect_ratio != before.aspect_ratio) {
+            cfg.shape_width = platform::kAspectRatios[now.aspect_ratio].width;
+            cfg.shape_height = platform::kAspectRatios[now.aspect_ratio].height;
+            sizes = true;
+        }
+        if (window || sizes) {
+            vk.ensure_swapchain();
+            sizes |= wanted_shape() != picture_shape;
+            picture_shape = wanted_shape();
+        }
 
         // The code of the game reads these, some of them for the picture after the next one
-        bool step = take(&Options::field_of_view, game.field_of_view);
-        step |= take(&Options::object_distance, game.object_distance);
+        bool view = take(&Options::field_of_view, game.field_of_view);
+        bool step = take(&Options::object_distance, game.object_distance);
         step |= take(&Options::shadow_distance, game.shadow_distance);
         step |= take(&Options::steady_shadows, game.steady_shadows);
 
-        bool light = take(&Options::hdr_peak, cfg.hdr_peak);
+        bool light = take(&Options::hdr, cfg.hdr);
+        light |= take(&Options::hdr_peak, cfg.hdr_peak);
         light |= take(&Options::hdr_picture, cfg.hdr_picture);
         light |= take(&Options::hdr_hud, cfg.hdr_hud);
         light |= take(&Options::hdr_srgb_gamma, cfg.hdr_srgb_gamma);
+        take(&Options::hdr_highlights, cfg.hdr_highlights);
+        const bool other_light = wanted_light() != std::pair{hdr, scene_light};
+        if (other_light) {
+            wait_idle();
+            change_light();
+        }
         if (light) {
-            vk.set_light(cfg.hdr_peak, cfg.hdr_picture, cfg.hdr_hud, cfg.hdr_srgb_gamma);
+            vk.set_light(hdr ? cfg.hdr : platform::Hdr::Off, cfg.hdr_peak, cfg.hdr_picture, cfg.hdr_hud, cfg.hdr_srgb_gamma);
             vk.ensure_swapchain();
+        }
+        if (take(&Options::gpu_texture_decoding, cfg.gpu_texture_decoding)) {  // For the textures that are still to come
+            if (cfg.gpu_texture_decoding) start_texture_decoder();
+            else std::fprintf(stderr, "[b2_gfx] Texture decoding: CPU\n");
         }
 
         bool other_upscaler = false;
@@ -5210,7 +5284,7 @@ struct NvnVulkanEngine {
             other_upscaler = now.upscaler != cfg.upscaler;
             cfg.upscaler = now.upscaler;
         }
-        bool sizes = take(&Options::internal_height, cfg.internal_height);
+        sizes |= take(&Options::internal_height, cfg.internal_height);
         sizes |= take(&Options::upscaler_quality, cfg.upscaler_quality);
         other_upscaler |= sizes && !upscaler && library_of(cfg.upscaler).can_start;  // It may start with these
         const bool shadows = take(&Options::shadow_scale, cfg.shadow_scale);
@@ -5218,17 +5292,23 @@ struct NvnVulkanEngine {
         bool shaders = take(&Options::sharper_textures, cfg.sharper_textures);
         shaders |= take(&Options::clean_shadows, cfg.clean_shadows);
         const bool filter = take(&Options::anisotropy, cfg.anisotropy);
-        const bool hud = take(&Options::hud_quality, cfg.hud_quality);
-        const bool draws = other_upscaler || sizes || shadows || shade || shaders || filter || hud;
-        if (draws) wait_idle();
+        bool hud = take(&Options::hud_quality, cfg.hud_quality);
+        hud |= take(&Options::button_icons, cfg.button_icons);
+        const bool rate = take(&Options::frame_rate, cfg.frame_rate);
+        const bool draws = other_upscaler || sizes || shadows || shade || shaders || filter || hud || other_light;
+        if (draws || rate) wait_idle();
         const bool had_shade = ambient_occlusion.ready();
-        if (other_upscaler || sizes || shadows || shade) follow_sizes(other_upscaler);
+        const float wider = game.wider;
+        if (other_upscaler || sizes || shadows || shade || other_light || rate) follow_sizes(other_upscaler, other_light, rate);
+        view |= game.wider != wider;
+        if (rate) say_frame_rate();
         if (shade) ambient_occlusion.stop();
         if (cfg.ambient_occlusion != platform::AmbientOcclusion::Off && !ambient_occlusion.ready()) start_ambient_occlusion();
         if (ambient_occlusion.ready() != had_shade || shaders) forget_shaders();
         if (hud) restart_hud_quality();
         if (filter) choose_anisotropy();
         if (filter || hud) make_samplers_again();
+        if (view) return Change::View;
         return step || shadows ? Change::Step : draws || (light && hdr) ? Change::Redraw : Change::None;
     }
 
@@ -5276,7 +5356,7 @@ struct NvnVulkanEngine {
         notes_uses = hides_steps = false;
         wait_idle();
         const bool can_redraw = submissions == 1;
-        u32 redraws_left = upscaler && can_redraw ? kSettle : 0, for_hud = 0;
+        u32 redraws_left = upscaler && can_redraw ? kSettle : 0;
         for (;;) {
             const auto start = SteadyClock::now();
             if (!vk.poll_events()) leave_program(frame);
@@ -5292,15 +5372,15 @@ struct NvnVulkanEngine {
                 const Change change = follow_options(menu->wanted());
                 if (waits) menu->set_waits(false);
                 if (!open) break;
-                if (change == Change::Step || (change == Change::Redraw && !can_redraw)) return let_game_step();
-                if (change == Change::Redraw) {
-                    redraws_left = upscaler ? kSettle : 1;
-                    for_hud = 600;
-                }
+                if (change != Change::None) redraws_for_hud = 600;
+                if (change == Change::View) return let_game_step(3);
+                if (change == Change::Step || (change == Change::Redraw && !can_redraw)) return let_game_step(2);
+                if (change == Change::Redraw) redraws_left = upscaler ? kSettle : 1;
             }
-            if (redraws_left == 0 && for_hud > 0 && larger_pictures.has_work()) {  // It makes a part with each one
+            if (redraws_left == 0 && change_buttons()) return let_game_step(2);
+            if (redraws_left == 0 && redraws_for_hud > 0 && can_redraw && (larger_pictures.has_work() || button_pictures.has_work())) {
                 redraws_left = 1;
-                --for_hud;
+                --redraws_for_hud;
             }
             if (redraws_left > 0) {
                 redraw();
@@ -5318,9 +5398,9 @@ struct NvnVulkanEngine {
         let_game_go();
     }
 
-    void let_game_step() {
+    void let_game_step(u32 pictures) {
         menu_output.finish();
-        steps_left = 2;
+        steps_left = pictures;
         notes_uses = hides_steps = true;
         platform::audio_config().quiet = true;
         has_present_deadline = false;
@@ -5332,7 +5412,7 @@ struct NvnVulkanEngine {
         wait_idle();
         kept_pictures.clear();
         follows_menu = notes_uses = hides_steps = false;
-        steps_left = 0;
+        steps_left = redraws_for_hud = 0;
         vk.show_cursor(false);
         platform::audio_config().quiet = false;
         platform::input_hold(false, vk.window());
@@ -5387,7 +5467,10 @@ struct NvnVulkanEngine {
         if (initialized && !vk.is_headless()) {
             if (src_tex && !presenter && !hides_steps) present_to_window(*src_tex);
             if (!vk.poll_events()) leave_program(f);
-            if (menu) follow_menu(src_tex, f);
+            if (menu) {
+                change_buttons();
+                follow_menu(src_tex, f);
+            }
             submissions = 0;
             compile_some_ahead(1.0);
 

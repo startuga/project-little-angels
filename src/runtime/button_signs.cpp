@@ -1,5 +1,6 @@
 #include "runtime/button_signs.hpp"
 
+#include "runtime/dispatch.hpp"
 #include "runtime/game_options.hpp"
 #include "runtime/memory.hpp"
 
@@ -7,6 +8,7 @@
 #include <atomic>
 #include <mutex>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -65,15 +67,40 @@ constexpr u64 kHolder = 0x18, kNumber = 0x64;
 constexpr u64 kTexture = 0x8;  // In what holds it, a pointer to the NVNtexture
 // In a character: its place in the picture, from 0 to 1, and the picture
 constexpr u64 kFrom = 0xc, kTo = 0x14, kCharacterPicture = 0x28;
-// In a piece of a screen: its cut, the list where that is, its picture, its place there in pixels, and its size on the screen,
-// which is only used when it does not have that of the cut
+// In a piece of a screen: the numbers of its picture and its cut, the list where that is, its picture, its place there in pixels, and
+// its size on the screen, which is only used when it does not have that of the cut
 constexpr u64 kPieceSize = 0x8, kPieceLikeCut = 0x2c;
-constexpr u64 kPieceCut = 0x4c, kPieceCuts = 0x58, kPiecePicture = 0x70, kPiecePlace = 0x78;
+constexpr u64 kPieceNumbers = 0x48, kPieceCuts = 0x58, kPiecePicture = 0x70, kPiecePlace = 0x78;
+constexpr u64 kPieceFound = 0x54, kPieceEnd = 0x90;  // What the game writes when it finds the cut
+constexpr u64 kFindCut = 0xbd1e88;  // The function of the game that does it, for a piece
 
 std::mutex g_mutex;
 ButtonPicture g_picture;
 u64 g_cuts = 0;  // The list that g_picture is from
 std::atomic<bool> g_new_signs_drawn = false;
+
+// A piece that shows a button, to find its cut again
+struct Piece {
+    std::array<u32, 2> wanted{};  // The numbers of its picture and its cut
+    std::array<u32, (kPieceEnd - kPieceFound) / 4> found{};
+    std::array<u32, 2> size{};  // That the game gave it, like the next one
+    u8 like_cut = 0;
+    bool resized = false;  // It has another one now
+    bool of_controls = false;  // See t_controls_screen
+};
+std::unordered_map<u64, Piece> g_pieces;  // By their place in memory. Some are already gone.
+std::atomic<bool> g_pieces_have_new = false;
+
+template <usize N>
+std::array<u32, N> words_at(u64 place) {
+    std::array<u32, N> words{};
+    for (usize i = 0; i < N; ++i) words[i] = mem_read<u32>(place + 4 * i);
+    return words;
+}
+bool is_there(u64 place, const Piece& piece) {
+    return words_at<2>(place + kPieceNumbers) == piece.wanted && words_at<std::tuple_size_v<decltype(piece.found)>>(place + kPieceFound) == piece.found;
+}
+bool shows_new_signs() { return g_game_options.other_buttons && g_new_signs_drawn; }
 
 // The place of the text that the game is about to draw
 struct Next {
@@ -111,7 +138,7 @@ std::optional<ButtonSign> fight_sign(ButtonSign s) {
 
 // `picture` is one of the game, with a list of its cuts
 bool is_button_picture(u64 picture, u64 cuts) {
-    if (!g_game_options.other_buttons || picture == 0 || cuts == 0 || mem_read<u32>(picture + kNumber) != kPicture) return false;
+    if (!(g_game_options.other_buttons || g_game_options.follow_buttons) || picture == 0 || cuts == 0 || mem_read<u32>(picture + kNumber) != kPicture) return false;
     const u64 holder = mem_read<u64>(picture + kHolder), texture = holder != 0 ? mem_read<u64>(holder + kTexture) : 0;
     if (texture == 0) return false;
     std::lock_guard<std::mutex> lk(g_mutex);
@@ -175,6 +202,30 @@ void forget_button_picture(u64 texture) {
 
 void set_new_signs_drawn(bool drawn) { g_new_signs_drawn = drawn; }
 
+bool signs_are_old() { return g_game_options.follow_buttons && g_pieces_have_new != shows_new_signs(); }
+
+void find_signs_again() {
+    std::unordered_map<u64, Piece> pieces;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        pieces.swap(g_pieces);  // The ones that are still there come back
+    }
+    g_pieces_have_new = shows_new_signs();
+    const bool of_controls = t_controls_screen;
+    for (const auto& [place, piece] : pieces) {
+        if (!is_there(place, piece)) continue;
+        if (piece.resized) {
+            for (u64 i = 0; i < 2; ++i) mem_write<u32>(place + kPieceSize + 4 * i, piece.size[i]);
+            mem_write<u8>(place + kPieceLikeCut, piece.like_cut);
+        }
+        t_controls_screen = piece.of_controls;
+        CpuContext ctx{};
+        ctx.x[0] = place;
+        dispatch_indirect(ctx, g_image_base + kFindCut);
+    }
+    t_controls_screen = of_controls;
+}
+
 void place_of_character(u64 character, u64 text, u64 line, u64 letter) {
     if (!g_game_options.other_buttons) return;
     constexpr u64 kWords = 0x8, kFirstWord = 0x14;  // The second one is before the end of `line`
@@ -182,7 +233,7 @@ void place_of_character(u64 character, u64 text, u64 line, u64 letter) {
 }
 
 void sign_of_text(u64 character, u64 cuts, u32 code) {
-    if (!is_button_picture(mem_read<u64>(character + kCharacterPicture), cuts) || !g_new_signs_drawn) return;
+    if (!is_button_picture(mem_read<u64>(character + kCharacterPicture), cuts) || !shows_new_signs()) return;
     if (t_next.character != character || is_guide(t_next.line, t_next.letter)) return;
     constexpr ButtonSign kCodes[] = {ButtonSign::A, ButtonSign::B, ButtonSign::B, ButtonSign::A, ButtonSign::Y, ButtonSign::X};
     if ((code & 0xffff) >= std::size(kCodes)) return;
@@ -204,7 +255,7 @@ void layout_ends() { --t_layouts; }
 
 void cut_of_piece(u64& picture, u64& cut) {
     t_other.reset();
-    if (!g_game_options.other_buttons || !g_new_signs_drawn) return;
+    if (!shows_new_signs()) return;
     const auto other = std::ranges::find(kOtherNumbers, std::pair(static_cast<u32>(picture), static_cast<u32>(cut)));
     if (other == kOtherNumbers.end()) return;
     t_other = static_cast<usize>(other - kOtherNumbers.begin());
@@ -212,11 +263,10 @@ void cut_of_piece(u64& picture, u64& cut) {
     cut = kCuts[number(ButtonSign::LeftStick)];  // Any of that picture: piece_has_cut puts the right place
 }
 
-void piece_has_cut(u64 piece) {
-    if (!g_game_options.other_buttons) return;
-    const u32 cut = mem_read<u32>(piece + kPieceCut);
-    if (cut == kDrawingOfController) t_controls_screen = true;
-    if (!is_button_picture(mem_read<u64>(piece + kPiecePicture), mem_read<u64>(piece + kPieceCuts))) return;
+namespace {
+
+// The new sign for a piece that has just got its cut
+void show_new_sign(u64 piece, u32 cut) {
     const auto show = [&](ButtonSign s) {
         const SignPlace p = button_picture().places[number(s)];
         const u32 values[] = {p.x, p.y, p.w, p.h};
@@ -231,10 +281,33 @@ void piece_has_cut(u64 piece) {
         mem_write<u8>(piece + kPieceLikeCut, 0);
         return;
     }
-    if (!t_controls_screen || !g_new_signs_drawn) return;
+    if (!t_controls_screen) return;
     const auto known = std::ranges::find(kCuts, cut);
     if (known == kCuts.end()) return;
     if (const auto sign = fight_sign(static_cast<ButtonSign>(known - kCuts.begin()))) show(*sign);
+}
+
+}  // namespace
+
+void piece_has_cut(u64 piece) {
+    if (!g_game_options.other_buttons && !g_game_options.follow_buttons) return;
+    Piece now{.wanted = words_at<2>(piece + kPieceNumbers), .size = words_at<2>(piece + kPieceSize), .like_cut = mem_read<u8>(piece + kPieceLikeCut), .of_controls = t_controls_screen};
+    const auto [picture, cut] = now.wanted;
+    if (cut == kDrawingOfController) t_controls_screen = true;
+    const bool has_button = is_button_picture(mem_read<u64>(piece + kPiecePicture), mem_read<u64>(piece + kPieceCuts));
+    if (has_button && shows_new_signs()) show_new_sign(piece, cut);
+    if (!g_game_options.follow_buttons || !(has_button || std::ranges::find(kOtherNumbers, std::pair(picture, cut)) != kOtherNumbers.end())) return;
+
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (const auto before = g_pieces.find(piece); before != g_pieces.end() && before->second.resized && before->second.wanted == now.wanted && now.like_cut == 0) {
+        now.size = before->second.size;  // The game looks again, for the same one
+        now.like_cut = before->second.like_cut;
+    }
+    now.resized = t_other.has_value();
+    now.found = words_at<std::tuple_size_v<decltype(now.found)>>(piece + kPieceFound);
+    constexpr usize kMany = 1024;  // Far more than all the screens have
+    if (g_pieces.size() >= kMany) std::erase_if(g_pieces, [](const auto& p) { return !is_there(p.first, p.second); });
+    g_pieces.insert_or_assign(piece, now);
 }
 
 }  // namespace b2::rt

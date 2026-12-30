@@ -42,7 +42,7 @@ void ButtonPictures::drop_drawings() {
     vkFreeMemory(vk_->device(), memory_, nullptr);
     buffer_ = VK_NULL_HANDLE;
     memory_ = VK_NULL_HANDLE;
-    drawn_ = false;
+    drawn_ = ready_ = false;
     rt::set_new_signs_drawn(false);
     places_.fill(LargerPictures::kNone);
 }
@@ -96,7 +96,7 @@ void ButtonPictures::forget(u64 texture) {
     if (!vk_ || texture != picture_.texture) return;
     rt::set_new_signs_drawn(false);
     places_.fill(LargerPictures::kNone);
-    drawn_ = false;
+    drawn_ = ready_ = false;
     picture_ = {};
 }
 
@@ -113,13 +113,13 @@ void ButtonPictures::prepare(const rt::ButtonPicture& picture, const LargerPictu
         if (!drawn_) std::fprintf(stderr, "[b2_gfx] ERROR: no memory for the pictures of the buttons\n");
     }
     if (!drawn_) return;
-    bool all = true;
+    ready_ = true;
     for (const ButtonSet set : sets_) {
         const u32 number = static_cast<u32>(set);
         places_[number] = larger_->find(picture.texture, number + 1, source, overlays_[number], submission);
-        all = all && places_[number] != LargerPictures::kNone;
+        ready_ = ready_ && places_[number] != LargerPictures::kNone;
     }
-    if (all) rt::set_new_signs_drawn(true);
+    if (ready_) rt::set_new_signs_drawn(true);
 }
 
 }  // namespace b2::gfx

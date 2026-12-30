@@ -42,6 +42,8 @@ private:
 
 struct PictureShape {
     u32 width = 16, height = 9;
+
+    bool operator==(const PictureShape&) const = default;
 };
 
 // That of a screen, but never narrower than the one of the game, nor more than twice as wide. 1366x768 counts as 16:9.

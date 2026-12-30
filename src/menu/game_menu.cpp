@@ -24,11 +24,8 @@ bool opens(const SDL_GamepadButtonEvent& e) {
     return e.button == SDL_GAMEPAD_BUTTON_TOUCHPAD;
 }
 
-bool only_at_start(std::string_view key) {
-    static constexpr std::string_view kKeys[] = {"frame_rate", "hdr", "hdr_highlights", "aspect_ratio", "monitor",
-                                                 "button_icons", "texture_decoding", "language", "output"};
-    return std::ranges::find(kKeys, key) != std::end(kKeys);
-}
+// The game only asks for these when it starts
+bool only_at_start(std::string_view key) { return key == "language" || key == "output"; }
 
 }  // namespace
 
@@ -166,8 +163,7 @@ std::string_view GameMenu::notice() const {
         if (state == UpscalerState::CannotRun) return "It does not work on this PC. The log says why.";
         other_upscaler = state == UpscalerState::NextStart;
     }
-    const bool other_hdr = key.starts_with("hdr_") && !running_.hdr;
-    return only_at_start(key) || other_upscaler || other_hdr ? "Changes the next time the game starts." : "";
+    return only_at_start(key) || other_upscaler ? "Changes the next time the game starts." : "";
 }
 
 const GameMenu::Picture& GameMenu::picture(u32 window_width, u32 window_height) {

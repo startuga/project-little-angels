@@ -65,6 +65,23 @@ void test_keys(const std::filesystem::path& folder) {
     CHECK(menu.save() && platform::SettingsFile(file.path()).values() == menu.wanted());  // The game can close with it open
 }
 
+// Only the language and the sound output wait for the next start
+void test_notice(const std::filesystem::path& folder) {
+    platform::SettingsFile file(folder / "notice.ini");
+    GameMenu menu(file, {});
+    press(menu, SDL_SCANCODE_F5);  // At Graphics
+    for (int tab = 0; tab < kTabs; ++tab) {
+        int later = 0;
+        for (int row = 0; row < 20; ++row) {  // More than any of them has
+            later += !menu.notice().empty();
+            press(menu, SDL_SCANCODE_DOWN);
+        }
+        const bool has_one = tab == 3 || tab == 4;  // Interface and Sound
+        CHECK((later > 0) == has_one);
+        press(menu, SDL_SCANCODE_E);
+    }
+}
+
 void test_not_saved(const std::filesystem::path& folder) {
     platform::SettingsFile file(folder / "no folder" / "x.ini");
     GameMenu menu(file, {});
@@ -104,6 +121,7 @@ int main() {
     const std::filesystem::path folder = std::filesystem::temp_directory_path() / ("b2_menu_tests_" + std::to_string(_getpid()));
     std::filesystem::create_directories(folder);
     test_keys(folder);
+    test_notice(folder);
     test_not_saved(folder);
     test_picture(folder);
     std::filesystem::remove_all(folder);

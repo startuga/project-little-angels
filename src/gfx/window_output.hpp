@@ -38,6 +38,7 @@ public:
     static constexpr u32 kSlots = 3;  // Pictures that the graphics card can be working on at the same time
 
     bool start(VkContext& vk);
+    bool ready() const { return vk_ != nullptr; }
     void stop();  // The graphics card must be idle
 
     // `slot` is one that the graphics card is done with. Leaves the image of the window ready to be presented.

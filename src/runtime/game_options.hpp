@@ -6,7 +6,7 @@ namespace b2::rt {
 
 inline constexpr float kGameFieldOfView = 50.0f;  // Degrees from top to bottom, of most cameras while playing
 
-// What the user can choose that changes the code of the game. Set before the game starts.
+// What the user can choose that changes the code of the game. After the start only the menu over the game changes it, while the game waits.
 struct GameOptions {
     bool scenes_60fps = false;
     float field_of_view = kGameFieldOfView;  // Only while playing
@@ -15,6 +15,7 @@ struct GameOptions {
     float shadow_resolution = 1.0f;  // Times the original. The graphics set it too.
     bool steady_shadows = false;  // They do not depend on the area where the camera is
     bool other_buttons = false;  // Than those of the Switch, in the texts and the menus. The graphics set it when they can draw them.
+    bool follow_buttons = false;  // They can change while the game runs, so it matters where they are
 };
 extern GameOptions g_game_options;
 

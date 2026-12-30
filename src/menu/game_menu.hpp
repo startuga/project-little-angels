@@ -19,7 +19,6 @@ enum class UpscalerState { NextStart, Ready, CannotRun };
 // What the game started with, because it decides which options can change while it runs
 struct Running {
     std::array<UpscalerState, std::size(platform::kUpscalers)> upscalers{};  // The ones whose file was there are ready, if they can run
-    bool hdr = false;
     std::filesystem::path upscaler_folder;
 };
 
@@ -41,6 +40,7 @@ public:
     bool uses_mouse() const { return mouse_; }  // It was the last one touched
     const platform::Settings& wanted() const { return file_.values(); }
     double changed_at() const { return changed_at_; }  // Seconds of SDL, of the last change
+    std::string_view notice() const;                   // What it says about the selected option apart from its help, while it is open
 
     // It covers a part of the window. The pixels are those of Canvas::end, and `serial` is another number when they change.
     struct Picture {
@@ -59,7 +59,6 @@ private:
     void list();
     void draw();
     float draw_hint(float right, std::string_view text, std::string_view button, std::optional<Action> action);
-    std::string_view notice() const;
 
     platform::SettingsFile& file_;
     Running running_;

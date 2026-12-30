@@ -606,6 +606,70 @@ void test_button_signs() {
     layout_starts();
     expect(piece("core_sys_btn", "btn_002") == kSamePiece, "The next screen does not");
     layout_ends();
+    // The option changes while the screen is there. The game looks for the cut again, here with a function that does what it does.
+    static constexpr u64 kFindCut = 0xbd1e88, kOtherList = 0x1005000, kOtherPicture = 0x1005100;
+    static u32 looks = 0;
+    static const u32 kButtons = number("core_sys_btn");
+    const auto find_cut = [](CpuContext& ctx) {
+        const u64 at = ctx.x[0];
+        u64 its_picture = mem_read<u32>(at + 0x48), cut = mem_read<u32>(at + 0x4c);
+        ++looks;
+        cut_of_piece(its_picture, cut);
+        const bool buttons = its_picture == kButtons;
+        mem_write<u64>(at + 0x58, buttons ? kList : kOtherList);
+        mem_write<u64>(at + 0x70, buttons ? kPicture : kOtherPicture);
+        for (int i = 0; i < 4; ++i) mem_write<float>(at + 0x78 + 4 * i, -1);
+        piece_has_cut(at);
+    };
+    dispatch_register_dynamic(g_image_base + kFindCut, find_cut);
+    g_game_options.other_buttons = false;
+    g_game_options.follow_buttons = true;
+    expect(!signs_are_old(), "Nothing to look for before the option changes");
+    const auto new_piece = [&](u64 at, const char* picture, const char* name) {
+        mem_write<u32>(at + 0x48, number(picture));
+        mem_write<u32>(at + 0x4c, number(name));
+        mem_write<u8>(at + 0x2c, 1);
+        mem_write<float>(at + 8, 12);
+        mem_write<float>(at + 0xc, 34);
+        CpuContext ctx{};
+        ctx.x[0] = at;
+        find_cut(ctx);
+    };
+    const auto place_of = [](u64 at) { return std::pair(mem_read<float>(at + 0x78) / 256, mem_read<float>(at + 0x7c) / 256); };
+    const auto is_as_made = [&](u64 at) {
+        return place_of(at) == kSamePiece && mem_read<u8>(at + 0x2c) == 1 && mem_read<float>(at + 8) == 12 && mem_read<float>(at + 0xc) == 34;
+    };
+    constexpr u64 kLarge = 0x1006000, kPad = 0x1006100, kInPad = 0x1006200, kInMenu = 0x1006300, kGone = 0x1006400, kLife = 0x1006500;
+    layout_starts();
+    new_piece(kInMenu, "core_sys_btn", "btn_002");
+    new_piece(kLarge, "hud1_main", "hud1_actbutton_zr");
+    new_piece(kGone, "hud1_main", "hud1_actbutton_l");
+    new_piece(kLife, "hud1_main", "hud1_life");
+    layout_ends();
+    layout_starts();
+    new_piece(kPad, "option_main", "pad_01");
+    new_piece(kInPad, "core_sys_btn", "btn_002");
+    layout_ends();
+    expect(is_as_made(kLarge) && is_as_made(kInPad) && mem_read<u64>(kLarge + 0x70) == kOtherPicture && button_picture().texture == kTexture,
+           "With the buttons of the Switch nothing changes, but it is known where they are");
+    mem_write<u64>(kGone + 0x58, 0x1234);  // The game has something else there now
+    for (int round = 0; round < 2; ++round) {
+        g_game_options.other_buttons = true;
+        expect(signs_are_old(), "The screens still have the old buttons");
+        looks = 0;
+        find_signs_again();
+        expect(!signs_are_old() && looks == 3, "Only those with a button look again");
+        expect(place_of(kLarge) == in_picture(ButtonSign::ZR) && mem_read<u8>(kLarge + 0x2c) == 0 && mem_read<float>(kLarge + 8) == 50, "The large one gets the new button");
+        expect(place_of(kInPad) == in_picture(ButtonSign::FightA) && place_of(kInMenu) == kSamePiece, "And the one of the controls, but not that of a menu");
+        expect(mem_read<u64>(kGone + 0x58) == 0x1234 && place_of(kLife) == kSamePiece, "What is gone stays as it is");
+        CpuContext again{};
+        again.x[0] = kLarge;
+        find_cut(again);  // The game does it once more by itself
+        g_game_options.other_buttons = false;
+        expect(signs_are_old(), "Back to those of the Switch");
+        find_signs_again();
+        expect(is_as_made(kLarge) && is_as_made(kInPad) && is_as_made(kInMenu) && mem_read<u64>(kLarge + 0x70) == kOtherPicture, "All is as the game made it");
+    }
     forget_button_picture(kTexture);
     expect(button_picture().texture == 0, "The game gave up the picture");
     set_new_signs_drawn(false);

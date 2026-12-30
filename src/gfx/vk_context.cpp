@@ -79,8 +79,7 @@ void paint_black(SDL_Window* window) {
 
 VkContext::~VkContext() { shutdown(); }
 
-bool VkContext::create_window(std::string& err) {
-    using namespace b2::platform;
+u32 VkContext::wanted_display() const {
     SDL_DisplayID display = SDL_GetPrimaryDisplay();
     int num_displays = 0;
     if (SDL_DisplayID* displays = SDL_GetDisplays(&num_displays)) {
@@ -88,6 +87,17 @@ bool VkContext::create_window(std::string& err) {
         else std::fprintf(stderr, "[b2_gfx] WARNING: there is no monitor %u, using the main one.\n", cfg_.monitor);
         SDL_free(displays);
     }
+    return display;
+}
+
+void VkContext::place_window(u32 display, int w, int h) {
+    const int centered = static_cast<int>(SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+    SDL_SetWindowSize(window_, w, h);
+    SDL_SetWindowPosition(window_, centered, centered);
+}
+
+bool VkContext::create_window(std::string& err) {
+    const u32 display = wanted_display();
     int w = 0, h = 0;
     window_size(display, w, h);
     // Hidden until it is in place, in the right mode and with a graphics card that can draw in it
@@ -96,8 +106,7 @@ bool VkContext::create_window(std::string& err) {
         err = std::string("SDL_CreateWindow failed: ") + SDL_GetError();
         return false;
     }
-    const int centered = static_cast<int>(SDL_WINDOWPOS_CENTERED_DISPLAY(display));
-    SDL_SetWindowPosition(window_, centered, centered);
+    place_window(display, w, h);
     set_window_mode(cfg_.window_mode);
     return true;
 }
@@ -137,7 +146,9 @@ void VkContext::set_every_picture(bool on) {
     swapchain_stale_ = true;
 }
 
-void VkContext::set_light(u32 peak, u32 picture, u32 hud, bool srgb_gamma) {
+void VkContext::set_light(b2::platform::Hdr hdr, u32 peak, u32 picture, u32 hud, bool srgb_gamma) {
+    if (cfg_.hdr != hdr) told_light_.reset();
+    cfg_.hdr = hdr;
     cfg_.hdr_peak = peak;
     cfg_.hdr_picture = picture;
     cfg_.hdr_hud = hud;
@@ -145,22 +156,26 @@ void VkContext::set_light(u32 peak, u32 picture, u32 hud, bool srgb_gamma) {
     swapchain_stale_ = true;  // The next one reads them
 }
 
-void VkContext::change_window(b2::platform::WindowMode mode, u32 width, u32 height) {
+void VkContext::change_window(b2::platform::WindowMode mode, u32 width, u32 height, u32 monitor) {
     using b2::platform::WindowMode;
     if (!window_) return;
+    const bool moved = monitor != cfg_.monitor;
     const bool resized = width != cfg_.width || height != cfg_.height || cfg_.window_mode == WindowMode::Fullscreen;
     cfg_.window_mode = mode;
     cfg_.width = width;
     cfg_.height = height;
-    set_window_mode(mode);
-    if (mode == WindowMode::Window && resized) {
-        const SDL_DisplayID display = SDL_GetDisplayForWindow(window_);
-        const int centered = static_cast<int>(SDL_WINDOWPOS_CENTERED_DISPLAY(display));
-        int w = 0, h = 0;
-        window_size(display, w, h);
-        SDL_SetWindowSize(window_, w, h);
-        SDL_SetWindowPosition(window_, centered, centered);
+    cfg_.monitor = monitor;
+    const SDL_DisplayID display = moved ? wanted_display() : SDL_GetDisplayForWindow(window_);
+    int w = 0, h = 0;
+    window_size(display, w, h);
+    if (moved) {  // The ones over a whole monitor belong to it
+        if (window_mode_ != WindowMode::Window) set_window_mode(WindowMode::Window);
+        if (SDL_GetWindowFlags(window_) & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(window_);
+        place_window(display, w, h);
+        SDL_SyncWindow(window_);
     }
+    set_window_mode(mode);
+    if (mode == WindowMode::Window && (resized || moved)) place_window(display, w, h);
     swapchain_stale_ = true;
 }
 
@@ -246,7 +261,7 @@ bool VkContext::init(const VkContextConfig& cfg, std::string& err) {
     const bool has_surface_caps2 = !headless_ && has_extension(avail_exts, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
     if (has_surface_caps2) inst_exts.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
 
-    has_hdr_formats_ = !headless_ && cfg_.hdr != b2::platform::Hdr::Off && has_extension(avail_exts, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+    has_hdr_formats_ = !headless_ && has_extension(avail_exts, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     if (has_hdr_formats_) inst_exts.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
 
     usable_upscalers_ = cfg_.upscalers;
@@ -739,7 +754,7 @@ bool VkContext::poll_events() {
         }
         if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && confirm_close()) return false;
         if (ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) swapchain_stale_ = true;
-        if (ev.type == SDL_EVENT_WINDOW_HDR_STATE_CHANGED && has_hdr_formats_) swapchain_stale_ = true;  // Also for a window that goes to another screen
+        if (ev.type == SDL_EVENT_WINDOW_HDR_STATE_CHANGED && has_hdr_formats_ && cfg_.hdr != b2::platform::Hdr::Off) swapchain_stale_ = true;  // Also for a window that goes to another screen
         if (ev.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) read_refresh_rate();
         if (ev.type == SDL_EVENT_WINDOW_RESIZED && window_mode_ == b2::platform::WindowMode::Fullscreen) {
             // Coming back to another resolution can change the display scale, and Windows then resizes the window as well

@@ -50,11 +50,13 @@ F5 abre por cima do jogo as mesmas opções do launcher (`src/menu`), com o jogo
 no mesmo instante, porque a última imagem é desenhada outra vez a partir das ordens que o jogo já tinha dado (`redraw` em
 `src/gfx/nvn_vulkan.cpp`). As imagens que ela lê e que já vinham de trás são guardadas quando o menu abre e repostas antes de cada
 vez; assim, voltar à opção anterior devolve a mesma imagem. As opções que o código do jogo lê (Field of View, Object Distance,
-Shadow Distance e Shadow Culling) precisam de duas imagens novas, e o jogo anda esses dois passos sem som.
+Shadow Distance, Shadow Culling, Aspect Ratio e Button Icons) precisam de duas ou três imagens novas, e o jogo anda esses passos sem som.
+Os ícones que já estavam no ecrã são procurados outra vez pela função do próprio jogo (`find_signs_again` em
+`src/runtime/button_signs.cpp`). Texture Decoding vale para as texturas que o jogo ainda vai carregar.
 
 O que se escolhe fica no `b2recomp.ini` ao fechar o menu. Os upscalers cujo ficheiro já estava na pasta quando o jogo abriu ligam-se,
-trocam-se e desligam-se logo; o da NVIDIA demora cerca de três segundos na primeira vez. Só mudam da próxima vez que o jogo abre, e o
-menu diz quais são: Frame Rate, Aspect Ratio, Monitor, HDR, HDR Highlights, Button Icons, Texture Decoding, Language e Sound Output.
+trocam-se e desligam-se logo; o da NVIDIA demora cerca de três segundos na primeira vez. Só Language e Sound Output mudam da próxima vez
+que o jogo abre, porque ele só pergunta por elas ao arrancar, e o menu di-lo.
 
 ## Instalador e launcher
 ```powershell

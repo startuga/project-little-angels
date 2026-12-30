@@ -19,6 +19,7 @@ public:
     void start(VkContext& vk, LargerPictures& larger, u32 times, std::vector<platform::ButtonSet> sets);
     void stop();  // The graphics card must be idle
     bool started() const { return vk_ != nullptr; }
+    bool has_work() const { return drawing_.valid() || (drawn_ && !ready_); }  // It needs more submissions
 
     // The graphics card must be idle for the next `prepare`
     bool is_new(const rt::ButtonPicture& picture) const { return picture.texture != picture_.texture || picture.places != picture_.places; }
@@ -43,7 +44,7 @@ private:
     std::vector<platform::ButtonSet> sets_;
     rt::ButtonPicture picture_;
     std::future<Drawings> drawing_;  // It takes longer than a picture of the game lasts
-    bool drawn_ = false;
+    bool drawn_ = false, ready_ = false;  // The icons, and all the pictures with them
     VkBuffer buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory memory_ = VK_NULL_HANDLE;
     std::array<LargerPictures::Overlay, platform::kButtonSets> overlays_;

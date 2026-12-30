@@ -87,8 +87,8 @@ public:
     // What the user can change while playing. No other thread can be using the swapchain.
     void set_vsync(bool on);
     void set_every_picture(bool on);
-    void set_light(u32 peak, u32 picture, u32 hud, bool srgb_gamma);  // As in the configuration
-    void change_window(b2::platform::WindowMode mode, u32 width, u32 height);
+    void set_light(b2::platform::Hdr hdr, u32 peak, u32 picture, u32 hud, bool srgb_gamma);  // As in the configuration
+    void change_window(b2::platform::WindowMode mode, u32 width, u32 height, u32 monitor);
     void show_cursor(bool always);  // Also over the whole monitor
 
     SDL_Window* window() const { return window_; }
@@ -147,7 +147,9 @@ public:
 
 private:
     bool create_window(std::string& err);
+    u32 wanted_display() const;  // That of the monitor in the configuration
     void window_size(u32 display, int& w, int& h) const;  // In the window mode, without the borders
+    void place_window(u32 display, int w, int h);  // In the middle of it
     bool pick_gpu(std::string& err);
     void set_window_mode(b2::platform::WindowMode mode);
     void update_cursor();

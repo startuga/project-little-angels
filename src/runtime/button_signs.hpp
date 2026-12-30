@@ -38,6 +38,10 @@ ButtonPicture button_picture();
 void forget_button_picture(u64 texture);  // The game has no longer that texture
 // The graphics say when the picture has the new signs. The game keeps its own until then.
 void set_new_signs_drawn(bool drawn);
+// The game looks for the buttons of a screen once, when it makes it, and for those of a text each time that it draws it. So when the new
+// signs come or go, the screens that are already there have to look again, in the thread of the game.
+bool signs_are_old();
+void find_signs_again();
 
 // For the changes in recomp/game_patches.cpp. All of them do nothing unless the user chose other pictures for the buttons.
 void place_of_character(u64 character, u64 text, u64 line, u64 letter);  // The next one of a text. `letter` is where the text has it.
