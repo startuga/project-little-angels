@@ -61,7 +61,9 @@ if(NOT EXISTS "${OUT}/licenses/mingw-w64/COPYING.MinGW-w64-runtime.txt")
     message(FATAL_ERROR "The licence of mingw-w64 is missing.")
 endif()
 
+include("${CMAKE_CURRENT_LIST_DIR}/version.cmake")
 file(WRITE "${OUT}/README.txt" "Project Little Angels
+Version ${version}
 
 Open ${launcher_name} and choose INSTALL. You need your own copy of
 the game, Bayonetta 2 for the Switch: the dump of your cartridge (.xci), the dump

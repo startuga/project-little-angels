@@ -78,15 +78,22 @@ controllers and Windows 10 are not tested yet**, and reports about them are the 
 
 ## Installing
 
-There is no download yet: [build the package](#building) first. Then:
+**[Download the latest build](https://github.com/startuga/project-little-angels/releases/download/latest-build/Project-Little-Angels.zip)**,
+which GitHub makes from each new commit. The automatic tests passed, but nobody has played it yet, so something may be broken. Or
+[build the package](#building) yourself. Then:
 
-1. Open `Project Little Angels.exe` and choose **INSTALL**.
+1. Unpack it, open `Project Little Angels.exe` and choose **INSTALL**. The program is not signed, so Windows may say that it does not know
+   who made it.
 2. Choose your three files and a folder. They can also be dragged onto the window.
 3. Wait while the game is extracted, translated and compiled. All of it happens on your PC.
 4. Choose **PLAY**. The launcher in the folder of the game does the same from then on.
 
 With a newer version of the package, **REBUILD** brings the installed game up to date without asking for the files again. Saves and
 options stay.
+
+The packages of earlier commits are kept for 90 days in
+[Actions](https://github.com/startuga/project-little-angels/actions/workflows/build.yml): open a run and look for Artifacts (you need a
+GitHub account). When you report something, say the version. It is at the bottom of the launcher and at the top of `b2recomp.log`.
 
 ## Building
 

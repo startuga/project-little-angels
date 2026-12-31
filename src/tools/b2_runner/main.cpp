@@ -1,5 +1,6 @@
 #include "common/cpu.hpp"
 #include "common/product.hpp"
+#include "common/version.hpp"
 #include "gfx/nvn_vulkan.hpp"
 #include "hle/hle_fs.hpp"
 #include "hle/hle_registry.hpp"
@@ -175,6 +176,7 @@ int main(int argc, char** argv) {
     if (settings_path.empty() && !gfx_cfg.headless) {
         if (const char* program_dir = SDL_GetBasePath()) settings_path = std::filesystem::path(program_dir) / "b2recomp.ini";
     }
+    std::printf("[b2_runner] %s, version %s\n", b2::kProductName, b2::version_text());
     std::filesystem::path main_nso, romfs_dir, save_dir;
     std::optional<b2::platform::SettingsFile> settings;
     if (!settings_path.empty()) {

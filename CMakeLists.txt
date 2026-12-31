@@ -55,9 +55,16 @@ if(WIN32)
 endif()
 
 # Core clean-room libraries
+add_custom_target(b2_version
+    COMMAND ${CMAKE_COMMAND} "-DSOURCE=${CMAKE_SOURCE_DIR}" "-DVERSION_CODE=${CMAKE_BINARY_DIR}/version.cpp" -P "${CMAKE_SOURCE_DIR}/cmake/version.cmake"
+    BYPRODUCTS "${CMAKE_BINARY_DIR}/version.cpp"
+    VERBATIM
+)
 add_library(b2_common STATIC
     src/common/lz4.cpp
+    "${CMAKE_BINARY_DIR}/version.cpp"
 )
+add_dependencies(b2_common b2_version)
 target_include_directories(b2_common PUBLIC src)
 target_link_libraries(b2_common PUBLIC b2_warnings)
 # Every program takes and passes paths as UTF-8, so that any folder name works

@@ -78,14 +78,21 @@ comandos e o Windows 10 ainda não foram testados**, e são essas as informaçõ
 
 ## Instalar
 
-Ainda não há nada para descarregar: primeiro [compila o pacote](#compilar). Depois:
+**[Descarrega a versão mais recente](https://github.com/startuga/project-little-angels/releases/download/latest-build/Project-Little-Angels.zip)**,
+que o GitHub cria a partir de cada commit novo. Passou nos testes automáticos, mas ainda ninguém a jogou, por isso pode ter defeitos. Ou
+[compila tu o pacote](#compilar). Depois:
 
-1. Abre o `Project Little Angels.exe` e escolhe **INSTALL**.
+1. Descompacta-o, abre o `Project Little Angels.exe` e escolhe **INSTALL**. O programa não está assinado, por isso o Windows pode dizer que
+   não sabe quem o fez.
 2. Escolhe os teus três ficheiros e uma pasta. Também se podem arrastar para a janela.
 3. Espera enquanto o jogo é extraído, traduzido e compilado. É tudo feito no teu PC.
 4. Escolhe **PLAY**. A partir daí, o launcher que fica na pasta do jogo faz o mesmo.
 
 Com uma versão nova do pacote, **REBUILD** atualiza o jogo instalado sem pedir os ficheiros outra vez. Os saves e as opções ficam.
+
+Os pacotes dos commits anteriores ficam 90 dias no
+[Actions](https://github.com/startuga/project-little-angels/actions/workflows/build.yml): abre uma execução e procura Artifacts (é preciso
+uma conta do GitHub). Quando contares um defeito, diz a versão. Está em baixo no launcher e no princípio do `b2recomp.log`.
 
 ## Compilar
 

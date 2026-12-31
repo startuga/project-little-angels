@@ -1,6 +1,7 @@
 #include "launcher.hpp"
 
 #include "common/product.hpp"
+#include "common/version.hpp"
 #include "gfx/gpu_caps.hpp"
 #include "install/download.hpp"
 #include "platform/upscaler_files.hpp"
@@ -731,6 +732,7 @@ void Launcher::draw_menu(Canvas& canvas) {
     }();
     canvas.text(help, {140, 552, 1000, 44}, {.size = 25, .color = {0.90f, 0.90f, 1, 1}, .align = Align::Center, .spacing = 1.6f, .shorten = true});
     if (!game_.empty()) canvas.text(game_.string(), {40, 640, 760, 30}, {.size = 15, .color = {0.36f, 0.50f, 0.68f, 1}, .shorten = true});
+    canvas.text(std::string("Version ") + version_text(), {40, 664, 760, 24}, {.size = 13, .color = {0.36f, 0.50f, 0.68f, 1}});
 }
 
 void Launcher::draw_install(Canvas& canvas) {
