@@ -47,6 +47,11 @@ De origem, o jogo vê-se e joga-se como na consola. **Cada melhoria é uma opç�
 
 As mesmas opções estão no launcher e num menu por cima do jogo (**F5**), onde cada mudança se vê logo.
 
+**F6** abre um segundo menu, com cheats (Invincible, Infinite Health, Infinite Magic, Infinite Jumps e halos a valer até 4 vezes mais) e com
+todos os capítulos, para ir a qualquer um dos seus 240 pontos de partida enquanto jogas. Os cheats estão sempre desligados quando o jogo
+abre. Antes do primeiro, ou antes de ires para outro sítio, o save é copiado para `savedata before cheats`, ao lado de `savedata` na pasta
+do jogo: para voltar atrás, fecha o jogo e põe os ficheiros dessa cópia outra vez em `savedata`.
+
 <div align="center">
 <table>
 <tr>
@@ -57,6 +62,10 @@ As mesmas opções estão no launcher e num menu por cima do jogo (**F5**), onde
 <td align="center">Opções no launcher</td>
 <td align="center">Menu dentro do jogo (F5)</td>
 </tr>
+</table>
+<table>
+<tr><td><img src="docs/images/cheat-menu.png" width="580" alt="As duas páginas do segundo menu: os cheats, e os pontos de um capítulo"></td></tr>
+<tr><td align="center">Cheats e capítulos (F6)</td></tr>
 </table>
 </div>
 

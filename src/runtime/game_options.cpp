@@ -123,6 +123,8 @@ bool menu_waiting() {
     return (mem_read<u64>(flags) & kMenu) != 0 && ((mem_read<u64>(flags + 8) >> 29) & 1) != 0;
 }
 
+bool playing_now() { return (mem_read<u64>(variable(kFlags)) & kNotPlaying) == 0; }
+
 void turn_with_mouse(u64 camera, bool up_and_down, bool sideways) {
     const MouseTurn moved = g_mouse_turn;
     if ((moved.yaw == 0 && moved.pitch == 0) || mem_read<u32>(camera + kStickOff) != 0) return;
@@ -184,7 +186,7 @@ float camera_angle(u64 camera, float original) {
     if (camera == variable(kCamera)) {
         const auto half_height = [](float degrees) { return std::tan(degrees * std::numbers::pi_v<float> / 360.0f); };
         const float chosen = half_height(view) / half_height(kGameFieldOfView);
-        const float wanted = (mem_read<u64>(variable(kFlags)) & kNotPlaying) != 0 ? 1.0f : chosen;
+        const float wanted = playing_now() ? chosen : 1.0f;
         const Shot shot = shot_of(camera, original);
         // Without a cut the change takes half a second, so that the picture does not jump. Another choice of the player shows at once.
         const float step = same_shot(shot, g_shot) && view == g_view ? (chosen - 1.0f) / 30.0f : chosen;

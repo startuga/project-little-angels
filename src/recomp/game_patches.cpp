@@ -22,7 +22,16 @@ namespace {
 // Mouse. A stick has a speed and a mouse has a movement, which is lost when it goes through a stick.
 //
 // Buttons. The graphics draw other ones in the picture that has all of them. Some have to change their place there.
+//
+// Cheats. What the game does for a moment after the character is hit, when other attacks go through her, some of them make last.
 constexpr GamePatch kPatches[] = {
+    // An attack that reaches a character goes through her. This is after what she can do against it, so that Witch Time still starts.
+    {0x1cd20, 0x34000500, true, "if (u32(ctx.x[0]) == 0) { if (!is_invincible(ctx.x[19])) goto L_1cdc0; ctx.x[21] = 0; goto L_1cd70; }"},
+    // How long nothing takes health away: for what hurts little by little, and for all the rest
+    {0x1f5c4, 0xbc6b6a60, false, "ctx.v[0].set_scalar_zero<float>(unhurt_time(ctx.x[19], ctx.v[0].f32_at(0)));"},
+    {0x21548, 0xbc696a60, false, "ctx.v[0].set_scalar_zero<float>(unhurt_time(ctx.x[19], ctx.v[0].f32_at(0)));"},
+    // How many halos there are in one that is picked up, and in all those of a moment of a fight
+    {0x2a3830, 0xb94b7662, false, "ctx.x[2] = halos_found(u32(ctx.x[2]));"},
     // How many sixtieths a picture lasts. A shot ends that long before its length is over.
     {0x7b47d0, 0x11000500, false, "ctx.x[0] = scene_base_step(u32(ctx.x[0]));"},
     // A mark of the interface that follows something of the world, after asking where it is on the screen
@@ -60,6 +69,12 @@ constexpr GamePatch kPatches[] = {
     {0x99146c, 0xb7280168, true, "if (((ctx.x[8] >> 37) & 1ULL) != 0 && !scenes_at_60()) goto L_991498;"},
     // After it measures how long the last step took, unless it wants a fixed one
     {0x9914c0, 0xaa1403e0, false, "if (u32(ctx.x[28]) != 0) keep_scene_time();"},
+    // Each step of the game: it goes to another place in the same way as its own menus, and fills the magic with its own function
+    {0x9923b4, 0xa9be4ff4, false,
+     "if (const auto place = place_to_go()) { const CpuContext before = ctx; ctx.x[0] = mem_read<u64>(g_image_base + 0x18668f8ULL); "
+     "ctx.x[1] = place->phase; ctx.x[2] = place->name; sub_9935a8(ctx); ctx = before; } "
+     "if (cheat_in_step()) { const CpuContext before = ctx; ctx.x[0] = mem_read<u64>(g_image_base + 0x18668d0ULL); ctx.x[1] = 0; "
+     "sub_d912c4(ctx); ctx = before; }"},
     // Whether an object has a shadow: it shares an area of the place with the camera, or neither is in one
     {0xb51474, 0x1a9f17e0, false, "ctx.x[0] = shadow_from_outside(u32(ctx.x[0]));"},
     // What is done only in the first picture of a shot
@@ -73,6 +88,7 @@ constexpr GamePatch kPatches[] = {
     // The pieces of a screen, which come one after another
     {0xb9f828, 0xaa0003f3, false, "layout_starts();"},
     {0xba046c, 0x9104c3ff, false, "layout_ends();"},
+    {0xbb846c, 0xb9400102, false, "ctx.x[2] = halos_found(u32(ctx.x[2]));"},
     // A sign in a text, when its place in the picture is known
     {0xbd151c, 0xf9001660, false, "sign_of_text(ctx.x[19], ctx.x[24], u32(ctx.x[20]));"},
     // A piece of a screen: before looking for its picture, and after

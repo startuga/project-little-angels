@@ -9,11 +9,12 @@
 // What the keyboard and the controllers do in the menus
 namespace b2::menu {
 
-enum class Action { Up, Down, Left, Right, Ok, Back, PreviousTab, NextTab };
+enum class Action { Up, Down, Left, Right, Ok, Back, PreviousTab, NextTab, OtherMenu };
 
 // What the last used device calls the buttons
 struct Buttons {
     std::string ok = "Enter", back = "Esc", previous_tab = "Q", next_tab = "E";
+    std::string other_menu;  // Only of a controller. On the keyboard each menu over the game has its own key.
     bool gamepad = false;
     bool operator==(const Buttons&) const = default;
 };

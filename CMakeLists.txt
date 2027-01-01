@@ -98,6 +98,7 @@ target_link_libraries(b2_analysis PUBLIC b2_loader b2_aarch64 b2_common b2_warni
 
 add_library(b2_runtime STATIC
     src/runtime/button_signs.cpp
+    src/runtime/cheats.cpp
     src/runtime/memory.cpp
     src/runtime/dispatch.cpp
     src/runtime/game_clock.cpp
@@ -122,6 +123,7 @@ target_link_libraries(b2_platform PUBLIC b2_common SDL3::SDL3-static b2_warnings
 # The options as a menu, for the launcher and over the game
 add_library(b2_menu STATIC
     src/menu/canvas.cpp
+    src/menu/chapters.cpp
     src/menu/controls.cpp
     src/menu/game_menu.cpp
     src/menu/option_list.cpp

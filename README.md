@@ -47,6 +47,11 @@ By default the game looks and plays as on the console. **Every improvement is an
 
 The same options are in the launcher and in a menu over the game (**F5**), where you see each change at once.
 
+**F6** opens a second menu, with cheats (Invincible, Infinite Health, Infinite Magic, Infinite Jumps, and halos worth up to 4 times more)
+and with all the chapters, to go to any of their 240 starting points while you play. Cheats are always off when the game starts. Before the
+first one, or before you go to another place, the save is copied to `savedata before cheats`, next to `savedata` in the folder of the game:
+to go back, close the game and put the files of that copy in `savedata` again.
+
 <div align="center">
 <table>
 <tr>
@@ -57,6 +62,10 @@ The same options are in the launcher and in a menu over the game (**F5**), where
 <td align="center">Options in the launcher</td>
 <td align="center">Menu inside the game (F5)</td>
 </tr>
+</table>
+<table>
+<tr><td><img src="docs/images/cheat-menu.png" width="580" alt="The two pages of the second menu: the cheats, and the points of a chapter"></td></tr>
+<tr><td align="center">Cheats and chapters (F6)</td></tr>
 </table>
 </div>
 

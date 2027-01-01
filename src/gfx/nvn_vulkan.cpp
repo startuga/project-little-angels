@@ -21,6 +21,7 @@
 #include "platform/host_audio.hpp"
 #include "platform/host_input.hpp"
 #include "platform/upscaler_files.hpp"
+#include "runtime/cheats.hpp"
 #include "runtime/game_clock.hpp"
 #include "runtime/game_options.hpp"
 #include "runtime/memory.hpp"
@@ -1780,7 +1781,7 @@ struct NvnVulkanEngine {
 
         initialized = true;
         if (cfg.settings && vk.window()) {
-            menu = std::make_unique<menu::GameMenu>(*cfg.settings, std::move(running));
+            menu = std::make_unique<menu::GameMenu>(*cfg.settings, std::move(running), menu::Story{rt::story_places, rt::current_place, cfg.copy_save});
             followed = cfg.settings->values();
             if (menu_output.start(vk)) vk.set_event_taker([this](const SDL_Event& e) { return menu->take(e, vk.window()); });
         }
@@ -5416,6 +5417,10 @@ struct NvnVulkanEngine {
     }
 
     void let_game_go() {
+        if (menu) {
+            rt::g_cheats = menu->cheats();
+            if (const auto place = menu->take_place()) rt::go_to(*place);
+        }
         menu_output.finish();
         wait_idle();
         kept_pictures.clear();

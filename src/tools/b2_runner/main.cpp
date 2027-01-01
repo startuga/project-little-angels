@@ -185,6 +185,7 @@ int main(int argc, char** argv) {
         apply_settings(settings->values());
         gfx_cfg.upscaler_folder = settings->path().parent_path() / b2::platform::kUpscalerFolder;
         gfx_cfg.settings = &*settings;
+        gfx_cfg.copy_save = b2::hle::fs_copy_savedata;
         main_nso = settings->resolve(settings->values().main_file);
         romfs_dir = settings->resolve(settings->values().romfs_dir);
         save_dir = settings->resolve(settings->values().save_dir);

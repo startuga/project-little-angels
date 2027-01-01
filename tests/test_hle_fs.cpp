@@ -4,6 +4,7 @@
 
 #include <process.h>
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -212,6 +213,39 @@ void test_subfolders_and_listing(const fs::path& dir) {
 }
 
 // "saves" in Japanese: not representable in the usual Windows code pages
+void test_copy_of_the_save(const fs::path& dir) {
+    const fs::path saves = dir / "savedata", copies = dir / "savedata before cheats";
+    fs::create_directories(saves / "sub");
+    b2::hle::fs_set_savedata_root(saves);
+    mount();
+    expect(create("SAVE:/a.sav", 1) == 0 && create("SAVE:/sub/b.sav", 1) == 0, "Two saves");
+    u64 h = 0;
+    open("SAVE:/a.sav", 6, h);
+    write(h, 0, "first");
+    close(h);
+    commit();
+    open("SAVE:/a.sav", 6, h);
+    write(h, 0, "later");  // It is not committed, so it may be half of something
+    close(h);
+
+    // Eleven older ones, and a folder of the player that is not one of these
+    for (int day = 10; day <= 20; ++day) fs::create_directories(copies / ("2026-01-" + std::to_string(day) + " 10.00.00"));
+    fs::create_directories(copies / "2026 my old save 00");  // As long as their names
+    expect(b2::hle::fs_copy_savedata(), "Copy the save");
+    expect(!fs::exists(copies / "2026-01-11 10.00.00") && fs::exists(copies / "2026-01-12 10.00.00"), "Only the last copies stay");
+    expect(fs::exists(copies / "2026 my old save 00") && files_in(copies) == 11, "What else is there stays");
+    fs::path last;
+    for (const auto& e : fs::directory_iterator(copies)) {
+        if (e.path().filename() != "2026 my old save 00") last = std::max(last, e.path());
+    }
+    expect(disk_read(last / "a.sav") == "first" && fs::exists(last / "sub" / "b.sav") && files_in(last) == 2, "The copy has what was committed");
+    expect(commit() == 0 && disk_read(saves / "a.sav") == "later", "The save goes on after the copy");
+
+    b2::hle::fs_set_savedata_root(dir / "none");
+    expect(b2::hle::fs_copy_savedata() && !fs::exists(dir / "none before cheats"), "There is nothing to copy before the first save");
+    b2::hle::fs_set_savedata_root(dir);
+}
+
 void test_folder_outside_the_code_page(const fs::path& dir) {
     const fs::path japanese = dir / L"\u30bb\u30fc\u30d6";
     fs::create_directories(japanese);
@@ -244,6 +278,7 @@ int main() {
     test_rename_is_journaled(dir);
     test_renamed_file_is_open_elsewhere(dir);
     test_subfolders_and_listing(dir);
+    test_copy_of_the_save(dir);
     test_folder_outside_the_code_page(dir);
 
     fs::remove_all(dir);

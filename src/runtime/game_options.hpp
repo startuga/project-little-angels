@@ -27,6 +27,7 @@ float scene_step(float original);  // Sixtieths the game moves in this picture. 
 void keep_scene_time();  // Changes the step the game has just measured, so that all of them together last what the sound does
 
 bool menu_waiting();  // A menu is open, over the game or not, and can be used
+bool playing_now();   // The player has the character, or would without a menu
 
 // What the mouse moved since the game last read its controller, in degrees. To the right and up are more than 0.
 struct MouseTurn {

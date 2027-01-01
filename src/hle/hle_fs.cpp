@@ -517,6 +517,44 @@ void fs_set_savedata_root(const fs::path& path) {
     g_savedata_root = path;
 }
 
+bool fs_copy_savedata() {
+    constexpr std::size_t kCopiesKept = 10;
+    SYSTEMTIME t{};
+    GetLocalTime(&t);
+    char name[32];
+    std::snprintf(name, sizeof(name), "%04u-%02u-%02u %02u.%02u.%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+
+    std::lock_guard<std::mutex> lk(g_fs_mtx);  // Never half of what the game commits
+    fs::path copies = (g_savedata_root / "").parent_path();
+    copies += " before cheats";
+    std::error_code ec;
+    if (fs::is_empty(g_savedata_root, ec) || ec) return true;  // Nothing was saved yet
+    for (fs::recursive_directory_iterator it(g_savedata_root, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file() || it->path().extension() == kStagedSuffix) continue;
+        const fs::path to = copies / name / it->path().lexically_relative(g_savedata_root);
+        fs::create_directories(to.parent_path(), ec);
+        if (!ec) fs::copy_file(it->path(), to, fs::copy_options::overwrite_existing, ec);
+        if (ec) break;
+    }
+    if (ec) {
+        hle_error("nn::fs", "Could not copy the save to \"%s\": %s", (copies / name).string().c_str(), ec.message().c_str());
+        return false;
+    }
+
+    // What else the player may have there is not for this to remove
+    const auto shape = [](std::string text) {
+        for (char& c : text) c = c >= '0' && c <= '9' ? '0' : c;
+        return text;
+    };
+    std::vector<fs::path> all;
+    for (fs::directory_iterator it(copies, ec), end; !ec && it != end; it.increment(ec)) {
+        if (shape(it->path().filename().string()) == shape(name)) all.push_back(it->path());
+    }
+    std::sort(all.begin(), all.end());
+    for (std::size_t i = 0; i + kCopiesKept < all.size(); ++i) fs::remove_all(all[i], ec);
+    return true;
+}
+
 void register_all_fs() {
     register_import("_ZN2nn2fs22QueryMountRomCacheSizeEPm", &hle_fs_query_rom_cache_size);
     register_import("_ZN2nn2fs8MountRomEPKcPvm", &hle_fs_mount_rom);

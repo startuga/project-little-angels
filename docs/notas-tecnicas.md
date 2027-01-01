@@ -41,13 +41,14 @@ build/mingw-release/b2_recomp.exe <main da v1.2.0> generated --shards 96
 | Objetos | 1 2 3 4 ou setas | cruz |
 | Livro, pausa | Tab, Esc | −, + |
 | Menu das opções | F5 | os dois manípulos carregados ao mesmo tempo, ou o painel tátil de um comando de PlayStation |
+| Menu dos cheats | F6 | △, Y ou X (o botão de cima) no menu das opções |
 
 Nos menus o botão esquerdo é OK, o direito volta atrás e R é só X. O rato fica preso ao jogo (F1 solta-o): logo ao abrir se ocupa o
 monitor todo, com o primeiro clique se é uma janela. A câmara roda exatamente o que o rato anda, sem passar pelo manípulo, que tem
 velocidade máxima, zona morta e suavização (`turn_with_mouse` e `follow_mouse` em `src/runtime/game_options.cpp`); por isso
 o "Camera Speed" do jogo só serve para o comando, e o rato tem o seu Mouse Speed. Com vários comandos ligados joga o último em que se mexeu.
 
-## Menu dentro do jogo
+## Menus dentro do jogo
 F5 abre por cima do jogo as mesmas opções do launcher (`src/menu`), com o jogo, o relógio e o som parados. O que se muda vê-se logo
 no mesmo instante, porque a última imagem é desenhada outra vez a partir das ordens que o jogo já tinha dado (`redraw` em
 `src/gfx/nvn_vulkan.cpp`). As imagens que ela lê e que já vinham de trás são guardadas quando o menu abre e repostas antes de cada
@@ -59,6 +60,19 @@ Os ícones que já estavam no ecrã são procurados outra vez pela função do p
 O que se escolhe fica no `b2recomp.ini` ao fechar o menu. Os upscalers cujo ficheiro já estava na pasta quando o jogo abriu ligam-se,
 trocam-se e desligam-se logo; o da NVIDIA demora cerca de três segundos na primeira vez. Só Language e Sound Output mudam da próxima vez
 que o jogo abre, porque ele só pergunta por elas ao arrancar, e o menu di-lo.
+
+F6 abre o dos cheats, da mesma classe (`GameMenu`). Não se guardam nas opções e estão desligados sempre que o jogo abre. O jogo pergunta por
+eles em `src/runtime/cheats.cpp`, chamado de `src/recomp/game_patches.cpp`:
+- Invincible: um ataque que chega à personagem é ignorado só depois do que ela pode fazer contra ele, para o Witch Time continuar a disparar;
+- Infinite Health: o jogo julga que ela acabou de ser atingida, e por isso nada lhe tira vida, mas continua a reagir;
+- Infinite Magic: enche com a função do próprio jogo, menos durante o Umbran Climax, que acaba quando a magia acaba;
+- Infinite Jumps: a conta dos saltos no ar nunca passa de um, e por isso o seguinte é sempre o que tem as asas;
+- Halos: só os que se apanham, não os prémios.
+
+O separador Chapters lê a lista dos pontos da memória do jogo: aqueles de onde ele sabe continuar, e o primeiro de cada capítulo. Os nomes que
+lá estão são os de quem fez o jogo (`P216_BTL01_END`), e `src/menu/chapters.cpp` torna-os legíveis. Ir para um deles usa a mesma função que os
+menus do jogo, que grava ao chegar. Antes do primeiro cheat ou do primeiro salto de cada vez que o jogo abre, o save é copiado
+(`fs_copy_savedata`); ficam as últimas dez cópias.
 
 ## Instalador e launcher
 ```powershell

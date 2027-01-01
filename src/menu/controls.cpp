@@ -14,9 +14,10 @@ std::string button_name(SDL_Gamepad* gamepad, SDL_GamepadButton button) {
         case SDL_GAMEPAD_BUTTON_LABEL_B: return "B";
         case SDL_GAMEPAD_BUTTON_LABEL_X: return "X";
         case SDL_GAMEPAD_BUTTON_LABEL_Y: return "Y";
+        case SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE: return "△";
         case SDL_GAMEPAD_BUTTON_LABEL_CROSS: return "✕";
         case SDL_GAMEPAD_BUTTON_LABEL_CIRCLE: return "○";
-        default: return button == SDL_GAMEPAD_BUTTON_EAST ? "A" : "B";  // As on the console
+        default: return button == SDL_GAMEPAD_BUTTON_EAST ? "A" : button == SDL_GAMEPAD_BUTTON_NORTH ? "X" : "B";  // As on the console
     }
 }
 
@@ -24,7 +25,7 @@ std::string button_name(SDL_Gamepad* gamepad, SDL_GamepadButton button) {
 
 Buttons buttons_of(SDL_Gamepad* gamepad) {
     Buttons out{.ok = button_name(gamepad, SDL_GAMEPAD_BUTTON_EAST), .back = button_name(gamepad, SDL_GAMEPAD_BUTTON_SOUTH),
-                .previous_tab = "LB", .next_tab = "RB", .gamepad = true};
+                .previous_tab = "LB", .next_tab = "RB", .other_menu = button_name(gamepad, SDL_GAMEPAD_BUTTON_NORTH), .gamepad = true};
     switch (SDL_GetGamepadType(gamepad)) {
         case SDL_GAMEPAD_TYPE_PS3: case SDL_GAMEPAD_TYPE_PS4: case SDL_GAMEPAD_TYPE_PS5:
             out.previous_tab = "L1";

@@ -21,7 +21,7 @@ foreach(file IN LISTS compiled)
 endforeach()
 
 # The headers that the translated game includes
-foreach(header common/types.hpp runtime/recomp_helpers.hpp runtime/button_signs.hpp runtime/cpu_context.hpp runtime/dispatch.hpp runtime/game_options.hpp
+foreach(header common/types.hpp runtime/recomp_helpers.hpp runtime/button_signs.hpp runtime/cheats.hpp runtime/cpu_context.hpp runtime/dispatch.hpp runtime/game_options.hpp
                runtime/memory.hpp hle/hle_registry.hpp)
     get_filename_component(folder "${header}" DIRECTORY)
     file(COPY "${SOURCE}/src/${header}" DESTINATION "${engine}/include/${folder}")
@@ -72,6 +72,9 @@ comes with the installer.
 
 Afterwards the same program starts the game and changes its options. There is a
 copy of it in the folder of the game.
+
+While you play, F5 opens the same options over the game, and F6 cheats and all the
+chapters. Before the first cheat, the save is copied to \"savedata before cheats\".
 
 With a newer version of this folder, open its launcher and choose REBUILD.
 It brings the installed game to that version without asking for the dumps again.

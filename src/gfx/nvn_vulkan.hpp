@@ -5,6 +5,7 @@
 #include "runtime/cpu_context.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <string>
 
 namespace b2::gfx {
@@ -40,6 +41,7 @@ struct NvnBackendConfig {
     bool gpu_texture_decoding = false;  // ASTC textures are decoded by the graphics card, not by the CPU
     u32 frame_rate = kGameFrameRate;  // Pictures per second on the screen, or 0 for as many as possible. The game stays at 60.
     b2::platform::SettingsFile* settings = nullptr;  // With it, a menu over the game can change the options while it runs
+    std::function<bool()> copy_save;                 // Before the first cheat of that menu
     bool log_performance = true;
     bool headless = false;
     bool uncapped = false;      // disable 60.000 Hz frame pacer (benchmarks)
