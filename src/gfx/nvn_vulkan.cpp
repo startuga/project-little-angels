@@ -53,6 +53,10 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef B2_RECORD_PROFILE
+extern "C" int __llvm_profile_write_file();  // The compiler adds it
+#endif
+
 namespace b2::gfx {
 
 namespace {
@@ -5437,8 +5441,15 @@ struct NvnVulkanEngine {
     [[noreturn]] void leave_program(u64 frame) {
         if (menu) menu->save();
         std::fprintf(stderr, "[b2_gfx] Exiting at frame %llu.\n", static_cast<unsigned long long>(frame));
+        end_program();
+    }
+
+    [[noreturn]] void end_program() {
         std::fflush(stderr);
         shutdown_unlocked();
+#ifdef B2_RECORD_PROFILE
+        __llvm_profile_write_file();
+#endif
         std::_Exit(0);
     }
 
@@ -5606,9 +5617,7 @@ struct NvnVulkanEngine {
             }
             std::fprintf(stderr, "[b2_gfx] Reached --max-frames=%llu cleanly. Exiting.\n",
                          static_cast<unsigned long long>(cfg.max_frames));
-            std::fflush(stderr);
-            shutdown_unlocked();
-            std::_Exit(0);
+            end_program();
         }
     }
 

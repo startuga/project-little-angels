@@ -139,6 +139,7 @@ Windows SDK, which is handy for development. GitHub builds both and runs all the
 | `src/gfx` | Graphics: commands and shaders of the console to Vulkan, HDR, upscalers, ambient occlusion |
 | `src/platform`, `src/menu` | Window, controllers, sound, settings file and the menus |
 | `src/install`, `src/tools` | Installer, launcher and command line tools |
+| `profile` | What the program does most while you play, only as counts, so that the compiler makes that faster |
 | `tests` | Automatic tests. They do not need the game |
 
 The [technical notes](docs/notas-tecnicas.md) (in Portuguese) explain how each option works and why it was made that way.

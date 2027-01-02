@@ -966,7 +966,7 @@ void test_lifter_smoke() {
     b2::recomp::RecompStats stats{};
     b2::recomp::emit_function_cpp(nso, prog, fn, opts, oss, stats);
     expect(stats.insns_lifted == 2 && stats.insns_unsupported == 0, "Lifter emits 2 insns with 0 unsupported");
-    expect(oss.str().find("void sub_0(CpuContext& ctx)") != std::string::npos, "Lifter emits sub_0");
+    expect(oss.str().find("void sub_0(CpuContext& __restrict ctx)") != std::string::npos, "Lifter emits sub_0");
 }
 
 // The game multiplies rand() by 2^-31 to get a value in [0, 1], so results must span 31 bits.

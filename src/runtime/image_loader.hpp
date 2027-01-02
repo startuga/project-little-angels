@@ -3,6 +3,7 @@
 #include "common/types.hpp"
 #include "loader/mod0.hpp"
 #include "loader/nso.hpp"
+#include "runtime/memory.hpp"
 
 #include <filesystem>
 #include <string>
@@ -22,7 +23,6 @@ constexpr u64 kMainStackBase     = 0x01000000ULL;
 constexpr u64 kMainStackSize     = 0x00400000ULL;  // 4 MiB
 constexpr u64 kHleGlobalsBase    = 0x07000000ULL;
 constexpr u64 kHleGlobalsSize    = 0x00100000ULL;  // 1 MiB
-constexpr u64 kMainImageBase     = 0x08000000ULL;
 constexpr u64 kHeapBase          = 0x10000000ULL;
 
 struct LoadedGameImage {

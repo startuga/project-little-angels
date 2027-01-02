@@ -50,8 +50,10 @@ private:
     HANDLE handle_;
 };
 
-// Runs a program without a window; what it prints goes to `log` and into the error when it fails.
-void run(const Job& job, const std::function<bool()>& cancelled, const std::wstring& command, const fs::path& folder, const fs::path& log) {
+// Runs a program without a window; what it prints goes to `log` and into the error when it fails. Calls `waiting` from time to time,
+// which may throw to stop it.
+void run(const Job& job, const std::function<bool()>& cancelled, const std::wstring& command, const fs::path& folder, const fs::path& log,
+         const std::function<void()>& waiting = {}) {
     PROCESS_INFORMATION process{};
     {
         // Handles that a child may inherit would leak into the compilers started by other threads meanwhile
@@ -75,11 +77,18 @@ void run(const Job& job, const std::function<bool()>& cancelled, const std::wstr
     ResumeThread(process.hThread);
     CloseHandle(process.hThread);
     while (WaitForSingleObject(process.hProcess, 100) == WAIT_TIMEOUT) {
-        if (!cancelled()) continue;
+        std::exception_ptr stop;
+        try {
+            if (cancelled()) throw InstallCancelled();
+            if (waiting) waiting();
+        } catch (...) {
+            stop = std::current_exception();
+        }
+        if (!stop) continue;
         TerminateJobObject(job.handle(), 1);
         WaitForSingleObject(process.hProcess, 5000);  // Until then its files cannot be deleted
         CloseHandle(process.hProcess);
-        throw InstallCancelled();
+        std::rethrow_exception(stop);
     }
     DWORD code = 1;
     GetExitCodeProcess(process.hProcess, &code);
@@ -150,24 +159,29 @@ void build_game(const NsoModule& game, const BuildOptions& options, const std::f
     }
     // The longest first, so that no processor is left with a big one at the end
     std::ranges::sort(sources, std::ranges::greater{}, [](const fs::directory_entry& e) { return e.file_size(); });
-    const usize total = sources.size() + 1;
+    const usize total = 2 * sources.size() + 1;  // The linker does the second half of each one
     progress(0, total);
 
-    // The same options as b2_game_code in CMake: they decide how the game rounds its numbers
-    const std::wstring compiler = quoted(options.engine / "compiler" / "bin" / "x86_64-w64-mingw32-clang++.exe");
-    const std::wstring compile = compiler + L" -std=c++20 -O2 -mfma -ffp-contract=off -w -DNDEBUG -DNOMINMAX -DWIN32_LEAN_AND_MEAN"
-                                            L" -D_CRT_SECURE_NO_WARNINGS -I. -I" + quoted(options.engine / "include");
+    // -mfma and -ffp-contract decide how the game rounds its numbers, and are the same as in b2_game_code in CMake. The others are for speed:
+    // the profile says what the game does most, and the linker compiles the files knowing what each one calls in the others.
+    const std::wstring compiler = quoted(options.engine / "compiler" / "bin" / "x86_64-w64-mingw32-clang++.exe") + L" -O2 -flto=thin";
+    const std::wstring compile = compiler + L" -std=c++20 -mfma -ffp-contract=off -fprofile-use=" + quoted(options.engine / "game.profdata") +
+                                 L" -w -DNDEBUG -DNOMINMAX -DWIN32_LEAN_AND_MEAN -D_CRT_SECURE_NO_WARNINGS -I. -I" + quoted(options.engine / "include");
+    const unsigned jobs = options.jobs ? options.jobs : default_jobs();
     const Job job;
     std::mutex progress_mutex;
     usize done = 0;
-    for_each_parallel(sources.size(), options.jobs ? options.jobs : default_jobs(), [&](usize i, const std::atomic<bool>& failed) {
+    for_each_parallel(sources.size(), jobs, [&](usize i, const std::atomic<bool>& failed) {
         const fs::path name = sources[i].path().filename();
         run(job, [&] { return failed || options.cancelled(); }, compile + L" -c " + name.wstring() + L" -o " + name.stem().wstring() + L".o", options.work, options.work / name.stem().concat(".log"));
         const std::lock_guard lock(progress_mutex);
         progress(++done, total);
     });
 
-    std::wstring link = compiler + L" -O2 -static -Wl,--pdb=b2recomp.pdb -Wl,-Xlink=/pdbaltpath:b2recomp.pdb -o b2recomp.exe";
+    const fs::path finished = options.work / "finished";  // The linker puts there what it compiled, one file at a time
+    fs::create_directory(finished);
+    std::wstring link = compiler + L" -static -Wl,--thinlto-jobs=" + std::to_wstring(jobs) + L" -Wl,--thinlto-cache-dir=" + finished.filename().wstring() +
+                        L" -Wl,--pdb=b2recomp.pdb -Wl,-Xlink=/pdbaltpath:b2recomp.pdb -o b2recomp.exe";
     for (const fs::directory_entry& e : sources) link += L" " + e.path().stem().wstring() + L".o";
     for (const fs::directory_entry& e : fs::directory_iterator(options.engine / "lib")) link += L" " + quoted(e.path());
     for (const wchar_t* library : {L"dbghelp", L"winmm", L"user32", L"gdi32", L"imm32", L"ole32", L"oleaut32", L"version", L"uuid",
@@ -175,7 +189,10 @@ void build_game(const NsoModule& game, const BuildOptions& options, const std::f
                                    L"d2d1", L"d3d11", L"dxgi", L"dwrite", L"dxguid"}) {
         link += std::wstring(L" -l") + library;
     }
-    run(job, options.cancelled, link, options.work, options.work / "link.log");
+    run(job, options.cancelled, link, options.work, options.work / "link.log", [&] {
+        const auto files = static_cast<usize>(std::distance(fs::directory_iterator(finished), {}));
+        progress(done + std::min(files, sources.size()), total);
+    });
 
     // They replace an earlier installation only now that everything worked
     for (const auto& [from, to] : {std::pair{options.work / "b2recomp.exe", options.program},

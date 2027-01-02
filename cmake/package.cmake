@@ -9,7 +9,8 @@ cmake_path(GET LAUNCHER FILENAME launcher_name)
 # Without the debug information of SDL, which has the folders of who builds it
 execute_process(COMMAND "${STRIP}" --strip-debug "${OUT}/${launcher_name}" COMMAND_ERROR_IS_FATAL ANY)
 
-# Our code, compiled. Debug information would make it ten times larger; function names stay.
+# Our code, compiled. Debug information would make it ten times larger; function names stay. Without it the symbols have other numbers, but the
+# section that says who calls whom, which comes with the profile, keeps the old ones, and the linker crashes when it reads them.
 file(COPY ${LIBRARIES} DESTINATION "${engine}/lib")
 foreach(object IN LISTS OBJECTS)
     get_filename_component(name "${object}" NAME)
@@ -17,7 +18,7 @@ foreach(object IN LISTS OBJECTS)
 endforeach()
 file(GLOB compiled "${engine}/lib/*.a" "${engine}/lib/*.obj")
 foreach(file IN LISTS compiled)
-    execute_process(COMMAND "${STRIP}" --strip-debug "${file}" COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${STRIP}" --strip-debug --remove-section=.llvm.call-graph-profile "${file}" COMMAND_ERROR_IS_FATAL ANY)
 endforeach()
 
 # The headers that the translated game includes
@@ -26,6 +27,9 @@ foreach(header common/types.hpp runtime/recomp_helpers.hpp runtime/button_signs.
     get_filename_component(folder "${header}" DIRECTORY)
     file(COPY "${SOURCE}/src/${header}" DESTINATION "${engine}/include/${folder}")
 endforeach()
+
+# What the game does most, for its compiler
+file(COPY "${SOURCE}/profile/game.profdata" DESTINATION "${engine}")
 
 # The part of llvm-mingw that compiles C++ for 64-bit Windows
 set(compiler "${engine}/compiler")

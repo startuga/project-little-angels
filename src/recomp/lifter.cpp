@@ -112,7 +112,7 @@ void emit_branch_action(std::ostream& os,
         os << "{ " << sub_ident(target) << "(ctx); return; }";
         return;
     }
-    os << "{ dispatch_indirect(ctx, g_image_base + " << hex_u64(target) << "); return; }";
+    os << "{ dispatch_indirect(ctx, kMainImageBase + " << hex_u64(target) << "); return; }";
 }
 
 void emit_insn(const DecodedInsn& d,
@@ -127,7 +127,7 @@ void emit_insn(const DecodedInsn& d,
         // =====================================================================
         case Opcode::ADR:
         case Opcode::ADRP:
-            emit_write_gpr(os, d.rd, true, false, "g_image_base + " + hex_u64(d.uimm));
+            emit_write_gpr(os, d.rd, true, false, "kMainImageBase + " + hex_u64(d.uimm));
             break;
 
         case Opcode::ADD_IMM:
@@ -253,7 +253,7 @@ void emit_insn(const DecodedInsn& d,
             } else if (prog.func_by_start.count(d.branch_target)) {
                 os << "    " << sub_ident(d.branch_target) << "(ctx);\n";
             } else {
-                os << "    dispatch_indirect(ctx, g_image_base + " << hex_u64(d.branch_target) << ");\n";
+                os << "    dispatch_indirect(ctx, kMainImageBase + " << hex_u64(d.branch_target) << ");\n";
             }
             break;
         }
@@ -267,7 +267,7 @@ void emit_insn(const DecodedInsn& d,
             if (jtit != jt_map.end()) {
                 const auto* jt = jtit->second;
                 std::set<u64> uniq_targets(jt->targets.begin(), jt->targets.end());
-                os << "    switch (" << rx64(d.rn) << " - g_image_base) {\n";
+                os << "    switch (" << rx64(d.rn) << " - kMainImageBase) {\n";
                 for (u64 tgt : uniq_targets) {
                     os << "      case " << hex_u64(tgt) << ": goto " << label_ident(tgt) << ";\n";
                 }
@@ -322,15 +322,15 @@ void emit_insn(const DecodedInsn& d,
             const std::string ea = emit_ea_expr(d);
             os << "    { const u64 ea = " << ea << "; ";
             std::string val_expr;
-            if (d.op == Opcode::LDRB) val_expr = "u64(mem_read<u8>(ea))";
-            else if (d.op == Opcode::LDRH) val_expr = "u64(mem_read<u16>(ea))";
-            else if (d.op == Opcode::LDR && !d.sf) val_expr = "u64(mem_read<u32>(ea))";
-            else if (d.op == Opcode::LDR && d.sf) val_expr = "mem_read<u64>(ea)";
-            else if (d.op == Opcode::LDRSB && !d.sf) val_expr = "u64(u32(i32(mem_read<i8>(ea))))";
-            else if (d.op == Opcode::LDRSB && d.sf) val_expr = "u64(i64(mem_read<i8>(ea)))";
-            else if (d.op == Opcode::LDRSH && !d.sf) val_expr = "u64(u32(i32(mem_read<i16>(ea))))";
-            else if (d.op == Opcode::LDRSH && d.sf) val_expr = "u64(i64(mem_read<i16>(ea)))";
-            else val_expr = "u64(i64(mem_read<i32>(ea)))";  // LDRSW
+            if (d.op == Opcode::LDRB) val_expr = "u64(mem_read<u8>(mem, ea))";
+            else if (d.op == Opcode::LDRH) val_expr = "u64(mem_read<u16>(mem, ea))";
+            else if (d.op == Opcode::LDR && !d.sf) val_expr = "u64(mem_read<u32>(mem, ea))";
+            else if (d.op == Opcode::LDR && d.sf) val_expr = "mem_read<u64>(mem, ea)";
+            else if (d.op == Opcode::LDRSB && !d.sf) val_expr = "u64(u32(i32(mem_read<i8>(mem, ea))))";
+            else if (d.op == Opcode::LDRSB && d.sf) val_expr = "u64(i64(mem_read<i8>(mem, ea)))";
+            else if (d.op == Opcode::LDRSH && !d.sf) val_expr = "u64(u32(i32(mem_read<i16>(mem, ea))))";
+            else if (d.op == Opcode::LDRSH && d.sf) val_expr = "u64(i64(mem_read<i16>(mem, ea)))";
+            else val_expr = "u64(i64(mem_read<i32>(mem, ea)))";  // LDRSW
             os << "const u64 lv = " << val_expr << "; ";
             if (d.addr_mode == AddrMode::PreIndex || d.addr_mode == AddrMode::PostIndex) {
                 if (d.imm > 0) os << "ctx.x[" << static_cast<int>(d.rn) << "] += " << hex_u64(static_cast<u64>(d.imm)) << "; ";
@@ -347,10 +347,10 @@ void emit_insn(const DecodedInsn& d,
         case Opcode::STR: {
             const std::string ea = emit_ea_expr(d);
             os << "    { const u64 ea = " << ea << "; ";
-            if (d.op == Opcode::STRB) os << "mem_write<u8>(ea, u8(" << rx32(d.rd) << ")); ";
-            else if (d.op == Opcode::STRH) os << "mem_write<u16>(ea, u16(" << rx32(d.rd) << ")); ";
-            else if (!d.sf) os << "mem_write<u32>(ea, " << rx32(d.rd) << "); ";
-            else os << "mem_write<u64>(ea, " << rx64(d.rd) << "); ";
+            if (d.op == Opcode::STRB) os << "mem_write<u8>(mem, ea, u8(" << rx32(d.rd) << ")); ";
+            else if (d.op == Opcode::STRH) os << "mem_write<u16>(mem, ea, u16(" << rx32(d.rd) << ")); ";
+            else if (!d.sf) os << "mem_write<u32>(mem, ea, " << rx32(d.rd) << "); ";
+            else os << "mem_write<u64>(mem, ea, " << rx64(d.rd) << "); ";
             if (d.addr_mode == AddrMode::PreIndex || d.addr_mode == AddrMode::PostIndex) {
                 if (d.imm > 0) os << "ctx.x[" << static_cast<int>(d.rn) << "] += " << hex_u64(static_cast<u64>(d.imm)) << ";";
                 else if (d.imm < 0) os << "ctx.x[" << static_cast<int>(d.rn) << "] -= " << hex_u64(static_cast<u64>(-d.imm)) << ";";
@@ -362,11 +362,11 @@ void emit_insn(const DecodedInsn& d,
         case Opcode::LDR_SIMD: {
             const std::string ea = emit_ea_expr(d);
             os << "    { const u64 ea = " << ea << "; ";
-            if (d.access_bytes == 1) os << "ctx.v[" << static_cast<int>(d.rd) << "].set_scalar_zero<u8>(mem_read<u8>(ea)); ";
-            else if (d.access_bytes == 2) os << "ctx.v[" << static_cast<int>(d.rd) << "].set_scalar_zero<u16>(mem_read<u16>(ea)); ";
-            else if (d.access_bytes == 4) os << "ctx.v[" << static_cast<int>(d.rd) << "].set_scalar_zero<u32>(mem_read<u32>(ea)); ";
-            else if (d.access_bytes == 8) os << "ctx.v[" << static_cast<int>(d.rd) << "].set_scalar_zero<u64>(mem_read<u64>(ea)); ";
-            else os << "ctx.v[" << static_cast<int>(d.rd) << "] = mem_read<Vec128>(ea); ";
+            if (d.access_bytes == 1) os << "ctx.v[" << static_cast<int>(d.rd) << "].set_scalar_zero<u8>(mem_read<u8>(mem, ea)); ";
+            else if (d.access_bytes == 2) os << "ctx.v[" << static_cast<int>(d.rd) << "].set_scalar_zero<u16>(mem_read<u16>(mem, ea)); ";
+            else if (d.access_bytes == 4) os << "ctx.v[" << static_cast<int>(d.rd) << "].set_scalar_zero<u32>(mem_read<u32>(mem, ea)); ";
+            else if (d.access_bytes == 8) os << "ctx.v[" << static_cast<int>(d.rd) << "].set_scalar_zero<u64>(mem_read<u64>(mem, ea)); ";
+            else os << "ctx.v[" << static_cast<int>(d.rd) << "] = mem_read<Vec128>(mem, ea); ";
             if (d.addr_mode == AddrMode::PreIndex || d.addr_mode == AddrMode::PostIndex) {
                 if (d.imm > 0) os << "ctx.x[" << static_cast<int>(d.rn) << "] += " << hex_u64(static_cast<u64>(d.imm)) << ";";
                 else if (d.imm < 0) os << "ctx.x[" << static_cast<int>(d.rn) << "] -= " << hex_u64(static_cast<u64>(-d.imm)) << ";";
@@ -378,11 +378,11 @@ void emit_insn(const DecodedInsn& d,
         case Opcode::STR_SIMD: {
             const std::string ea = emit_ea_expr(d);
             os << "    { const u64 ea = " << ea << "; ";
-            if (d.access_bytes == 1) os << "mem_write<u8>(ea, ctx.v[" << static_cast<int>(d.rd) << "].u8_at(0)); ";
-            else if (d.access_bytes == 2) os << "mem_write<u16>(ea, ctx.v[" << static_cast<int>(d.rd) << "].u16_at(0)); ";
-            else if (d.access_bytes == 4) os << "mem_write<u32>(ea, ctx.v[" << static_cast<int>(d.rd) << "].u32_at(0)); ";
-            else if (d.access_bytes == 8) os << "mem_write<u64>(ea, ctx.v[" << static_cast<int>(d.rd) << "].u64_at(0)); ";
-            else os << "mem_write<Vec128>(ea, ctx.v[" << static_cast<int>(d.rd) << "]); ";
+            if (d.access_bytes == 1) os << "mem_write<u8>(mem, ea, ctx.v[" << static_cast<int>(d.rd) << "].u8_at(0)); ";
+            else if (d.access_bytes == 2) os << "mem_write<u16>(mem, ea, ctx.v[" << static_cast<int>(d.rd) << "].u16_at(0)); ";
+            else if (d.access_bytes == 4) os << "mem_write<u32>(mem, ea, ctx.v[" << static_cast<int>(d.rd) << "].u32_at(0)); ";
+            else if (d.access_bytes == 8) os << "mem_write<u64>(mem, ea, ctx.v[" << static_cast<int>(d.rd) << "].u64_at(0)); ";
+            else os << "mem_write<Vec128>(mem, ea, ctx.v[" << static_cast<int>(d.rd) << "]); ";
             if (d.addr_mode == AddrMode::PreIndex || d.addr_mode == AddrMode::PostIndex) {
                 if (d.imm > 0) os << "ctx.x[" << static_cast<int>(d.rn) << "] += " << hex_u64(static_cast<u64>(d.imm)) << ";";
                 else if (d.imm < 0) os << "ctx.x[" << static_cast<int>(d.rn) << "] -= " << hex_u64(static_cast<u64>(-d.imm)) << ";";
@@ -397,11 +397,11 @@ void emit_insn(const DecodedInsn& d,
             const std::string ea = emit_ea_expr(d);
             os << "    { const u64 ea = " << ea << "; ";
             if (d.op == Opcode::LDPSW) {
-                os << "const u64 t0 = u64(i64(mem_read<i32>(ea))), t1 = u64(i64(mem_read<i32>(ea + 4))); ";
+                os << "const u64 t0 = u64(i64(mem_read<i32>(mem, ea))), t1 = u64(i64(mem_read<i32>(mem, ea + 4))); ";
             } else if (d.access_bytes == 8) {
-                os << "const u64 t0 = mem_read<u64>(ea), t1 = mem_read<u64>(ea + 8); ";
+                os << "const u64 t0 = mem_read<u64>(mem, ea), t1 = mem_read<u64>(mem, ea + 8); ";
             } else {
-                os << "const u64 t0 = u64(mem_read<u32>(ea)), t1 = u64(mem_read<u32>(ea + 4)); ";
+                os << "const u64 t0 = u64(mem_read<u32>(mem, ea)), t1 = u64(mem_read<u32>(mem, ea + 4)); ";
             }
             if (d.addr_mode == AddrMode::PreIndex || d.addr_mode == AddrMode::PostIndex) {
                 if (d.imm > 0) os << "ctx.x[" << static_cast<int>(d.rn) << "] += " << hex_u64(static_cast<u64>(d.imm)) << "; ";
@@ -420,9 +420,9 @@ void emit_insn(const DecodedInsn& d,
             const std::string ea = emit_ea_expr(d);
             os << "    { const u64 ea = " << ea << "; ";
             if (d.access_bytes == 8) {
-                os << "mem_write<u64>(ea, " << rx64(d.rd) << "); mem_write<u64>(ea + 8, " << rx64(d.ra) << "); ";
+                os << "mem_write<u64>(mem, ea, " << rx64(d.rd) << "); mem_write<u64>(mem, ea + 8, " << rx64(d.ra) << "); ";
             } else {
-                os << "mem_write<u32>(ea, " << rx32(d.rd) << "); mem_write<u32>(ea + 4, " << rx32(d.ra) << "); ";
+                os << "mem_write<u32>(mem, ea, " << rx32(d.rd) << "); mem_write<u32>(mem, ea + 4, " << rx32(d.ra) << "); ";
             }
             if (d.addr_mode == AddrMode::PreIndex || d.addr_mode == AddrMode::PostIndex) {
                 if (d.imm > 0) os << "ctx.x[" << static_cast<int>(d.rn) << "] += " << hex_u64(static_cast<u64>(d.imm)) << ";";
@@ -437,15 +437,15 @@ void emit_insn(const DecodedInsn& d,
             const std::string ea = emit_ea_expr(d);
             os << "    { const u64 ea = " << ea << "; ";
             if (d.access_bytes == 4) {
-                os << "const u32 t0 = mem_read<u32>(ea), t1 = mem_read<u32>(ea + 4); "
+                os << "const u32 t0 = mem_read<u32>(mem, ea), t1 = mem_read<u32>(mem, ea + 4); "
                    << "ctx.v[" << static_cast<int>(d.rd) << "].set_scalar_zero<u32>(t0); "
                    << "ctx.v[" << static_cast<int>(d.ra) << "].set_scalar_zero<u32>(t1); ";
             } else if (d.access_bytes == 8) {
-                os << "const u64 t0 = mem_read<u64>(ea), t1 = mem_read<u64>(ea + 8); "
+                os << "const u64 t0 = mem_read<u64>(mem, ea), t1 = mem_read<u64>(mem, ea + 8); "
                    << "ctx.v[" << static_cast<int>(d.rd) << "].set_scalar_zero<u64>(t0); "
                    << "ctx.v[" << static_cast<int>(d.ra) << "].set_scalar_zero<u64>(t1); ";
             } else {
-                os << "const Vec128 t0 = mem_read<Vec128>(ea), t1 = mem_read<Vec128>(ea + 16); "
+                os << "const Vec128 t0 = mem_read<Vec128>(mem, ea), t1 = mem_read<Vec128>(mem, ea + 16); "
                    << "ctx.v[" << static_cast<int>(d.rd) << "] = t0; "
                    << "ctx.v[" << static_cast<int>(d.ra) << "] = t1; ";
             }
@@ -462,14 +462,14 @@ void emit_insn(const DecodedInsn& d,
             const std::string ea = emit_ea_expr(d);
             os << "    { const u64 ea = " << ea << "; ";
             if (d.access_bytes == 4) {
-                os << "mem_write<u32>(ea, ctx.v[" << static_cast<int>(d.rd) << "].u32_at(0)); "
-                   << "mem_write<u32>(ea + 4, ctx.v[" << static_cast<int>(d.ra) << "].u32_at(0)); ";
+                os << "mem_write<u32>(mem, ea, ctx.v[" << static_cast<int>(d.rd) << "].u32_at(0)); "
+                   << "mem_write<u32>(mem, ea + 4, ctx.v[" << static_cast<int>(d.ra) << "].u32_at(0)); ";
             } else if (d.access_bytes == 8) {
-                os << "mem_write<u64>(ea, ctx.v[" << static_cast<int>(d.rd) << "].u64_at(0)); "
-                   << "mem_write<u64>(ea + 8, ctx.v[" << static_cast<int>(d.ra) << "].u64_at(0)); ";
+                os << "mem_write<u64>(mem, ea, ctx.v[" << static_cast<int>(d.rd) << "].u64_at(0)); "
+                   << "mem_write<u64>(mem, ea + 8, ctx.v[" << static_cast<int>(d.ra) << "].u64_at(0)); ";
             } else {
-                os << "mem_write<Vec128>(ea, ctx.v[" << static_cast<int>(d.rd) << "]); "
-                   << "mem_write<Vec128>(ea + 16, ctx.v[" << static_cast<int>(d.ra) << "]); ";
+                os << "mem_write<Vec128>(mem, ea, ctx.v[" << static_cast<int>(d.rd) << "]); "
+                   << "mem_write<Vec128>(mem, ea + 16, ctx.v[" << static_cast<int>(d.ra) << "]); ";
             }
             if (d.addr_mode == AddrMode::PreIndex || d.addr_mode == AddrMode::PostIndex) {
                 if (d.imm > 0) os << "ctx.x[" << static_cast<int>(d.rn) << "] += " << hex_u64(static_cast<u64>(d.imm)) << ";";
@@ -939,7 +939,7 @@ void emit_insn(const DecodedInsn& d,
             const char* ty = (eb == 1) ? "u8" : (eb == 2) ? "u16" : (eb == 4) ? "u32" : "u64";
             os << "    { const u64 ea = " << rx64(d.rn, true) << "; "
                << "ctx.v[" << static_cast<int>(d.rd) << "].set<" << ty << ">(" << static_cast<unsigned>(d.elem_index)
-               << "u, mem_read<" << ty << ">(ea)); ";
+               << "u, mem_read<" << ty << ">(mem, ea)); ";
             if (d.addr_mode == AddrMode::PostIndex) {
                 if (d.rm == 31) os << "ctx.x[" << static_cast<int>(d.rn) << "] += " << eb << "u;";
                 else os << "ctx.x[" << static_cast<int>(d.rn) << "] += " << rx64(d.rm) << ";";
@@ -952,7 +952,7 @@ void emit_insn(const DecodedInsn& d,
             const unsigned eb = 1u << d.elem_size;
             const char* ty = (eb == 1) ? "u8" : (eb == 2) ? "u16" : (eb == 4) ? "u32" : "u64";
             os << "    { const u64 ea = " << rx64(d.rn, true) << "; "
-               << "mem_write<" << ty << ">(ea, ctx.v[" << static_cast<int>(d.rd) << "].get<" << ty << ">("
+               << "mem_write<" << ty << ">(mem, ea, ctx.v[" << static_cast<int>(d.rd) << "].get<" << ty << ">("
                << static_cast<unsigned>(d.elem_index) << "u)); ";
             if (d.addr_mode == AddrMode::PostIndex) {
                 if (d.rm == 31) os << "ctx.x[" << static_cast<int>(d.rn) << "] += " << eb << "u;";
@@ -966,7 +966,7 @@ void emit_insn(const DecodedInsn& d,
             const unsigned eb = 1u << d.elem_size;
             const char* ty = (eb == 1) ? "u8" : (eb == 2) ? "u16" : (eb == 4) ? "u32" : "u64";
             os << "    { const u64 ea = " << rx64(d.rn, true) << "; "
-               << "ctx.v[" << static_cast<int>(d.rd) << "] = simd_dup_gpr(u64(mem_read<" << ty << ">(ea)), "
+               << "ctx.v[" << static_cast<int>(d.rd) << "] = simd_dup_gpr(u64(mem_read<" << ty << ">(mem, ea)), "
                << static_cast<unsigned>(d.elem_size) << "u, " << (d.q ? "true" : "false") << "); ";
             if (d.addr_mode == AddrMode::PostIndex) {
                 if (d.rm == 31) os << "ctx.x[" << static_cast<int>(d.rn) << "] += " << eb << "u;";
@@ -1309,10 +1309,12 @@ void emit_function_cpp(const NsoModule& nso,
         insns.push_back(d);
     }
 
-    // 2. Emit function signature + local NZCV flags
-    os << "void " << sub_ident(fn.start) << "(CpuContext& ctx) {\n";
+    // 2. Emit function signature + local NZCV flags. What the game writes never changes the registers, which are not in its memory,
+    // nor where that memory is. The compiler cannot know it, and would read both again after each write.
+    os << "void " << sub_ident(fn.start) << "(CpuContext& __restrict ctx) {\n";
+    os << "    u8* const mem = g_mem_base;\n";
     os << "    bool fn = false, fz = false, fc = false, fv = false;\n";
-    os << "    (void)fn; (void)fz; (void)fc; (void)fv; (void)ctx;\n";
+    os << "    (void)fn; (void)fz; (void)fc; (void)fv; (void)ctx; (void)mem;\n";
 
     for (const auto& d : insns) {
         if (labels.count(d.pc)) {

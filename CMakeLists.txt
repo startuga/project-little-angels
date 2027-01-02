@@ -54,6 +54,22 @@ if(WIN32)
     target_compile_definitions(b2_warnings INTERFACE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 
+# What the game and our code do most was written down while it was played, and the compiler makes that faster. docs/notas-tecnicas.md says
+# how to do it again. Other compilers may not read it. On the computer of the user, src/install/game_build.cpp also links the game with LTO.
+if(MINGW)
+    option(B2_RECORD_PROFILE "Build a game that writes down what it does most" OFF)
+    if(B2_RECORD_PROFILE)
+        add_compile_definitions(B2_RECORD_PROFILE)
+        add_link_options(-fprofile-generate)
+        set(profile_options -fprofile-generate)
+    else()
+        set(profile_options "-fprofile-use=${CMAKE_SOURCE_DIR}/profile/game.profdata" -Wno-backend-plugin)  # Code that changed since then is no mistake
+    endif()
+    # Names of functions with the name of their file and not of its folder, which is another one on each computer
+    list(APPEND profile_options "SHELL:-mllvm -static-func-full-module-prefix=false")
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:${profile_options}>")
+endif()
+
 # Core clean-room libraries
 add_custom_target(b2_version
     COMMAND ${CMAKE_COMMAND} "-DSOURCE=${CMAKE_SOURCE_DIR}" "-DVERSION_CODE=${CMAKE_BINARY_DIR}/version.cpp" -P "${CMAKE_SOURCE_DIR}/cmake/version.cmake"

@@ -138,6 +138,7 @@ SDK, o que dá jeito para desenvolver. O GitHub compila os dois e corre todos os
 | `src/gfx` | Gráficos: ordens e shaders da consola para Vulkan, HDR, upscalers, oclusão ambiente |
 | `src/platform`, `src/menu` | Janela, comandos, som, ficheiro das opções e os menus |
 | `src/install`, `src/tools` | Instalador, launcher e ferramentas de linha de comandos |
+| `profile` | O que o programa mais faz enquanto se joga, só em contagens, para o compilador tornar isso mais rápido |
 | `tests` | Testes automáticos. Não precisam do jogo |
 
 As [notas técnicas](docs/notas-tecnicas.md) explicam como funciona cada opção e porque foi feita assim.

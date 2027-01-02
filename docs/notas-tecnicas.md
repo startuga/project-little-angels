@@ -27,6 +27,28 @@ ou mexe o rato (`src/runtime/game_options.hpp`). Depois de mudar essa lista é p
 build/mingw-release/b2_recomp.exe <main da v1.2.0> generated --shards 96
 ```
 
+## Desempenho
+Quem limita os fps é quase sempre a linha principal do jogo, no processador. Três coisas tornam-na mais rápida:
+- cada função traduzida guarda o sítio onde começa a memória do jogo e sabe que os registos não estão nela (`emit_function_cpp` em
+  `src/recomp/lifter.cpp`); sem isso o compilador lia tudo outra vez depois de cada escrita;
+- PGO: `profile/game.profdata` diz ao compilador o que o jogo e o nosso código mais fazem. Tem só nomes de funções (`sub_` e um endereço) e contagens;
+- LTO (thin), só no programa do jogo, que é compilado no computador de cada pessoa (`src/install/game_build.cpp`).
+
+Medidas em cinco sítios sem limite de fps, num Ryzen 9 5900X: cerca de 10 % menos tempo por imagem, e o mesmo com 4 ou com 2 núcleos. `-O3`,
+AVX2 e `-march=native` não deram nada que se medisse. `-ffp-contract=off` tem de ficar e `-ffast-math` não pode entrar: mudavam os resultados das
+contas do jogo.
+
+Código novo ou mudado só fica sem perfil, e o compilador trata-o como trataria sem ele. Depois de uma mudança em `src/recomp/lifter.cpp` que toque em
+todas as funções, vale a pena fazer outro perfil: compilar o jogo que toma nota, jogar em sítios diferentes (F6 leva a qualquer um) e sair dele.
+```powershell
+cmake --preset mingw-release -B build/profile -DB2_BUILD_GENERATED=ON -DB2_RECORD_PROFILE=ON
+cmake --build build/profile --target b2_runner
+build/profile/b2_runner.exe --config "C:\pasta do jogo instalado\b2recomp.ini"
+../ferramentas/llvm-mingw-20261215-ucrt-x86_64/bin/llvm-profdata.exe merge -sparse -o profile/game.profdata default_*.profraw
+cmake --build --preset mingw-release --clean-first
+```
+O ficheiro `default_….profraw` fica na pasta de onde se abriu o jogo. Jogar mais vezes soma ao que lá está, por isso apaga-se antes de começar de novo.
+
 ## Controlos
 | Ação | Teclado e rato | Botão da Switch |
 |---|---|---|
